@@ -1,0 +1,346 @@
+{
+  "entities": {
+    "UserWorkspace": {
+      "title": "UserWorkspace",
+      "description": "Private user profile and per-user Git provider & repository configuration for an authenticated EAGLE Cloud EDA user.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID matching the document ID."
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "User display name."
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 254,
+          "description": "User email address (private PII)."
+        },
+        "gitProvider": {
+          "type": "string",
+          "enum": ["github", "gitlab", "gitea"],
+          "description": "User-selected Git hosting provider (GitHub, GitLab, or Gitea/Forgejo)."
+        },
+        "gitServerUrl": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "User-configured HTTPS Git server base URL."
+        },
+        "gitRepoOwner": {
+          "type": "string",
+          "maxLength": 100,
+          "description": "Paired Git repository owner or namespace."
+        },
+        "gitRepoName": {
+          "type": "string",
+          "maxLength": 100,
+          "description": "Paired Git repository name."
+        },
+        "gitBranch": {
+          "type": "string",
+          "maxLength": 100,
+          "description": "Target Git branch for real-time sync."
+        },
+        "gitBasePath": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Optional repository subfolder for EAGLE projects and libraries."
+        },
+        "gitAuthorName": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Per-user Git commit author name."
+        },
+        "gitAuthorEmail": {
+          "type": "string",
+          "maxLength": 254,
+          "description": "Per-user Git commit author email."
+        },
+        "gitAuthMode": {
+          "type": "string",
+          "enum": ["oauth", "pat"],
+          "description": "User authentication mode for Git operations (OAuth or personal access token)."
+        },
+        "gitAutoSync": {
+          "type": "boolean",
+          "description": "Whether real-time Git auto-commit sync is enabled."
+        },
+        "gitLastSyncSha": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "Last synchronized Git commit SHA."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-updated timestamp."
+        }
+      },
+      "required": ["uid", "displayName", "email", "createdAt", "updatedAt"]
+    },
+    "UserGitCredentials": {
+      "title": "UserGitCredentials",
+      "description": "Strictly owner-only private Git personal access token vault synced across a user's own devices.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner Firebase Auth UID matching parent userId."
+        },
+        "provider": {
+          "type": "string",
+          "enum": ["github", "gitlab", "gitea"],
+          "description": "Git provider the token belongs to."
+        },
+        "serverUrl": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "HTTPS Git server URL the token targets."
+        },
+        "accessToken": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 512,
+          "description": "User's personal Git access token stored exclusively in owner-only private subcollection."
+        },
+        "tokenHint": {
+          "type": "string",
+          "maxLength": 32,
+          "description": "Masked token suffix preview for UI display."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-updated timestamp."
+        }
+      },
+      "required": ["uid", "provider", "serverUrl", "accessToken", "tokenHint", "createdAt", "updatedAt"]
+    },
+    "EagleProject": {
+      "title": "EagleProject",
+      "description": "Metadata and Git synchronization binding for an Autodesk EAGLE project.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner Firebase Auth UID."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Project name."
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Project technical summary."
+        },
+        "eagleVersion": {
+          "type": "string",
+          "maxLength": 24,
+          "description": "EAGLE XML format version (e.g. 9.6.2)."
+        },
+        "gridUnit": {
+          "type": "string",
+          "enum": ["mm", "inch", "mil"],
+          "description": "Default editor grid unit."
+        },
+        "partCount": {
+          "type": "number",
+          "description": "Total placed component instances."
+        },
+        "netCount": {
+          "type": "number",
+          "description": "Total schematic nets."
+        },
+        "gitRepo": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Paired Git repository in owner/repo format."
+        },
+        "gitBranch": {
+          "type": "string",
+          "maxLength": 100,
+          "description": "Paired Git branch."
+        },
+        "gitPath": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Directory path inside the paired Git repository."
+        },
+        "gitLastCommitSha": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "Most recent synced Git commit SHA."
+        },
+        "lastEditedByDevice": {
+          "type": "string",
+          "maxLength": 80,
+          "description": "Device identifier that performed the latest save."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-updated timestamp."
+        }
+      },
+      "required": ["ownerId", "name", "description", "eagleVersion", "gridUnit", "partCount", "netCount", "lastEditedByDevice", "createdAt", "updatedAt"]
+    },
+    "EagleProjectFile": {
+      "title": "EagleProjectFile",
+      "description": "Native Autodesk EAGLE XML file (.sch, .brd, or .epf) synced in real time across devices.",
+      "type": "object",
+      "properties": {
+        "projectId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Parent EagleProject document ID."
+        },
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner Firebase Auth UID."
+        },
+        "fileType": {
+          "type": "string",
+          "enum": ["sch", "brd", "epf"],
+          "description": "Native EAGLE file extension."
+        },
+        "fileName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "File name such as main.sch or main.brd."
+        },
+        "xmlContent": {
+          "type": "string",
+          "maxLength": 650000,
+          "description": "Full Autodesk EAGLE 9.x XML document content."
+        },
+        "revision": {
+          "type": "number",
+          "description": "Monotonically increasing revision counter."
+        },
+        "updatedByDevice": {
+          "type": "string",
+          "maxLength": 80,
+          "description": "Originating device session identifier."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-updated timestamp."
+        }
+      },
+      "required": ["projectId", "ownerId", "fileType", "fileName", "xmlContent", "revision", "updatedByDevice", "createdAt", "updatedAt"]
+    },
+    "EagleLibrary": {
+      "title": "EagleLibrary",
+      "description": "User-owned custom or imported Autodesk EAGLE .lbr XML library.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner Firebase Auth UID."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Library file name (e.g. esp32-modern.lbr)."
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Library description."
+        },
+        "enabled": {
+          "type": "boolean",
+          "description": "Whether the library is active (green dot in EAGLE Control Panel)."
+        },
+        "deviceCount": {
+          "type": "number",
+          "description": "Count of devicesets inside this library."
+        },
+        "lbrXml": {
+          "type": "string",
+          "maxLength": 650000,
+          "description": "Native Autodesk EAGLE .lbr XML content."
+        },
+        "sourceRepo": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Optional source Git repository."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-updated timestamp."
+        }
+      },
+      "required": ["ownerId", "name", "description", "enabled", "deviceCount", "lbrXml", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserWorkspace" },
+      "description": "Owner-only user workspace and per-user Git settings profile."
+    },
+    "/users/{userId}/private/{docId}": {
+      "schema": { "$ref": "#/entities/UserGitCredentials" },
+      "description": "Strictly isolated owner-only private Git credentials subcollection."
+    },
+    "/projects/{projectId}": {
+      "schema": { "$ref": "#/entities/EagleProject" },
+      "description": "Owner-scoped EAGLE CAD projects."
+    },
+    "/projects/{projectId}/files/{fileId}": {
+      "schema": { "$ref": "#/entities/EagleProjectFile" },
+      "description": "Real-time synced native EAGLE XML documents (.sch, .brd, .epf) for a project."
+    },
+    "/libraries/{libraryId}": {
+      "schema": { "$ref": "#/entities/EagleLibrary" },
+      "description": "Owner-scoped modern EAGLE .lbr XML libraries."
+    }
+  }
+}

@@ -1,0 +1,4271 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { onAuthStateChanged, type User } from 'firebase/auth';
+import { STANDARD_EAGLE_LIBRARIES } from './data/standardLibraries';
+import { createSampleProject } from './data/sampleProject';
+import {
+  autorouteBoard,
+  findPackage,
+  getNextPartName,
+  moveBoardGroupContinuous,
+  moveSchematicGroupContinuous,
+  resizeBoardOutline,
+  runDrc,
+  runErc,
+  syncSchematicToBoard,
+  transformPoint,
+} from './engine/eagleCadOps';
+import {
+  decodeEagleFileBuffer,
+  parseBoardXml,
+  parseLibraryXml,
+  parseSchematicXml,
+  serializeBoardToXml,
+  serializeLibraryToXml,
+  serializeProjectEpf,
+  serializeSchematicToXml,
+} from './engine/eagleXml';
+import { resolveSignalRules } from './engine/netRules';
+import {
+  auth,
+  deleteCloudLibrary,
+  deleteProjectFromCloud,
+  deleteUserGitCredentials,
+  ensureUserWorkspaceDoc,
+  getDeviceId,
+  getUserGitCredentials,
+  saveLibraryToCloud,
+  saveProjectToCloud,
+  saveUserGitConfig,
+  saveUserGitCredentials,
+  signInWithGoogle,
+  signOutUser,
+  subscribeProjectFiles,
+  subscribeUserGitConfig,
+  subscribeUserLibraries,
+  subscribeUserProjects,
+  toggleCloudLibraryEnabled,
+  updateProjectGitMeta,
+  type CloudProjectMeta,
+} from './services/firebase';
+import {
+  checkRemoteHead,
+  connectGitWithToken,
+  disconnectGit,
+  getGitAuthStatus,
+  pullFilesFromGit,
+  pushFilesToGit,
+} from './services/gitSync';
+import {
+  BUILTIN_BOARD_LAYER_PRESETS,
+  getCopperLayerName,
+  loadCustomLayerPresets,
+  saveCustomLayerPresets,
+} from './engine/boardLayerOps';
+import {
+  STANDARD_EAGLE_LAYERS,
+  type BoardLayerPreset,
+  type BoardTool,
+  type EagleDeviceSet,
+  type EagleDifferentialPair,
+  type EagleDrcSettings,
+  type EagleGrid,
+  type EagleLayer,
+  type EagleLibrary,
+  type EagleNetClass,
+  type EagleNetRuleOverride,
+  type EaglePolygonConfig,
+  type EagleProject,
+  type EagleRouteConfig,
+  type EagleSheetMeta,
+  type EagleText,
+  type EditorMode,
+  type GitProvider,
+  type GitRepoConfig,
+  type RuleViolation,
+  type SchematicTool,
+  type SelectedBoardText,
+  type SelectedBoardTrace,
+  type SelectedSchematicWire,
+} from './types/eagle';
+import { TopBar } from './components/TopBar';
+import { ControlPanel } from './components/ControlPanel';
+import { SchematicCanvas } from './components/SchematicCanvas';
+import { BoardCanvas } from './components/BoardCanvas';
+import { LibraryEditor } from './components/LibraryEditor';
+import { InspectorPanel } from './components/InspectorPanel';
+import { AddPartDialog } from './components/AddPartDialog';
+import { GitSyncModal } from './components/GitSyncModal';
+import { CamExportModal } from './components/CamExportModal';
+import { LayerDialog } from './components/LayerDialog';
+import { GridDialog } from './components/GridDialog';
+import { DrcDialog } from './components/DrcDialog';
+import { AutorouterModal } from './components/AutorouterModal';
+import { NetClassesModal } from './components/NetClassesModal';
+import { RichTextModal, type RichTextFormValues } from './components/RichTextModal';
+import { InvokeGateModal } from './components/InvokeGateModal';
+
+interface PromptDialogState {
+  title: string;
+  label: string;
+  initialValue: string;
+  onConfirm: (value: string) => void;
+}
+
+export default function App() {
+  // Authentication & Cloud State
+  const [user, setUser] = useState<User | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+  const [cloudProjects, setCloudProjects] = useState<CloudProjectMeta[]>([]);
+  const [cloudLibraries, setCloudLibraries] = useState<EagleLibrary[]>([]);
+  const [projectEmbeddedLibraries, setProjectEmbeddedLibraries] = useState<EagleLibrary[]>([]);
+  const [builtInLibraries, setBuiltInLibraries] = useState<EagleLibrary[]>(STANDARD_EAGLE_LIBRARIES);
+  const [gitConfig, setGitConfig] = useState<GitRepoConfig | null>(null);
+  const [cloudSyncState, setCloudSyncState] = useState<'local' | 'saving' | 'synced' | 'error'>('local');
+
+  // Active CAD Project & Undo/Redo Stack
+  const [project, setProject] = useState<EagleProject>(() => createSampleProject());
+  const [historyPast, setHistoryPast] = useState<EagleProject[]>([]);
+  const [historyFuture, setHistoryFuture] = useState<EagleProject[]>([]);
+
+  // Editor View & Tools
+  const [mode, setMode] = useState<EditorMode>('schematic');
+  const [activeSheet, setActiveSheet] = useState<number>(1);
+  const [schematicTool, setSchematicTool] = useState<SchematicTool>('move');
+  const [boardTool, setBoardTool] = useState<BoardTool>('route');
+  const [routingLayer, setRoutingLayer] = useState<number>(1);
+  const [routeConfig, setRouteConfig] = useState<EagleRouteConfig>({
+    traceWidthMm: 0.254,
+    powerTraceWidthMm: 0.4,
+    clearanceMm: 0.2,
+    viaDrillMm: 0.35,
+    viaDiameterMm: 0.7,
+    viaShape: 'round',
+    routingGridMm: 0.35,
+    topDirection: '-',
+    bottomDirection: '|',
+    viaCost: 14,
+    effort: 'medium',
+    ripupExisting: false,
+    skipPolygonNets: false,
+    respectBoardOutline: true,
+    optimizeTraces: true,
+  });
+  const [polygonConfig, setPolygonConfig] = useState<EaglePolygonConfig>({
+    signalName: 'GND',
+    layer: 16,
+    widthMm: 0.254,
+    isolateMm: 0.3048,
+    spacingMm: 0.8,
+    pour: 'solid',
+    thermals: true,
+    orphans: false,
+    rank: 1,
+  });
+  const traceWidthMm = routeConfig.traceWidthMm;
+  const setTraceWidthMm = useCallback((w: number) => {
+    setRouteConfig((prev) => ({ ...prev, traceWidthMm: w }));
+  }, []);
+  const handleUpdateRouteConfig = useCallback((updates: Partial<EagleRouteConfig>) => {
+    setRouteConfig((prev) => ({ ...prev, ...updates }));
+  }, []);
+  const handleUpdatePolygonConfig = useCallback((updates: Partial<EaglePolygonConfig>) => {
+    setPolygonConfig((prev) => ({ ...prev, ...updates }));
+  }, []);
+  const [layers, setLayers] = useState<EagleLayer[]>(STANDARD_EAGLE_LAYERS);
+  const [soloLayerNum, setSoloLayerNum] = useState<number | null>(null);
+  const preSoloVisibilityRef = useRef<Map<number, boolean> | null>(null);
+  const [dimInactiveLayers, setDimInactiveLayers] = useState<boolean>(false);
+  const [customLayerPresets, setCustomLayerPresets] = useState<BoardLayerPreset[]>(() => loadCustomLayerPresets());
+  const [activeLibraryId, setActiveLibraryId] = useState<string>(STANDARD_EAGLE_LIBRARIES[0].id);
+
+  // Selection, Placement & Diagnostics
+  const [selectedPartName, setSelectedPartName] = useState<string | null>(null);
+  const [selectedBoardTrace, setSelectedBoardTrace] = useState<SelectedBoardTrace | null>(null);
+  const [selectedSchematicWire, setSelectedSchematicWire] = useState<SelectedSchematicWire | null>(null);
+  const [highlightedNetName, setHighlightedNetName] = useState<string | null>(null);
+  const [isolatedSignals, setIsolatedSignals] = useState<string[]>([]);
+  const [isolateModeActive, setIsolateModeActive] = useState<boolean>(false);
+  const [savedTokenHint, setSavedTokenHint] = useState<string | null>(null);
+  const [pendingAddPart, setPendingAddPart] = useState<{
+    library: EagleLibrary;
+    deviceset: EagleDeviceSet;
+    existingPartName?: string;
+    gateName?: string;
+  } | null>(null);
+  const [invokeModalPart, setInvokeModalPart] = useState<string | null>(null);
+  const [pendingInvokeGate, setPendingInvokeGate] = useState<{
+    partName: string;
+    gateName: string;
+    libraryName: string;
+    devicesetName: string;
+    deviceName?: string;
+    value: string;
+  } | null>(null);
+  const [richTextModal, setRichTextModal] = useState<{
+    mode: 'schematic' | 'board';
+    editingId: string | null;
+    x: number;
+    y: number;
+    initialValues: Partial<EagleText>;
+  } | null>(null);
+  const [cursorCoords, setCursorCoords] = useState({ x: 0, y: 0 });
+  const [ercViolations, setErcViolations] = useState<RuleViolation[]>([]);
+  const [drcViolations, setDrcViolations] = useState<RuleViolation[]>([]);
+  const [altPressed, setAltPressed] = useState(false);
+  const [zoomCommand, setZoomCommand] = useState<{ action: 'in' | 'out' | 'fit'; seq: number }>({
+    action: 'fit',
+    seq: 0,
+  });
+
+  // Modals & Toast Feedback
+  const [addDialogOpen, setAddDialogOpen] = useState(false);
+  const [gitModalOpen, setGitModalOpen] = useState(false);
+  const [gitModalTab, setGitModalTab] = useState<'settings' | 'push' | 'pull' | 'history'>('push');
+  const [camModalOpen, setCamModalOpen] = useState(false);
+  const [layerDialogOpen, setLayerDialogOpen] = useState(false);
+  const [gridDialogOpen, setGridDialogOpen] = useState(false);
+  const [drcDialogOpen, setDrcDialogOpen] = useState(false);
+  const [autorouterModalOpen, setAutorouterModalOpen] = useState(false);
+  const [netClassesModalOpen, setNetClassesModalOpen] = useState(false);
+  const [netClassesFocusSignal, setNetClassesFocusSignal] = useState<string | null>(null);
+  const [promptDialog, setPromptDialog] = useState<PromptDialogState | null>(null);
+  const [promptValue, setPromptValue] = useState('');
+  const [toast, setToast] = useState<string | null>(null);
+
+  const isRemoteUpdateRef = useRef(false);
+  const saveTimerRef = useRef<number | null>(null);
+  const lastSavedRevisionRef = useRef<number>(1);
+  const deviceId = useMemo(() => getDeviceId(), []);
+
+  const allLibraries = useMemo(() => {
+    const map = new Map<string, EagleLibrary>();
+    for (const l of builtInLibraries) map.set(l.id, l);
+    for (const l of cloudLibraries) map.set(l.id, l);
+    return Array.from(map.values());
+  }, [builtInLibraries, cloudLibraries]);
+
+  // Editor libraries prioritize project-embedded libraries first, then user cloud libraries, then built-in defaults
+  const editorLibraries = useMemo(() => {
+    const map = new Map<string, EagleLibrary>();
+    for (const l of projectEmbeddedLibraries) map.set(l.id, l);
+    for (const l of cloudLibraries) map.set(l.id, l);
+    for (const l of builtInLibraries) map.set(l.id, l);
+    return Array.from(map.values());
+  }, [projectEmbeddedLibraries, cloudLibraries, builtInLibraries]);
+
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+    window.setTimeout(() => {
+      setToast((cur) => (cur === msg ? null : cur));
+    }, 3600);
+  }, []);
+
+  // =========================================================================
+  // Firebase Authentication & Real-Time Subscriptions
+  // =========================================================================
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, async (u) => {
+      setUser(u);
+      setAuthReady(true);
+      if (u) {
+        try {
+          await ensureUserWorkspaceDoc(u);
+        } catch (err) {
+          console.error('Failed ensuring user workspace doc:', err);
+        }
+      } else {
+        setCloudProjects([]);
+        setCloudLibraries([]);
+        setGitConfig(null);
+        setSavedTokenHint(null);
+        setCloudSyncState('local');
+      }
+    });
+    return unsub;
+  }, []);
+
+  const uid = user?.uid;
+
+  useEffect(() => {
+    if (!authReady || !uid) return;
+    const unsubGit = subscribeUserGitConfig(uid, setGitConfig);
+    const unsubProjects = subscribeUserProjects(uid, setCloudProjects);
+    const unsubLibs = subscribeUserLibraries(uid, setCloudLibraries);
+
+    // Restore this user's own private Git credentials into the HttpOnly server session
+    let cancelled = false;
+    void (async () => {
+      try {
+        const creds = await getUserGitCredentials(uid);
+        if (cancelled) return;
+        if (creds) {
+          setSavedTokenHint(creds.tokenHint);
+          await connectGitWithToken({
+            provider: creds.provider,
+            serverUrl: creds.serverUrl,
+            token: creds.accessToken,
+          });
+        } else {
+          setSavedTokenHint(null);
+        }
+      } catch {
+        // silent restore failure
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      unsubGit();
+      unsubProjects();
+      unsubLibs();
+    };
+  }, [authReady, uid]);
+
+  // Scope the local starter project ID per signed-in user to avoid cross-user document ID collisions
+  useEffect(() => {
+    if (!authReady || !uid) return;
+    setProject((prev) =>
+      prev.id === 'proj_esp32_sensor_node'
+        ? { ...prev, id: `proj_esp32_sensor_node_${uid.slice(0, 12)}` }
+        : prev
+    );
+  }, [authReady, uid]);
+
+  const isCurrentProjectInCloud = useMemo(
+    () => cloudProjects.some((p) => p.id === project.id && p.syncedToServer),
+    [cloudProjects, project.id]
+  );
+
+  // Real-time multi-device project file sync via Firestore onSnapshot
+  // Only subscribe once the parent project document exists and is owned by this user in cloudProjects
+  useEffect(() => {
+    if (!authReady || !uid || !project.id || !isCurrentProjectInCloud) return;
+    const unsub = subscribeProjectFiles(uid, project.id, (remote) => {
+      if (remote.embeddedLibraries.length > 0) {
+        setProjectEmbeddedLibraries(remote.embeddedLibraries);
+      }
+
+      // Ignore echoes of our own device's write
+      if (remote.updatedByDevice === deviceId && remote.revision <= lastSavedRevisionRef.current) {
+        return;
+      }
+      if (!remote.parsedSchematic && !remote.parsedBoard) return;
+
+      isRemoteUpdateRef.current = true;
+      lastSavedRevisionRef.current = remote.revision;
+
+      setProject((prev) => ({
+        ...prev,
+        revision: remote.revision,
+        schematic: remote.parsedSchematic || prev.schematic,
+        board: remote.parsedBoard || prev.board,
+        lastEditedByDevice: remote.updatedByDevice,
+        updatedAt: new Date().toISOString(),
+      }));
+      setCloudSyncState('synced');
+      if (remote.updatedByDevice && remote.updatedByDevice !== deviceId) {
+        showToast('Projekt synchronizován v reálném čase z jiného zařízení');
+      }
+      window.setTimeout(() => {
+        isRemoteUpdateRef.current = false;
+      }, 200);
+    });
+    return unsub;
+  }, [authReady, uid, project.id, isCurrentProjectInCloud, deviceId, showToast]);
+
+  // Real-Time Git Remote Head Polling when Auto-Sync is enabled
+  useEffect(() => {
+    if (!gitConfig?.autoSync || !gitConfig.owner || !gitConfig.repo) return;
+    const interval = window.setInterval(async () => {
+      try {
+        const head = await checkRemoteHead(
+          gitConfig.owner,
+          gitConfig.repo,
+          gitConfig.branch || 'main',
+          gitConfig.provider || 'github',
+          gitConfig.serverUrl
+        );
+        if (head && gitConfig.lastSyncSha && head.sha !== gitConfig.lastSyncSha) {
+          const pulled = await pullFilesFromGit({
+            provider: gitConfig.provider || 'github',
+            serverUrl: gitConfig.serverUrl,
+            owner: gitConfig.owner,
+            repo: gitConfig.repo,
+            branch: gitConfig.branch || 'main',
+            basePath: gitConfig.basePath,
+          });
+          if (pulled.files.length > 0) {
+            handleGitPullImported({
+              headSha: pulled.headSha,
+              files: pulled.files,
+              repoLabel: `${gitConfig.owner}/${gitConfig.repo}`,
+            });
+            if (uid) {
+              await saveUserGitConfig(uid, { ...gitConfig, lastSyncSha: pulled.headSha });
+            }
+          }
+        }
+      } catch {
+        // silent background poll
+      }
+    }, 25000);
+    return () => window.clearInterval(interval);
+  }, [gitConfig, uid]);
+
+  // =========================================================================
+  // Project Mutation Helper with Undo/Redo + Debounced Cloud & Git Auto-Sync
+  // =========================================================================
+  const triggerCloudAndGitSave = useCallback(
+    async (targetProject: EagleProject, libs: EagleLibrary[]) => {
+      if (!uid) return;
+      setCloudSyncState('saving');
+      try {
+        lastSavedRevisionRef.current = targetProject.revision;
+        await saveProjectToCloud(uid, targetProject, libs);
+        setCloudSyncState('synced');
+
+        // Optional real-time Git Auto-Sync commit if paired & user's Git account connected
+        if (gitConfig?.autoSync && gitConfig.owner && gitConfig.repo) {
+          const gitStatus = await getGitAuthStatus();
+          if (gitStatus.connected) {
+            const prefix = (gitConfig.basePath || '').replace(/^\/+|\/+$/g, '');
+            const joinPath = (p: string) => (prefix ? `${prefix}/${p}` : p);
+            const slug = targetProject.name.replace(/[^a-zA-Z0-9._\-]/g, '_') || 'project';
+            const files = [
+              { path: joinPath(`projects/${slug}/${slug}.sch`), content: serializeSchematicToXml(targetProject, libs) },
+              { path: joinPath(`projects/${slug}/${slug}.brd`), content: serializeBoardToXml(targetProject, libs) },
+              { path: joinPath(`projects/${slug}/eagle.epf`), content: serializeProjectEpf(targetProject) },
+            ];
+            const res = await pushFilesToGit({
+              provider: gitConfig.provider || 'github',
+              serverUrl: gitConfig.serverUrl,
+              owner: gitConfig.owner,
+              repo: gitConfig.repo,
+              branch: gitConfig.branch || 'main',
+              message: `Auto-sync ${targetProject.name} (rev ${targetProject.revision})`,
+              authorName: gitConfig.authorName || undefined,
+              authorEmail: gitConfig.authorEmail || undefined,
+              files,
+            });
+            await saveUserGitConfig(uid, { ...gitConfig, lastSyncSha: res.sha });
+            await updateProjectGitMeta(targetProject.id, `${gitConfig.owner}/${gitConfig.repo}`, gitConfig.branch || 'main', prefix, res.sha);
+          }
+        }
+      } catch (err) {
+        console.error('Auto-save failed:', err);
+        setCloudSyncState('error');
+      }
+    },
+    [uid, gitConfig]
+  );
+
+  const mutateProject = useCallback(
+    (updater: (prev: EagleProject) => EagleProject, recordHistory = true) => {
+      setProject((prev) => {
+        if (recordHistory) {
+          setHistoryPast((past) => [...past.slice(-29), prev]);
+          setHistoryFuture([]);
+        }
+        const nextRaw = updater(prev);
+        const next: EagleProject = {
+          ...nextRaw,
+          revision: (prev.revision || 1) + 1,
+          updatedAt: new Date().toISOString(),
+        };
+
+        if (uid && !isRemoteUpdateRef.current) {
+          if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
+          setCloudSyncState('saving');
+          saveTimerRef.current = window.setTimeout(() => {
+            void triggerCloudAndGitSave(next, editorLibraries);
+          }, 1400);
+        }
+        return next;
+      });
+    },
+    [uid, editorLibraries, triggerCloudAndGitSave]
+  );
+
+  const handleUndo = useCallback(() => {
+    setHistoryPast((past) => {
+      if (past.length === 0) return past;
+      const previous = past[past.length - 1];
+      setHistoryFuture((fut) => [project, ...fut.slice(0, 29)]);
+      setProject(previous);
+      return past.slice(0, -1);
+    });
+  }, [project]);
+
+  const handleRedo = useCallback(() => {
+    setHistoryFuture((fut) => {
+      if (fut.length === 0) return fut;
+      const next = fut[0];
+      setHistoryPast((past) => [...past.slice(-29), project]);
+      setProject(next);
+      return fut.slice(1);
+    });
+  }, [project]);
+
+  const triggerZoom = useCallback((action: 'in' | 'out' | 'fit') => {
+    setZoomCommand((prev) => ({ action, seq: prev.seq + 1 }));
+  }, []);
+
+  // Global Autodesk EAGLE keyboard shortcuts & Alt fine-grid modifier tracking
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Alt') {
+        setAltPressed(true);
+      }
+
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && !e.shiftKey) {
+        e.preventDefault();
+        handleUndo();
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === 'y' || (e.shiftKey && e.key.toLowerCase() === 'z'))) {
+        e.preventDefault();
+        handleRedo();
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        if (uid) {
+          void triggerCloudAndGitSave(project, editorLibraries);
+          showToast('Projekt uložen do cloudu');
+        } else {
+          showToast('Pro ukládání do cloudu se nejprve přihlaste');
+        }
+        return;
+      }
+
+      if (e.key === 'F2') {
+        e.preventDefault();
+        triggerZoom('fit');
+        return;
+      }
+      if (e.key === 'F3') {
+        e.preventDefault();
+        triggerZoom('in');
+        return;
+      }
+      if (e.key === 'F4') {
+        e.preventDefault();
+        triggerZoom('out');
+        return;
+      }
+      if (e.key === 'F6' && (mode === 'schematic' || mode === 'board')) {
+        e.preventDefault();
+        setGridDialogOpen(true);
+        return;
+      }
+
+      if (
+        e.target instanceof HTMLInputElement ||
+        e.target instanceof HTMLTextAreaElement ||
+        e.target instanceof HTMLSelectElement
+      ) {
+        return;
+      }
+
+      // Fast sheet stepping for 20+ sheet schematics (Alt+Left / Alt+Right or PageUp / PageDown)
+      if (
+        mode === 'schematic' &&
+        !addDialogOpen &&
+        !gitModalOpen &&
+        !camModalOpen &&
+        !layerDialogOpen &&
+        !gridDialogOpen &&
+        !drcDialogOpen &&
+        !autorouterModalOpen &&
+        !netClassesModalOpen &&
+        !promptDialog
+      ) {
+        const sheetCount = Math.max(1, project.schematic.sheets?.length || 1);
+        if ((e.altKey && e.key === 'ArrowLeft') || (!e.ctrlKey && !e.metaKey && e.key === 'PageUp')) {
+          e.preventDefault();
+          setActiveSheet((cur) => Math.max(1, cur - 1));
+          return;
+        }
+        if ((e.altKey && e.key === 'ArrowRight') || (!e.ctrlKey && !e.metaKey && e.key === 'PageDown')) {
+          e.preventDefault();
+          setActiveSheet((cur) => Math.min(sheetCount, cur + 1));
+          return;
+        }
+      }
+
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (
+        addDialogOpen ||
+        gitModalOpen ||
+        camModalOpen ||
+        layerDialogOpen ||
+        gridDialogOpen ||
+        drcDialogOpen ||
+        autorouterModalOpen ||
+        netClassesModalOpen ||
+        richTextModal ||
+        invokeModalPart ||
+        promptDialog
+      ) {
+        return;
+      }
+
+      if (e.key === 'Escape') {
+        if (pendingInvokeGate) {
+          setPendingInvokeGate(null);
+          return;
+        }
+        if (pendingAddPart) {
+          setPendingAddPart(null);
+          return;
+        }
+      }
+
+      const key = e.key.toLowerCase();
+      if (mode === 'schematic') {
+        if (key === 'a') {
+          e.preventDefault();
+          setAddDialogOpen(true);
+        } else if (key === 'i') setSchematicTool('info');
+        else if (key === 'q') setSchematicTool('pan');
+        else if (key === 'z') setSchematicTool('zoom');
+        else if (key === 's') setSchematicTool('show');
+        else if (key === 'g') setSchematicTool('group');
+        else if (key === 'm') setSchematicTool('move');
+        else if (key === 'c') setSchematicTool('copy');
+        else if (key === 'f') setSchematicTool('mirror');
+        else if (key === 'r' && !pendingAddPart && !pendingInvokeGate) setSchematicTool('rotate');
+        else if (key === 'd') setSchematicTool('delete');
+        else if (key === 'k') setSchematicTool('invoke');
+        else if (key === 'n') setSchematicTool('net');
+        else if (key === 'w') setSchematicTool('wire');
+        else if (key === 'j') setSchematicTool('junction');
+        else if (key === 'l') setSchematicTool('label');
+        else if (key === 't') setSchematicTool('text');
+        else if (key === 'e') setSchematicTool('measure');
+      } else if (mode === 'board') {
+        if (key === 'i') setBoardTool('info');
+        else if (key === 'q') setBoardTool('pan');
+        else if (key === 'z') setBoardTool('zoom');
+        else if (key === 's') setBoardTool('show');
+        else if (key === 'g') setBoardTool('group');
+        else if (key === 'm') setBoardTool('move');
+        else if (key === 'f') setBoardTool('mirror');
+        else if (key === 'r') setBoardTool('rotate');
+        else if (key === 'l') setBoardTool('lock');
+        else if (key === 'u') setBoardTool('route');
+        else if (key === 'k') setBoardTool('ripup');
+        else if (key === 'v') setBoardTool('via');
+        else if (key === 'p') setBoardTool('polygon');
+        else if (key === 'w') setBoardTool('wire');
+        else if (key === 'b') setBoardTool('rect');
+        else if (key === 'c') setBoardTool('circle');
+        else if (key === 'h') setBoardTool('hole');
+        else if (key === 'e') setBoardTool('measure');
+        else if (key === 'x') setBoardTool('smash');
+        else if (key === 'n') setBoardTool('name');
+        else if (key === 't') setBoardTool('text');
+        else if (key === 'd') setBoardTool('delete');
+      }
+    };
+
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.key === 'Alt') setAltPressed(false);
+    };
+    const onBlur = () => setAltPressed(false);
+
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onBlur);
+    };
+  }, [
+    handleUndo,
+    handleRedo,
+    uid,
+    project,
+    editorLibraries,
+    triggerCloudAndGitSave,
+    showToast,
+    triggerZoom,
+    mode,
+    pendingAddPart,
+    pendingInvokeGate,
+    addDialogOpen,
+    gitModalOpen,
+    camModalOpen,
+    layerDialogOpen,
+    gridDialogOpen,
+    drcDialogOpen,
+    autorouterModalOpen,
+    netClassesModalOpen,
+    richTextModal,
+    invokeModalPart,
+    promptDialog,
+  ]);
+
+  // =========================================================================
+  // Schematic & Board Forward/Back Annotated Operations
+  // =========================================================================
+  const handleAddSheet = (
+    descriptionRaw?: string,
+    groupRaw?: string,
+    colorRaw?: string,
+    _insertAfter?: number
+  ) => {
+    mutateProject((prev) => {
+      const existingSheets: EagleSheetMeta[] =
+        prev.schematic.sheets && prev.schematic.sheets.length > 0
+          ? prev.schematic.sheets
+          : [{ number: 1, description: 'Hlavní zapojení' }];
+      const nextNum = Math.max(...existingSheets.map((s) => s.number), 1) + 1;
+      const desc = descriptionRaw?.trim() || `List ${nextNum}`;
+      const grp = groupRaw?.trim() || undefined;
+      const col = colorRaw?.trim() || undefined;
+      const nextSheetMeta: EagleSheetMeta = {
+        number: nextNum,
+        description: desc,
+        ...(grp ? { group: grp } : {}),
+        ...(col ? { color: col } : {}),
+      };
+      const nextSheets = [...existingSheets, nextSheetMeta];
+      // Add a standard EAGLE frame on the new sheet
+      const frameWires = [
+        { id: `f_${nextNum}_1`, x1: -10, y1: -50, x2: 145, y2: -50, width: 0.254, layer: 94, sheet: nextNum },
+        { id: `f_${nextNum}_2`, x1: 145, y1: -50, x2: 145, y2: 55, width: 0.254, layer: 94, sheet: nextNum },
+        { id: `f_${nextNum}_3`, x1: 145, y1: 55, x2: -10, y2: 55, width: 0.254, layer: 94, sheet: nextNum },
+        { id: `f_${nextNum}_4`, x1: -10, y1: 55, x2: -10, y2: -50, width: 0.254, layer: 94, sheet: nextNum },
+      ];
+      setActiveSheet(nextNum);
+      showToast(`Vytvořen nový list schématu ${nextNum}/${nextSheets.length}: ${desc}`);
+      return {
+        ...prev,
+        schematic: {
+          ...prev.schematic,
+          sheets: nextSheets,
+          plainWires: [...prev.schematic.plainWires, ...frameWires],
+          plainTexts: [
+            ...prev.schematic.plainTexts,
+            {
+              id: `ft_${nextNum}`,
+              x: 92,
+              y: -46,
+              size: 2.0,
+              layer: 94,
+              value: `${prev.name.toUpperCase()} — SHEET ${nextNum}: ${desc}`,
+              sheet: nextNum,
+            },
+          ],
+        },
+      };
+    });
+  };
+
+  const handleRenameSheet = (sheetNumber: number, descriptionRaw: string) => {
+    const desc = descriptionRaw.trim();
+    if (!desc) return;
+    handleUpdateSheetMeta(sheetNumber, { description: desc });
+  };
+
+  const handleUpdateSheetMeta = (
+    sheetNumber: number,
+    updates: { description?: string; group?: string; color?: string; notes?: string }
+  ) => {
+    mutateProject((prev) => {
+      const maxExisting = Math.max(
+        1,
+        sheetNumber,
+        ...(prev.schematic.sheets || []).map((s) => s.number)
+      );
+      const byNum = new Map<number, EagleSheetMeta>();
+      for (const s of prev.schematic.sheets || []) byNum.set(s.number, s);
+      const normalized: EagleSheetMeta[] = [];
+      for (let num = 1; num <= maxExisting; num++) {
+        const cur = byNum.get(num) || { number: num, description: num === 1 ? 'Hlavní zapojení' : `List ${num}` };
+        if (num === sheetNumber) {
+          normalized.push({
+            ...cur,
+            description: updates.description !== undefined ? updates.description.trim() || cur.description : cur.description,
+            group: updates.group !== undefined ? (updates.group.trim() || undefined) : cur.group,
+            color: updates.color !== undefined ? (updates.color.trim() || undefined) : cur.color,
+            notes: updates.notes !== undefined ? (updates.notes.trim() || undefined) : cur.notes,
+          });
+        } else {
+          normalized.push(cur);
+        }
+      }
+      return {
+        ...prev,
+        schematic: {
+          ...prev.schematic,
+          sheets: normalized,
+        },
+      };
+    });
+    showToast(`Metadata listu ${sheetNumber} aktualizována`);
+  };
+
+  const handleReorderSheet = (fromSheetNumber: number, toSheetNumber: number) => {
+    if (fromSheetNumber === toSheetNumber) return;
+    mutateProject((prev) => {
+      const existingSheets: EagleSheetMeta[] =
+        prev.schematic.sheets && prev.schematic.sheets.length > 0
+          ? [...prev.schematic.sheets].sort((a, b) => a.number - b.number)
+          : [{ number: 1, description: 'Hlavní zapojení' }];
+      const fromIdx = existingSheets.findIndex((s) => s.number === fromSheetNumber);
+      const toIdx = existingSheets.findIndex((s) => s.number === toSheetNumber);
+      if (fromIdx === -1 || toIdx === -1) return prev;
+
+      const reordered = [...existingSheets];
+      const [moved] = reordered.splice(fromIdx, 1);
+      reordered.splice(toIdx, 0, moved);
+
+      const sheetRemap = new Map<number, number>();
+      const renumberedSheets = reordered.map((s, idx) => {
+        sheetRemap.set(s.number, idx + 1);
+        return { ...s, number: idx + 1 };
+      });
+      const remap = (s?: number) => sheetRemap.get(s || 1) || 1;
+
+      setActiveSheet((cur) => remap(cur));
+      return {
+        ...prev,
+        schematic: {
+          ...prev.schematic,
+          sheets: renumberedSheets,
+          instances: prev.schematic.instances.map((i) => ({ ...i, sheet: remap(i.sheet) })),
+          plainWires: prev.schematic.plainWires.map((w) => ({ ...w, sheet: remap(w.sheet) })),
+          plainTexts: prev.schematic.plainTexts.map((t) => ({ ...t, sheet: remap(t.sheet) })),
+          nets: prev.schematic.nets.map((n) => ({
+            ...n,
+            segments: n.segments.map((seg) => ({
+              ...seg,
+              sheet: remap(seg.sheet),
+              wires: seg.wires.map((w) => ({ ...w, sheet: remap(w.sheet || seg.sheet) })),
+            })),
+          })),
+        },
+      };
+    });
+    showToast(`List ${fromSheetNumber} přesunut na pozici ${toSheetNumber}`);
+  };
+
+  const handleDuplicateSheet = (sheetNumber: number) => {
+    mutateProject((prev) => {
+      const existingSheets: EagleSheetMeta[] =
+        prev.schematic.sheets && prev.schematic.sheets.length > 0
+          ? [...prev.schematic.sheets].sort((a, b) => a.number - b.number)
+          : [{ number: 1, description: 'Hlavní zapojení' }];
+      const src = existingSheets.find((s) => s.number === sheetNumber) || {
+        number: sheetNumber,
+        description: `List ${sheetNumber}`,
+      };
+      const nextNum = Math.max(...existingSheets.map((s) => s.number), 1) + 1;
+      const clonedMeta: EagleSheetMeta = {
+        number: nextNum,
+        description: `${src.description} (kopie)`,
+        ...(src.group ? { group: src.group } : {}),
+        ...(src.color ? { color: src.color } : {}),
+        ...(src.notes ? { notes: src.notes } : {}),
+      };
+      const stamp = Date.now().toString(36);
+      const clonedWires = prev.schematic.plainWires
+        .filter((w) => (w.sheet || 1) === sheetNumber)
+        .map((w, idx) => ({ ...w, id: `dup_w_${nextNum}_${stamp}_${idx}`, sheet: nextNum }));
+      const clonedTexts = prev.schematic.plainTexts
+        .filter((t) => (t.sheet || 1) === sheetNumber)
+        .map((t, idx) => ({
+          ...t,
+          id: `dup_t_${nextNum}_${stamp}_${idx}`,
+          sheet: nextNum,
+          value: t.value.replace(new RegExp(`SHEET\\s+${sheetNumber}`, 'i'), `SHEET ${nextNum}`),
+        }));
+
+      setActiveSheet(nextNum);
+      showToast(`List ${sheetNumber} duplikován jako List ${nextNum}: ${clonedMeta.description}`);
+      return {
+        ...prev,
+        schematic: {
+          ...prev.schematic,
+          sheets: [...existingSheets, clonedMeta],
+          plainWires: [...prev.schematic.plainWires, ...clonedWires],
+          plainTexts: [...prev.schematic.plainTexts, ...clonedTexts],
+        },
+      };
+    });
+  };
+
+  const handleDeleteSheet = (sheetNumber: number) => {
+    mutateProject((prev) => {
+      const existingSheets: EagleSheetMeta[] =
+        prev.schematic.sheets && prev.schematic.sheets.length > 0
+          ? prev.schematic.sheets
+          : [{ number: 1, description: 'Hlavní zapojení' }];
+      if (existingSheets.length <= 1) return prev;
+
+      const removedPartNames = new Set(
+        prev.schematic.instances
+          .filter((inst) => (inst.sheet || 1) === sheetNumber)
+          .map((inst) => inst.part)
+      );
+      // Keep parts that still have at least one gate instance on another sheet
+      for (const inst of prev.schematic.instances) {
+        if ((inst.sheet || 1) !== sheetNumber) {
+          removedPartNames.delete(inst.part);
+        }
+      }
+
+      const rawRemainingSheets = existingSheets.filter((s) => s.number !== sheetNumber);
+      const sheetRemap = new Map<number, number>();
+      const renumberedSheets = rawRemainingSheets.map((s, idx) => {
+        sheetRemap.set(s.number, idx + 1);
+        return { ...s, number: idx + 1 };
+      });
+      const remapSheetNum = (s?: number) => sheetRemap.get(s || 1) || 1;
+
+      const cleaned: EagleProject = {
+        ...prev,
+        schematic: {
+          ...prev.schematic,
+          sheets: renumberedSheets,
+          parts: prev.schematic.parts.filter((p) => !removedPartNames.has(p.name)),
+          instances: prev.schematic.instances
+            .filter((i) => (i.sheet || 1) !== sheetNumber)
+            .map((i) => ({ ...i, sheet: remapSheetNum(i.sheet) })),
+          plainWires: prev.schematic.plainWires
+            .filter((w) => (w.sheet || 1) !== sheetNumber)
+            .map((w) => ({ ...w, sheet: remapSheetNum(w.sheet) })),
+          plainTexts: prev.schematic.plainTexts
+            .filter((t) => (t.sheet || 1) !== sheetNumber)
+            .map((t) => ({ ...t, sheet: remapSheetNum(t.sheet) })),
+          nets: prev.schematic.nets
+            .map((n) => ({
+              ...n,
+              segments: n.segments
+                .filter((s) => (s.sheet || 1) !== sheetNumber)
+                .map((s) => ({
+                  ...s,
+                  sheet: remapSheetNum(s.sheet),
+                  wires: s.wires.map((w) => ({ ...w, sheet: remapSheetNum(w.sheet || s.sheet) })),
+                  pinrefs: s.pinrefs.filter((pr) => !removedPartNames.has(pr.part)),
+                })),
+            }))
+            .filter((n) => n.segments.some((s) => s.wires.length > 0 || s.pinrefs.length > 0)),
+        },
+      };
+      setActiveSheet((cur) => Math.max(1, Math.min(cur > sheetNumber ? cur - 1 : cur, renumberedSheets.length)));
+      return syncSchematicToBoard(cleaned, editorLibraries);
+    });
+    showToast(`List ${sheetNumber} byl odstraněn`);
+  };
+
+  const handleMovePartsToSheet = (partNames: string[], targetSheet: number) => {
+    if (partNames.length === 0) return;
+    const partSet = new Set(partNames);
+    mutateProject((prev) => ({
+      ...prev,
+      schematic: {
+        ...prev.schematic,
+        instances: prev.schematic.instances.map((inst) =>
+          partSet.has(inst.part) ? { ...inst, sheet: targetSheet } : inst
+        ),
+      },
+    }));
+    setActiveSheet(targetSheet);
+    showToast(`Přesunuto ${partNames.length} součástek na list ${targetSheet}`);
+  };
+
+  const handlePlacePendingPart = (x: number, y: number, rot: number) => {
+    if (!pendingAddPart) return;
+    const { library, deviceset, existingPartName, gateName } = pendingAddPart;
+    const libShort = library.name.replace(/\.lbr$/i, '');
+    const allGates =
+      deviceset.gates && deviceset.gates.length > 0
+        ? deviceset.gates
+        : [{ name: 'G$1', symbol: deviceset.symbolName, x: 0, y: 0, addlevel: 'next' as const }];
+    const autoGates = allGates.filter((g) => g.addlevel !== 'request');
+    const requestGates = allGates.filter((g) => g.addlevel === 'request');
+
+    let nextPending: {
+      library: EagleLibrary;
+      deviceset: EagleDeviceSet;
+      existingPartName?: string;
+      gateName?: string;
+    } | null = pendingAddPart;
+    let toastMsg: string | null = null;
+
+    mutateProject((prev) => {
+      if (existingPartName && gateName) {
+        const alreadyPlaced = prev.schematic.instances.some(
+          (i) => i.part === existingPartName && i.gate === gateName
+        );
+        const updatedInstances = alreadyPlaced
+          ? prev.schematic.instances
+          : [
+              ...prev.schematic.instances,
+              {
+                id: `inst_${existingPartName}_${gateName}_${Date.now().toString(36)}`,
+                part: existingPartName,
+                gate: gateName,
+                x,
+                y,
+                rot,
+                sheet: activeSheet,
+              },
+            ];
+        const placedGateNames = new Set(
+          updatedInstances.filter((i) => i.part === existingPartName).map((i) => i.gate)
+        );
+        const nextAutoGate = autoGates.find((g) => !placedGateNames.has(g.name));
+        if (nextAutoGate) {
+          nextPending = {
+            library,
+            deviceset,
+            existingPartName,
+            gateName: nextAutoGate.name,
+          };
+          toastMsg = `Vložen blok ${existingPartName}${gateName} — další klik vloží ${existingPartName}${nextAutoGate.name}`;
+        } else {
+          nextPending = { library, deviceset };
+          toastMsg =
+            requestGates.length > 0
+              ? `Všechny funkční bloky ${existingPartName} vloženy — napájecí blok (${requestGates.map((g) => g.name).join(', ')}) vytáhnete nástrojem INVOKE (K)`
+              : `Všechny bloky ${existingPartName} vloženy`;
+        }
+        setSelectedPartName(existingPartName);
+        return syncSchematicToBoard(
+          { ...prev, schematic: { ...prev.schematic, instances: updatedInstances } },
+          editorLibraries
+        );
+      }
+
+      const partName = getNextPartName(prev, deviceset.prefix || 'U');
+      const firstGate = gateName || autoGates[0]?.name || allGates[0].name;
+      const updatedSch: EagleProject = {
+        ...prev,
+        schematic: {
+          ...prev.schematic,
+          parts: [
+            ...prev.schematic.parts,
+            {
+              name: partName,
+              library: libShort,
+              deviceset: deviceset.name,
+              device: deviceset.packageName,
+              value: deviceset.defaultValue || deviceset.name,
+            },
+          ],
+          instances: [
+            ...prev.schematic.instances,
+            {
+              id: `inst_${partName}_${firstGate}_${Date.now().toString(36)}`,
+              part: partName,
+              gate: firstGate,
+              x,
+              y,
+              rot,
+              sheet: activeSheet,
+            },
+          ],
+        },
+      };
+
+      const remainingAuto = autoGates.filter((g) => g.name !== firstGate);
+      if (remainingAuto.length > 0) {
+        nextPending = {
+          library,
+          deviceset,
+          existingPartName: partName,
+          gateName: remainingAuto[0].name,
+        };
+        toastMsg = `Vložen blok ${partName}${firstGate} — klikněte pro vložení ${partName}${remainingAuto[0].name} (Esc = konec)`;
+      } else if (requestGates.length > 0) {
+        nextPending = { library, deviceset };
+        toastMsg = `Vložena součástka ${partName} — skrytý blok (${requestGates.map((g) => g.name).join(', ')}) vytáhnete přes INVOKE (K)`;
+      } else {
+        nextPending = { library, deviceset };
+      }
+
+      setSelectedPartName(partName);
+      return syncSchematicToBoard(updatedSch, editorLibraries);
+    });
+
+    setPendingAddPart(nextPending);
+    if (toastMsg) showToast(toastMsg);
+  };
+
+  const handleOpenInvokeModal = (partName: string) => {
+    setInvokeModalPart(partName);
+  };
+
+  const handleStartPlaceInvokedGate = (partName: string, gateName: string) => {
+    const part = project.schematic.parts.find((p) => p.name === partName);
+    if (!part) return;
+    setInvokeModalPart(null);
+    setPendingAddPart(null);
+    setMode('schematic');
+    setPendingInvokeGate({
+      partName: part.name,
+      gateName,
+      libraryName: part.library,
+      devicesetName: part.deviceset,
+      deviceName: part.device,
+      value: part.value,
+    });
+    showToast(`Umístěte blok ${part.name}${gateName} kliknutím ve schématu (R / pravý klik = otočit, Esc = zrušit)`);
+  };
+
+  const handlePlaceInvokedGate = (partName: string, gateName: string, x: number, y: number, rot: number) => {
+    mutateProject((prev) => {
+      const exists = prev.schematic.instances.some((i) => i.part === partName && i.gate === gateName);
+      if (exists) return prev;
+      const next: EagleProject = {
+        ...prev,
+        schematic: {
+          ...prev.schematic,
+          instances: [
+            ...prev.schematic.instances,
+            {
+              id: `inst_${partName}_${gateName}_${Date.now().toString(36)}`,
+              part: partName,
+              gate: gateName,
+              x,
+              y,
+              rot,
+              mirrored: false,
+              sheet: activeSheet,
+            },
+          ],
+        },
+      };
+      return syncSchematicToBoard(next, editorLibraries);
+    });
+    setSelectedPartName(partName);
+    setPendingInvokeGate(null);
+    showToast(`Blok ${partName}${gateName} vložen na List ${activeSheet}`);
+  };
+
+  const handleQuickAddSupply = (supplyName: '+3V3' | '+5V' | 'GND') => {
+    const supplyLib = editorLibraries.find((l) => l.name.toLowerCase().includes('supply1'));
+    const ds = supplyLib?.devicesets[supplyName];
+    if (supplyLib && ds) {
+      setPendingAddPart({ library: supplyLib, deviceset: ds });
+      setSchematicTool('add');
+    }
+  };
+
+  const handleMoveInstancesAndWiresGroup = (
+    partMoves: { partName: string; gate?: string; dx: number; dy: number }[],
+    wireMoves: { netName: string; wireId: string; dx: number; dy: number }[]
+  ) => {
+    mutateProject((prev) =>
+      moveSchematicGroupContinuous(prev, editorLibraries, partMoves, wireMoves, false)
+    );
+  };
+
+  const handleRotateInstance = (partName: string) => {
+    mutateProject((prev) => ({
+      ...prev,
+      schematic: {
+        ...prev.schematic,
+        instances: prev.schematic.instances.map((i) => (i.part === partName ? { ...i, rot: (i.rot + 90) % 360 } : i)),
+      },
+    }));
+  };
+
+  const handleMirrorInstance = (partName: string) => {
+    mutateProject((prev) => ({
+      ...prev,
+      schematic: {
+        ...prev.schematic,
+        instances: prev.schematic.instances.map((i) =>
+          i.part === partName ? { ...i, mirrored: !i.mirrored } : i
+        ),
+      },
+    }));
+  };
+
+  const handleDeleteSelectionGroup = (partNames: string[], wires: SelectedSchematicWire[]) => {
+    const delPartSet = new Set(partNames);
+    const delWireSet = new Set(wires.map((w) => `${w.netName}::${w.wireId}`));
+    mutateProject((prev) => {
+      const cleaned: EagleProject = {
+        ...prev,
+        schematic: {
+          ...prev.schematic,
+          parts: prev.schematic.parts.filter((p) => !delPartSet.has(p.name)),
+          instances: prev.schematic.instances.filter((i) => !delPartSet.has(i.part)),
+          nets: prev.schematic.nets
+            .map((n) => ({
+              ...n,
+              segments: n.segments.map((s) => ({
+                ...s,
+                wires: s.wires.filter((w) => !delWireSet.has(`${n.name}::${w.id}`)),
+                pinrefs: s.pinrefs.filter((pr) => !delPartSet.has(pr.part)),
+              })),
+            }))
+            .filter((n) => n.segments.some((s) => s.wires.length > 0 || s.pinrefs.length > 0)),
+        },
+      };
+      return syncSchematicToBoard(cleaned, editorLibraries);
+    });
+    if (selectedPartName && delPartSet.has(selectedPartName)) setSelectedPartName(null);
+    if (selectedSchematicWire && delWireSet.has(`${selectedSchematicWire.netName}::${selectedSchematicWire.wireId}`)) {
+      setSelectedSchematicWire(null);
+    }
+  };
+
+  const handleDeletePart = (partName: string) => {
+    handleDeleteSelectionGroup([partName], []);
+  };
+
+  const handleRenameNet = (oldName: string, newNameRaw: string) => {
+    const newName = newNameRaw.trim();
+    if (!newName || newName === oldName) return;
+    mutateProject((prev) => {
+      const nextNets = prev.schematic.nets.map((n) => (n.name === oldName ? { ...n, name: newName } : n));
+      const nextSignals = prev.board.signals.map((s) => (s.name === oldName ? { ...s, name: newName } : s));
+      const nextOverrides = { ...(prev.netRuleOverrides || {}) };
+      if (nextOverrides[oldName]) {
+        nextOverrides[newName] = { ...nextOverrides[oldName], signalName: newName };
+        delete nextOverrides[oldName];
+      }
+      return syncSchematicToBoard(
+        {
+          ...prev,
+          netRuleOverrides: nextOverrides,
+          schematic: { ...prev.schematic, nets: nextNets },
+          board: { ...prev.board, signals: nextSignals },
+        },
+        editorLibraries
+      );
+    });
+    if (selectedSchematicWire?.netName === oldName) {
+      setSelectedSchematicWire({ ...selectedSchematicWire, netName: newName });
+    }
+    if (selectedBoardTrace?.signal === oldName) {
+      setSelectedBoardTrace({ ...selectedBoardTrace, signal: newName });
+    }
+    if (highlightedNetName === oldName) setHighlightedNetName(newName);
+    setIsolatedSignals((prev) => prev.map((s) => (s === oldName ? newName : s)));
+    showToast(`Síť přejmenována: ${oldName} → ${newName}`);
+  };
+
+  const handleUpdateSchematicWire = (
+    netName: string,
+    wireId: string,
+    updates: { width?: number; x1?: number; y1?: number; x2?: number; y2?: number }
+  ) => {
+    mutateProject((prev) => ({
+      ...prev,
+      schematic: {
+        ...prev.schematic,
+        nets: prev.schematic.nets.map((n) =>
+          n.name !== netName
+            ? n
+            : {
+                ...n,
+                segments: n.segments.map((seg) => ({
+                  ...seg,
+                  wires: seg.wires.map((w) => (w.id === wireId ? { ...w, ...updates } : w)),
+                })),
+              }
+        ),
+      },
+    }));
+  };
+
+  const handleApplyNetWireWidth = (netName: string, width: number) => {
+    if (!Number.isFinite(width) || width < 0.05 || width > 10) return;
+    mutateProject((prev) => ({
+      ...prev,
+      schematic: {
+        ...prev.schematic,
+        nets: prev.schematic.nets.map((n) =>
+          n.name !== netName
+            ? n
+            : {
+                ...n,
+                segments: n.segments.map((seg) => ({
+                  ...seg,
+                  wires: seg.wires.map((w) => ({ ...w, width })),
+                })),
+              }
+        ),
+      },
+    }));
+    showToast(`Tloušťka vodičů sítě ${netName} nastavena na ${width} mm`);
+  };
+
+  const handleChangePartPackage = (partName: string, newPackageName: string) => {
+    mutateProject((prev) => {
+      const next: EagleProject = {
+        ...prev,
+        schematic: {
+          ...prev.schematic,
+          parts: prev.schematic.parts.map((p) =>
+            p.name === partName ? { ...p, device: newPackageName } : p
+          ),
+        },
+        board: {
+          ...prev.board,
+          elements: prev.board.elements.map((e) =>
+            e.name === partName ? { ...e, packageName: newPackageName } : e
+          ),
+        },
+      };
+      return syncSchematicToBoard(next, editorLibraries);
+    });
+    showToast(`Pouzdro součástky ${partName} změněno na ${newPackageName}`);
+  };
+
+  const handleAddSchematicPlainWire = (x1: number, y1: number, x2: number, y2: number, layer = 94) => {
+    mutateProject((prev) => ({
+      ...prev,
+      schematic: {
+        ...prev.schematic,
+        plainWires: [
+          ...prev.schematic.plainWires,
+          {
+            id: `spw_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+            x1,
+            y1,
+            x2,
+            y2,
+            width: 0.254,
+            layer,
+            sheet: activeSheet,
+          },
+        ],
+      },
+    }));
+  };
+
+  const handleCopyPart = (partName: string) => {
+    const srcPart = project.schematic.parts.find((p) => p.name === partName);
+    const srcInst = project.schematic.instances.find((i) => i.part === partName);
+    if (!srcPart || !srcInst) return;
+    const prefixMatch = srcPart.name.match(/^[A-Za-z]+/);
+    const prefix = prefixMatch ? prefixMatch[0] : 'U';
+
+    mutateProject((prev) => {
+      const nextName = getNextPartName(prev, prefix);
+      const next: EagleProject = {
+        ...prev,
+        schematic: {
+          ...prev.schematic,
+          parts: [...prev.schematic.parts, { ...srcPart, name: nextName }],
+          instances: [
+            ...prev.schematic.instances,
+            {
+              ...srcInst,
+              id: `inst_${nextName}_${Date.now().toString(36)}`,
+              part: nextName,
+              x: srcInst.x + 10.16,
+              y: srcInst.y - 5.08,
+              sheet: activeSheet,
+            },
+          ],
+        },
+      };
+      setSelectedPartName(nextName);
+      return syncSchematicToBoard(next, editorLibraries);
+    });
+  };
+
+  const handleUpdatePartProp = (
+    partName: string,
+    updates: { newName?: string; value?: string; x?: number; y?: number; rot?: number; mirrored?: boolean; locked?: boolean }
+  ) => {
+    mutateProject((prev) => {
+      const targetName = updates.newName?.trim() || partName;
+      const renamed = targetName !== partName;
+
+      const nextParts = prev.schematic.parts.map((p) =>
+        p.name === partName
+          ? { ...p, name: targetName, value: updates.value !== undefined ? updates.value : p.value }
+          : p
+      );
+      const nextInstances = prev.schematic.instances.map((i) =>
+        i.part === partName
+          ? {
+              ...i,
+              part: targetName,
+              x: mode === 'schematic' && updates.x !== undefined ? updates.x : i.x,
+              y: mode === 'schematic' && updates.y !== undefined ? updates.y : i.y,
+              rot: mode === 'schematic' && updates.rot !== undefined ? updates.rot : i.rot,
+              mirrored: mode === 'schematic' && updates.mirrored !== undefined ? updates.mirrored : i.mirrored,
+            }
+          : i
+      );
+      const nextNets = renamed
+        ? prev.schematic.nets.map((n) => ({
+            ...n,
+            segments: n.segments.map((s) => ({
+              ...s,
+              pinrefs: s.pinrefs.map((pr) => (pr.part === partName ? { ...pr, part: targetName } : pr)),
+            })),
+          }))
+        : prev.schematic.nets;
+
+      const nextElements = prev.board.elements.map((el) =>
+        el.name === partName
+          ? {
+              ...el,
+              name: targetName,
+              value: updates.value !== undefined ? updates.value : el.value,
+              x: mode === 'board' && updates.x !== undefined ? updates.x : el.x,
+              y: mode === 'board' && updates.y !== undefined ? updates.y : el.y,
+              rot: mode === 'board' && updates.rot !== undefined ? updates.rot : el.rot,
+              mirrored: mode === 'board' && updates.mirrored !== undefined ? updates.mirrored : el.mirrored,
+              locked: updates.locked !== undefined ? updates.locked : el.locked,
+            }
+          : el
+      );
+
+      const nextSignals = renamed
+        ? prev.board.signals.map((sig) => ({
+            ...sig,
+            contactrefs: sig.contactrefs.map((c) => (c.element === partName ? { ...c, element: targetName } : c)),
+          }))
+        : prev.board.signals;
+
+      if (renamed) setSelectedPartName(targetName);
+      return {
+        ...prev,
+        schematic: { ...prev.schematic, parts: nextParts, instances: nextInstances, nets: nextNets },
+        board: { ...prev.board, elements: nextElements, signals: nextSignals },
+      };
+    });
+  };
+
+  const openInlinePrompt = (title: string, label: string, initialValue: string, onConfirm: (val: string) => void) => {
+    setPromptValue(initialValue);
+    setPromptDialog({ title, label, initialValue, onConfirm });
+  };
+
+  const handleAddNetWire = (
+    x1: number,
+    y1: number,
+    x2: number,
+    y2: number,
+    startPin?: { part: string; pin: string },
+    endPin?: { part: string; pin: string }
+  ) => {
+    mutateProject((prev) => {
+      const eps = 0.6;
+      // Check if endpoint touches an existing net on the same activeSheet
+      const targetNetIdx = prev.schematic.nets.findIndex((net) =>
+        net.segments.some(
+          (seg) =>
+            (seg.sheet || 1) === activeSheet &&
+            seg.wires.some(
+              (w) =>
+                (w.sheet || seg.sheet || 1) === activeSheet &&
+                (Math.hypot(w.x1 - x1, w.y1 - y1) < eps ||
+                  Math.hypot(w.x2 - x1, w.y2 - y1) < eps ||
+                  Math.hypot(w.x1 - x2, w.y1 - y2) < eps ||
+                  Math.hypot(w.x2 - x2, w.y2 - y2) < eps)
+            )
+        )
+      );
+
+      const newWire = {
+        id: `nw_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+        x1,
+        y1,
+        x2,
+        y2,
+        width: 0.1524,
+        layer: 91,
+        sheet: activeSheet,
+      };
+
+      const addedRefs = [startPin, endPin]
+        .filter((p): p is { part: string; pin: string } => Boolean(p))
+        .map((p) => ({ part: p.part, gate: 'G$1', pin: p.pin }));
+
+      const nextNets = [...prev.schematic.nets];
+      if (targetNetIdx >= 0) {
+        const net = nextNets[targetNetIdx];
+        const segIdx = net.segments.findIndex((s) => (s.sheet || 1) === activeSheet);
+        if (segIdx >= 0) {
+          const seg = net.segments[segIdx];
+          const updatedSegments = [...net.segments];
+          updatedSegments[segIdx] = {
+            ...seg,
+            sheet: activeSheet,
+            wires: [...seg.wires, newWire],
+            pinrefs: [...seg.pinrefs, ...addedRefs],
+          };
+          nextNets[targetNetIdx] = { ...net, segments: updatedSegments };
+        } else {
+          nextNets[targetNetIdx] = {
+            ...net,
+            segments: [
+              ...net.segments,
+              {
+                id: `seg_${Date.now().toString(36)}`,
+                sheet: activeSheet,
+                wires: [newWire],
+                junctions: [],
+                labels: [],
+                pinrefs: addedRefs,
+              },
+            ],
+          };
+        }
+      } else {
+        const netName = `N$${nextNets.length + 1}`;
+        nextNets.push({
+          name: netName,
+          netClass: 0,
+          segments: [
+            {
+              id: `seg_${Date.now().toString(36)}`,
+              sheet: activeSheet,
+              wires: [newWire],
+              junctions: [],
+              labels: [],
+              pinrefs: addedRefs,
+            },
+          ],
+        });
+      }
+
+      return syncSchematicToBoard(
+        { ...prev, schematic: { ...prev.schematic, nets: nextNets } },
+        editorLibraries
+      );
+    });
+  };
+
+  const handleDeleteNetWire = (netName: string, wireId: string) => {
+    mutateProject((prev) => {
+      const nextNets = prev.schematic.nets
+        .map((n) =>
+          n.name !== netName
+            ? n
+            : {
+                ...n,
+                segments: n.segments.map((s) => ({
+                  ...s,
+                  wires: s.wires.filter((w) => w.id !== wireId),
+                })),
+              }
+        )
+        .filter((n) => n.segments.some((s) => s.wires.length > 0 || s.pinrefs.length > 0));
+      return syncSchematicToBoard({ ...prev, schematic: { ...prev.schematic, nets: nextNets } }, editorLibraries);
+    });
+  };
+
+  const handleAddJunction = (x: number, y: number) => {
+    mutateProject((prev) => {
+      if (prev.schematic.nets.length === 0) return prev;
+      const nextNets = [...prev.schematic.nets];
+      // Find the closest net segment on the current sheet
+      let targetNetIdx = nextNets.findIndex((n) => n.segments.some((s) => (s.sheet || 1) === activeSheet));
+      if (targetNetIdx < 0) targetNetIdx = 0;
+      const targetNet = nextNets[targetNetIdx];
+      const segIdx = Math.max(
+        0,
+        targetNet.segments.findIndex((s) => (s.sheet || 1) === activeSheet)
+      );
+      const seg = targetNet.segments[segIdx];
+      if (!seg) return prev;
+      const updatedSegments = [...targetNet.segments];
+      updatedSegments[segIdx] = {
+        ...seg,
+        sheet: activeSheet,
+        junctions: [...seg.junctions, { id: `j_${Date.now().toString(36)}`, x, y }],
+      };
+      nextNets[targetNetIdx] = {
+        ...targetNet,
+        segments: updatedSegments,
+      };
+      return { ...prev, schematic: { ...prev.schematic, nets: nextNets } };
+    });
+  };
+
+  const handleAddNetLabel = (x: number, y: number, explicitNetName?: string) => {
+    const netName = explicitNetName || highlightedNetName || project.schematic.nets[0]?.name;
+    if (!netName) return;
+    mutateProject((prev) => ({
+      ...prev,
+      schematic: {
+        ...prev.schematic,
+        nets: prev.schematic.nets.map((n) => {
+          if (n.name !== netName) return n;
+          const segIdx = n.segments.findIndex((s) => (s.sheet || 1) === activeSheet);
+          const targetIdx = segIdx >= 0 ? segIdx : 0;
+          if (!n.segments[targetIdx]) return n;
+          const updatedSegments = [...n.segments];
+          updatedSegments[targetIdx] = {
+            ...updatedSegments[targetIdx],
+            labels: [
+              ...updatedSegments[targetIdx].labels,
+              { id: `lbl_${Date.now().toString(36)}`, x, y, size: 1.524, layer: 95, xref: true },
+            ],
+          };
+          return { ...n, segments: updatedSegments };
+        }),
+      },
+    }));
+  };
+
+  const handleAddPlainText = (x: number, y: number) => {
+    setRichTextModal({
+      mode: 'schematic',
+      editingId: null,
+      x: Number(x.toFixed(3)),
+      y: Number(y.toFixed(3)),
+      initialValues: {
+        value: '',
+        size: 1.778,
+        layer: 97,
+        rot: 0,
+        font: 'proportional',
+        bold: false,
+        italic: false,
+        align: 'left',
+        lineSpacing: 1.35,
+        color: '',
+      },
+    });
+  };
+
+  const handleEditSchematicPlainText = (textId: string) => {
+    const found = project.schematic.plainTexts.find((t) => t.id === textId);
+    if (!found) return;
+    setRichTextModal({
+      mode: 'schematic',
+      editingId: textId,
+      x: found.x,
+      y: found.y,
+      initialValues: found,
+    });
+  };
+
+  const handleMoveSchematicPlainText = (textId: string, dx: number, dy: number) => {
+    if (Math.abs(dx) < 1e-6 && Math.abs(dy) < 1e-6) return;
+    mutateProject((prev) => ({
+      ...prev,
+      schematic: {
+        ...prev.schematic,
+        plainTexts: prev.schematic.plainTexts.map((t) =>
+          t.id === textId ? { ...t, x: Number((t.x + dx).toFixed(4)), y: Number((t.y + dy).toFixed(4)) } : t
+        ),
+      },
+    }));
+  };
+
+  const handleRotateSchematicPlainText = (textId: string) => {
+    mutateProject((prev) => ({
+      ...prev,
+      schematic: {
+        ...prev.schematic,
+        plainTexts: prev.schematic.plainTexts.map((t) =>
+          t.id === textId ? { ...t, rot: ((t.rot || 0) + 90) % 360 } : t
+        ),
+      },
+    }));
+  };
+
+  const handleDeleteSchematicPlainText = (textId: string) => {
+    mutateProject((prev) => ({
+      ...prev,
+      schematic: {
+        ...prev.schematic,
+        plainTexts: prev.schematic.plainTexts.filter((t) => t.id !== textId),
+      },
+    }));
+  };
+
+  const handleMoveSchematicNetLabel = (
+    netName: string,
+    segIdx: number,
+    labelIdx: number,
+    dx: number,
+    dy: number
+  ) => {
+    if (Math.abs(dx) < 1e-6 && Math.abs(dy) < 1e-6) return;
+    mutateProject((prev) => ({
+      ...prev,
+      schematic: {
+        ...prev.schematic,
+        nets: prev.schematic.nets.map((n) => {
+          if (n.name !== netName) return n;
+          return {
+            ...n,
+            segments: n.segments.map((seg, sIdx) =>
+              sIdx !== segIdx
+                ? seg
+                : {
+                    ...seg,
+                    labels: seg.labels.map((lbl, lIdx) =>
+                      lIdx !== labelIdx
+                        ? lbl
+                        : {
+                            ...lbl,
+                            x: Number((lbl.x + dx).toFixed(4)),
+                            y: Number((lbl.y + dy).toFixed(4)),
+                          }
+                    ),
+                  }
+            ),
+          };
+        }),
+      },
+    }));
+  };
+
+  const handleRotateSchematicNetLabel = (netName: string, segIdx: number, labelIdx: number) => {
+    mutateProject((prev) => ({
+      ...prev,
+      schematic: {
+        ...prev.schematic,
+        nets: prev.schematic.nets.map((n) => {
+          if (n.name !== netName) return n;
+          return {
+            ...n,
+            segments: n.segments.map((seg, sIdx) =>
+              sIdx !== segIdx
+                ? seg
+                : {
+                    ...seg,
+                    labels: seg.labels.map((lbl, lIdx) =>
+                      lIdx !== labelIdx ? lbl : { ...lbl, rot: ((lbl.rot || 0) + 90) % 360 }
+                    ),
+                  }
+            ),
+          };
+        }),
+      },
+    }));
+  };
+
+  const handleDeleteSchematicNetLabel = (netName: string, segIdx: number, labelIdx: number) => {
+    mutateProject((prev) => ({
+      ...prev,
+      schematic: {
+        ...prev.schematic,
+        nets: prev.schematic.nets.map((n) => {
+          if (n.name !== netName) return n;
+          return {
+            ...n,
+            segments: n.segments.map((seg, sIdx) =>
+              sIdx !== segIdx
+                ? seg
+                : {
+                    ...seg,
+                    labels: seg.labels.filter((_, lIdx) => lIdx !== labelIdx),
+                  }
+            ),
+          };
+        }),
+      },
+    }));
+  };
+
+  // Board Multi-Signal Isolation handlers
+  const handleToggleIsolateMode = useCallback(() => {
+    setIsolateModeActive((active) => {
+      if (active) {
+        setIsolatedSignals([]);
+        return false;
+      }
+      if (highlightedNetName) {
+        setIsolatedSignals([highlightedNetName]);
+      }
+      return true;
+    });
+  }, [highlightedNetName]);
+
+  const handleToggleIsolatedSignal = useCallback(
+    (signalName: string, action: 'toggle' | 'only' | 'remove' = 'toggle') => {
+      if (action === 'only') {
+        setIsolatedSignals([signalName]);
+        setIsolateModeActive(true);
+        return;
+      }
+      if (action === 'remove') {
+        setIsolatedSignals((prev) => {
+          const next = prev.filter((s) => s !== signalName);
+          if (next.length === 0) setIsolateModeActive(false);
+          return next;
+        });
+        return;
+      }
+      // action === 'toggle'
+      if (!isolateModeActive) {
+        const seed =
+          highlightedNetName && highlightedNetName !== signalName
+            ? [highlightedNetName, signalName]
+            : [signalName];
+        setIsolatedSignals(seed);
+        setIsolateModeActive(true);
+      } else {
+        setIsolatedSignals((prev) => {
+          const exists = prev.includes(signalName);
+          const next = exists ? prev.filter((s) => s !== signalName) : [...prev, signalName];
+          if (next.length === 0) setIsolateModeActive(false);
+          return next;
+        });
+      }
+    },
+    [isolateModeActive, highlightedNetName]
+  );
+
+  const handleClearIsolatedSignals = useCallback(() => {
+    setIsolateModeActive(false);
+    setIsolatedSignals([]);
+  }, []);
+
+  // Board Text, Smashed Attributes & SMASH tool handlers
+  const handleAddBoardPlainText = (x: number, y: number, layer = 21) => {
+    setRichTextModal({
+      mode: 'board',
+      editingId: null,
+      x: Number(x.toFixed(3)),
+      y: Number(y.toFixed(3)),
+      initialValues: {
+        value: '',
+        size: 1.27,
+        layer,
+        rot: 0,
+        font: 'vector',
+        bold: false,
+        italic: false,
+        align: 'left',
+        lineSpacing: 1.35,
+        color: '',
+      },
+    });
+  };
+
+  const handleEditBoardPlainText = (textId: string) => {
+    const found = project.board.plainTexts.find((t) => t.id === textId);
+    if (!found) return;
+    setRichTextModal({
+      mode: 'board',
+      editingId: textId,
+      x: found.x,
+      y: found.y,
+      initialValues: found,
+    });
+  };
+
+  const handleSaveRichText = (values: RichTextFormValues) => {
+    if (!richTextModal || !values.value.trim()) {
+      setRichTextModal(null);
+      return;
+    }
+    const { mode: targetMode, editingId, x, y } = richTextModal;
+    const richFields: Partial<EagleText> = {
+      value: values.value,
+      size: values.size,
+      layer: values.layer,
+      rot: values.rot,
+      font: values.font,
+      bold: values.bold,
+      italic: values.italic,
+      align: values.align,
+      lineSpacing: values.lineSpacing,
+      color: values.color || undefined,
+    };
+
+    if (targetMode === 'schematic') {
+      mutateProject((prev) => ({
+        ...prev,
+        schematic: {
+          ...prev.schematic,
+          plainTexts: editingId
+            ? prev.schematic.plainTexts.map((t) => (t.id === editingId ? { ...t, ...richFields } : t))
+            : [
+                ...prev.schematic.plainTexts,
+                {
+                  id: `pt_${Date.now().toString(36)}`,
+                  x,
+                  y,
+                  size: values.size,
+                  layer: values.layer,
+                  value: values.value,
+                  rot: values.rot,
+                  font: values.font,
+                  bold: values.bold,
+                  italic: values.italic,
+                  align: values.align,
+                  lineSpacing: values.lineSpacing,
+                  color: values.color || undefined,
+                  sheet: activeSheet,
+                },
+              ],
+        },
+      }));
+    } else {
+      const mirrored = values.layer === 22 || values.layer === 26 || values.layer === 16;
+      mutateProject((prev) => ({
+        ...prev,
+        board: {
+          ...prev.board,
+          plainTexts: editingId
+            ? prev.board.plainTexts.map((t) =>
+                t.id === editingId ? { ...t, ...richFields, mirrored } : t
+              )
+            : [
+                ...prev.board.plainTexts,
+                {
+                  id: `bpt_${Date.now().toString(36)}`,
+                  x,
+                  y,
+                  size: values.size,
+                  layer: values.layer,
+                  value: values.value,
+                  rot: values.rot,
+                  mirrored,
+                  font: values.font,
+                  bold: values.bold,
+                  italic: values.italic,
+                  align: values.align,
+                  lineSpacing: values.lineSpacing,
+                  color: values.color || undefined,
+                },
+              ],
+        },
+      }));
+    }
+    setRichTextModal(null);
+  };
+
+  const handleMoveBoardText = (target: SelectedBoardText, dx: number, dy: number) => {
+    if (Math.abs(dx) < 1e-6 && Math.abs(dy) < 1e-6) return;
+    if (target.kind === 'plain') {
+      mutateProject((prev) => ({
+        ...prev,
+        board: {
+          ...prev.board,
+          plainTexts: prev.board.plainTexts.map((t) =>
+            t.id === target.textId
+              ? { ...t, x: Number((t.x + dx).toFixed(4)), y: Number((t.y + dy).toFixed(4)) }
+              : t
+          ),
+        },
+      }));
+    } else {
+      mutateProject((prev) => ({
+        ...prev,
+        board: {
+          ...prev.board,
+          elements: prev.board.elements.map((el) =>
+            el.name !== target.elementName
+              ? el
+              : {
+                  ...el,
+                  smashed: true,
+                  attributes: (el.attributes || []).map((attr) =>
+                    attr.name.toUpperCase() === target.attrName.toUpperCase()
+                      ? { ...attr, x: Number((attr.x + dx).toFixed(4)), y: Number((attr.y + dy).toFixed(4)) }
+                      : attr
+                  ),
+                }
+          ),
+        },
+      }));
+    }
+  };
+
+  const handleRotateBoardText = (target: SelectedBoardText) => {
+    if (target.kind === 'plain') {
+      mutateProject((prev) => ({
+        ...prev,
+        board: {
+          ...prev.board,
+          plainTexts: prev.board.plainTexts.map((t) =>
+            t.id === target.textId ? { ...t, rot: ((t.rot || 0) + 90) % 360 } : t
+          ),
+        },
+      }));
+    } else {
+      mutateProject((prev) => ({
+        ...prev,
+        board: {
+          ...prev.board,
+          elements: prev.board.elements.map((el) =>
+            el.name !== target.elementName
+              ? el
+              : {
+                  ...el,
+                  attributes: (el.attributes || []).map((attr) =>
+                    attr.name.toUpperCase() === target.attrName.toUpperCase()
+                      ? { ...attr, rot: ((attr.rot || 0) + 90) % 360 }
+                      : attr
+                  ),
+                }
+          ),
+        },
+      }));
+    }
+  };
+
+  const handleDeleteBoardPlainText = (textId: string) => {
+    mutateProject((prev) => ({
+      ...prev,
+      board: {
+        ...prev.board,
+        plainTexts: prev.board.plainTexts.filter((t) => t.id !== textId),
+      },
+    }));
+  };
+
+  const handleSmashElement = (elementName: string) => {
+    const el = project.board.elements.find((e) => e.name === elementName);
+    if (!el) return;
+    const pkg = findPackage(editorLibraries, el.library, el.packageName);
+    const existingAttrs = el.attributes ? [...el.attributes] : [];
+    const hasNameAttr = existingAttrs.some((a) => a.name.toUpperCase() === 'NAME');
+    const hasValueAttr = existingAttrs.some((a) => a.name.toUpperCase() === 'VALUE');
+
+    if (el.smashed && hasNameAttr && hasValueAttr) {
+      showToast(`Popisky součástky ${elementName} jsou již oddělené — uchopte jejich anchor bod (+) nástrojem MOVE`);
+      return;
+    }
+
+    const nextAttrs = [...existingAttrs];
+    if (!hasNameAttr) {
+      const pkgNameTxt = pkg?.texts.find((t) => t.value.trim().toUpperCase() === '>NAME');
+      const pos = pkgNameTxt
+        ? transformPoint(pkgNameTxt.x, pkgNameTxt.y, el.x, el.y, el.rot, el.mirrored)
+        : { x: el.x, y: el.y + 2.2 };
+      nextAttrs.push({
+        name: 'NAME',
+        x: Number(pos.x.toFixed(3)),
+        y: Number(pos.y.toFixed(3)),
+        size: pkgNameTxt?.size || 1.0,
+        layer: el.mirrored ? 26 : 25,
+        rot: ((pkgNameTxt?.rot || 0) + el.rot) % 360,
+        mirrored: Boolean(el.mirrored),
+        display: 'value',
+      });
+    }
+    if (!hasValueAttr) {
+      const pkgValTxt = pkg?.texts.find((t) => t.value.trim().toUpperCase() === '>VALUE');
+      const pos = pkgValTxt
+        ? transformPoint(pkgValTxt.x, pkgValTxt.y, el.x, el.y, el.rot, el.mirrored)
+        : { x: el.x, y: el.y - 2.2 };
+      nextAttrs.push({
+        name: 'VALUE',
+        x: Number(pos.x.toFixed(3)),
+        y: Number(pos.y.toFixed(3)),
+        size: pkgValTxt?.size || 0.9,
+        layer: el.mirrored ? 28 : 27,
+        rot: ((pkgValTxt?.rot || 0) + el.rot) % 360,
+        mirrored: Boolean(el.mirrored),
+        display: 'value',
+      });
+    }
+
+    mutateProject((prev) => ({
+      ...prev,
+      board: {
+        ...prev.board,
+        elements: prev.board.elements.map((item) =>
+          item.name === elementName ? { ...item, smashed: true, attributes: nextAttrs } : item
+        ),
+      },
+    }));
+    showToast(`Součástka ${elementName} rozdělena (SMASH) — popisky >NAME a >VALUE lze přesouvat za jejich anchor bod (+)`);
+  };
+
+  // Board-specific mutations
+  const handleMoveElementsAndTracesGroup = (
+    elementMoves: { name: string; dx: number; dy: number }[],
+    traceMoves: { signal: string; wireId: string; dx: number; dy: number }[]
+  ) => {
+    mutateProject((prev) => ({
+      ...prev,
+      board: moveBoardGroupContinuous(prev.board, editorLibraries, elementMoves, traceMoves, false),
+    }));
+  };
+
+  const handleUpdateBoardTrace = (
+    signal: string,
+    wireId: string,
+    updates: { layer?: number; width?: number; x1?: number; y1?: number; x2?: number; y2?: number }
+  ) => {
+    mutateProject((prev) => ({
+      ...prev,
+      board: {
+        ...prev.board,
+        signals: prev.board.signals.map((s) =>
+          s.name !== signal
+            ? s
+            : {
+                ...s,
+                wires: s.wires.map((w) => (w.id === wireId ? { ...w, ...updates } : w)),
+              }
+        ),
+      },
+    }));
+  };
+
+  const handleApplySignalTraceWidth = (signalName: string, width: number) => {
+    if (!Number.isFinite(width) || width < 0.08 || width > 10) return;
+    mutateProject((prev) => ({
+      ...prev,
+      netRuleOverrides: {
+        ...(prev.netRuleOverrides || {}),
+        [signalName]: {
+          ...(prev.netRuleOverrides?.[signalName] || { signalName }),
+          signalName,
+          widthMm: width,
+        },
+      },
+      board: {
+        ...prev.board,
+        signals: prev.board.signals.map((s) =>
+          s.name !== signalName
+            ? s
+            : {
+                ...s,
+                wires: s.wires.map((w) => ({ ...w, width })),
+              }
+        ),
+      },
+    }));
+    showToast(`Šířka všech tras signálu ${signalName} nastavena na ${width} mm`);
+  };
+
+  const handleDeleteTracesGroup = (traces: SelectedBoardTrace[]) => {
+    const delSet = new Set(traces.map((t) => `${t.signal}::${t.wireId}`));
+    mutateProject((prev) => ({
+      ...prev,
+      board: {
+        ...prev.board,
+        signals: prev.board.signals.map((s) => ({
+          ...s,
+          wires: s.wires.filter((w) => !delSet.has(`${s.name}::${w.id}`)),
+        })),
+      },
+    }));
+    if (selectedBoardTrace && delSet.has(`${selectedBoardTrace.signal}::${selectedBoardTrace.wireId}`)) {
+      setSelectedBoardTrace(null);
+    }
+  };
+
+  const handleToggleElementLock = (name: string) => {
+    mutateProject((prev) => ({
+      ...prev,
+      board: {
+        ...prev.board,
+        elements: prev.board.elements.map((e) => (e.name === name ? { ...e, locked: !e.locked } : e)),
+      },
+    }));
+  };
+
+  const handleRotateElement = (name: string) => {
+    mutateProject((prev) => ({
+      ...prev,
+      board: {
+        ...prev.board,
+        elements: prev.board.elements.map((e) =>
+          e.name === name && !e.locked ? { ...e, rot: (e.rot + 90) % 360 } : e
+        ),
+      },
+    }));
+  };
+
+  const handleMirrorElement = (name: string) => {
+    mutateProject((prev) => ({
+      ...prev,
+      board: {
+        ...prev.board,
+        elements: prev.board.elements.map((e) =>
+          e.name === name && !e.locked ? { ...e, mirrored: !e.mirrored } : e
+        ),
+      },
+    }));
+  };
+
+  const handleAddTraceSegment = (
+    signalName: string,
+    x1: number,
+    y1: number,
+    x2: number,
+    y2: number,
+    layer: number,
+    width: number
+  ) => {
+    mutateProject((prev) => {
+      const exists = prev.board.signals.some((s) => s.name === signalName);
+      const wire = {
+        id: `tr_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+        x1,
+        y1,
+        x2,
+        y2,
+        width,
+        layer,
+      };
+      const nextSignals = exists
+        ? prev.board.signals.map((s) => (s.name === signalName ? { ...s, wires: [...s.wires, wire] } : s))
+        : [...prev.board.signals, { name: signalName, contactrefs: [], wires: [wire], vias: [], polygons: [] }];
+      return { ...prev, board: { ...prev.board, signals: nextSignals } };
+    });
+  };
+
+  const handleAddVia = (signalName: string, x: number, y: number) => {
+    mutateProject((prev) => {
+      const sigRules = resolveSignalRules(prev, signalName, routeConfig);
+      const via = {
+        id: `via_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+        x,
+        y,
+        drill: Math.max(routeConfig.viaDrillMm, sigRules.viaDrillMm),
+        diameter: Math.max(routeConfig.viaDiameterMm, sigRules.viaDiameterMm),
+        extent: '1-16',
+        shape: routeConfig.viaShape,
+      };
+      const exists = prev.board.signals.some((s) => s.name === signalName);
+      const nextSignals = exists
+        ? prev.board.signals.map((s) => (s.name === signalName ? { ...s, vias: [...s.vias, via] } : s))
+        : [...prev.board.signals, { name: signalName, contactrefs: [], wires: [], vias: [via], polygons: [] }];
+      return { ...prev, board: { ...prev.board, signals: nextSignals } };
+    });
+  };
+
+  const handleAddPolygonPour = (vertices: { x: number; y: number }[], layer: number) => {
+    const defaultSig = polygonConfig.signalName || highlightedNetName || 'GND';
+    const layerLabel = `${layer} ${getCopperLayerName(layer)}`;
+    openInlinePrompt(
+      'Název signálu pro měděnou plochu (POLYGON / GND Plane)',
+      `Signál pro rozlití na vrstvě ${layerLabel} (Isolate: ${polygonConfig.isolateMm} mm, Pour: ${polygonConfig.pour.toUpperCase()}, Thermals: ${polygonConfig.thermals ? 'ON' : 'OFF'})`,
+      defaultSig,
+      (sigNameRaw) => {
+        const sigName = sigNameRaw.trim().toUpperCase() || 'GND';
+        setPolygonConfig((prev) => ({ ...prev, signalName: sigName, layer }));
+        mutateProject((prev) => {
+          const poly = {
+            id: `poly_${Date.now().toString(36)}`,
+            layer,
+            width: polygonConfig.widthMm,
+            isolate: polygonConfig.isolateMm,
+            pour: polygonConfig.pour,
+            thermals: polygonConfig.thermals,
+            orphans: polygonConfig.orphans,
+            spacing: polygonConfig.spacingMm,
+            rank: polygonConfig.rank,
+            vertices,
+          };
+          const exists = prev.board.signals.some((s) => s.name === sigName);
+          const nextSignals = exists
+            ? prev.board.signals.map((s) => (s.name === sigName ? { ...s, polygons: [...s.polygons, poly] } : s))
+            : [...prev.board.signals, { name: sigName, contactrefs: [], wires: [], vias: [], polygons: [poly] }];
+          return { ...prev, board: { ...prev.board, signals: nextSignals } };
+        });
+        showToast(
+          `Měděná plocha (${sigName}, ${layerLabel}, Isolate ${polygonConfig.isolateMm} mm) rozlita`
+        );
+      }
+    );
+  };
+
+  const handlePourFullBoardGroundPlane = () => {
+    const sigName = (polygonConfig.signalName || 'GND').trim().toUpperCase();
+    const targetLayer = polygonConfig.layer;
+
+    mutateProject((prev) => {
+      const dimWires = prev.board.plainWires.filter((w) => w.layer === 20);
+      let minX = 0;
+      let minY = 0;
+      let maxX = prev.board.widthMm || 60;
+      let maxY = prev.board.heightMm || 40;
+      if (dimWires.length > 0) {
+        minX = Math.min(...dimWires.flatMap((w) => [w.x1, w.x2]));
+        minY = Math.min(...dimWires.flatMap((w) => [w.y1, w.y2]));
+        maxX = Math.max(...dimWires.flatMap((w) => [w.x1, w.x2]));
+        maxY = Math.max(...dimWires.flatMap((w) => [w.y1, w.y2]));
+      }
+      const inset = Math.max(0.25, prev.board.drc.boardEdgeClearanceMm || 0.4);
+      const vertices = [
+        { x: Number((minX + inset).toFixed(3)), y: Number((minY + inset).toFixed(3)) },
+        { x: Number((maxX - inset).toFixed(3)), y: Number((minY + inset).toFixed(3)) },
+        { x: Number((maxX - inset).toFixed(3)), y: Number((maxY - inset).toFixed(3)) },
+        { x: Number((minX + inset).toFixed(3)), y: Number((maxY - inset).toFixed(3)) },
+      ];
+      const poly = {
+        id: `poly_gnd_${targetLayer}_${Date.now().toString(36)}`,
+        layer: targetLayer,
+        width: polygonConfig.widthMm,
+        isolate: polygonConfig.isolateMm,
+        pour: polygonConfig.pour,
+        thermals: polygonConfig.thermals,
+        orphans: polygonConfig.orphans,
+        spacing: polygonConfig.spacingMm,
+        rank: polygonConfig.rank,
+        vertices,
+      };
+      const exists = prev.board.signals.some((s) => s.name === sigName);
+      const nextSignals = exists
+        ? prev.board.signals.map((s) =>
+            s.name === sigName
+              ? {
+                  ...s,
+                  // Replace existing full-board pour on the same layer for this signal so repeated clicks update parameters cleanly
+                  polygons: [...s.polygons.filter((p) => p.layer !== targetLayer), poly],
+                }
+              : s
+          )
+        : [...prev.board.signals, { name: sigName, contactrefs: [], wires: [], vias: [], polygons: [poly] }];
+      return { ...prev, board: { ...prev.board, signals: nextSignals } };
+    });
+    showToast(
+      `Ground Plane (${sigName}) rozlita po celé desce na vrstvě ${targetLayer} ${getCopperLayerName(targetLayer)} (Isolate ${polygonConfig.isolateMm} mm)`
+    );
+  };
+
+  const handleDeletePolygonPour = (signalName: string, polygonId: string) => {
+    mutateProject((prev) => ({
+      ...prev,
+      board: {
+        ...prev.board,
+        signals: prev.board.signals.map((s) =>
+          s.name === signalName ? { ...s, polygons: s.polygons.filter((p) => p.id !== polygonId) } : s
+        ),
+      },
+    }));
+    showToast(`Měděná plocha (${signalName}) byla odstraněna`);
+  };
+
+  const handleAddBoardPlainWire = (x1: number, y1: number, x2: number, y2: number, layer = 21, width = 0.15) => {
+    const targetLayers = layer === -4142 ? [41, 42] : [layer];
+    mutateProject((prev) => ({
+      ...prev,
+      board: {
+        ...prev.board,
+        plainWires: [
+          ...prev.board.plainWires,
+          ...targetLayers.map((l) => ({
+            id: `bpw_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+            x1,
+            y1,
+            x2,
+            y2,
+            width: Math.max(0.05, width),
+            layer: l,
+          })),
+        ],
+      },
+    }));
+  };
+
+  const handleAddBoardPlainRect = (x1: number, y1: number, x2: number, y2: number, layer = 41) => {
+    const targetLayers = layer === -4142 ? [41, 42] : [layer];
+    mutateProject((prev) => ({
+      ...prev,
+      board: {
+        ...prev.board,
+        plainRects: [
+          ...(prev.board.plainRects || []),
+          ...targetLayers.map((l) => ({
+            id: `bpr_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+            x1: Math.min(x1, x2),
+            y1: Math.min(y1, y2),
+            x2: Math.max(x1, x2),
+            y2: Math.max(y1, y2),
+            layer: l,
+          })),
+        ],
+      },
+    }));
+  };
+
+  const handleAddBoardPlainCircle = (x: number, y: number, radius: number, layer = 20, width = 0.15) => {
+    const targetLayers = layer === -4142 ? [41, 42] : [layer];
+    mutateProject((prev) => ({
+      ...prev,
+      board: {
+        ...prev.board,
+        plainCircles: [
+          ...(prev.board.plainCircles || []),
+          ...targetLayers.map((l) => ({
+            id: `bpc_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+            x,
+            y,
+            radius: Math.max(0.1, radius),
+            width: Math.max(0.05, width),
+            layer: l,
+          })),
+        ],
+      },
+    }));
+  };
+
+  const handleAddBoardPlainPolygon = (vertices: { x: number; y: number }[], layer = 41, width = 0.2) => {
+    if (vertices.length < 3) return;
+    const targetLayers = layer === -4142 ? [41, 42] : [layer];
+    mutateProject((prev) => ({
+      ...prev,
+      board: {
+        ...prev.board,
+        plainPolygons: [
+          ...(prev.board.plainPolygons || []),
+          ...targetLayers.map((l) => ({
+            id: `bpp_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+            layer: l,
+            width: Math.max(0.05, width),
+            isolate: 0,
+            vertices,
+          })),
+        ],
+      },
+    }));
+  };
+
+  const handleDeleteBoardPlainShape = (kind: 'wire' | 'rect' | 'circle' | 'polygon', id: string) => {
+    mutateProject((prev) => {
+      if (kind === 'wire') {
+        return {
+          ...prev,
+          board: { ...prev.board, plainWires: prev.board.plainWires.filter((w) => w.id !== id) },
+        };
+      }
+      if (kind === 'rect') {
+        return {
+          ...prev,
+          board: { ...prev.board, plainRects: (prev.board.plainRects || []).filter((r, idx) => (r.id || `bpr_${idx}`) !== id) },
+        };
+      }
+      if (kind === 'circle') {
+        return {
+          ...prev,
+          board: { ...prev.board, plainCircles: (prev.board.plainCircles || []).filter((c, idx) => (c.id || `bpc_${idx}`) !== id) },
+        };
+      }
+      return {
+        ...prev,
+        board: { ...prev.board, plainPolygons: (prev.board.plainPolygons || []).filter((p) => p.id !== id) },
+      };
+    });
+  };
+
+  const handleRipupTrace = (signalName: string, wireId: string) => {
+    mutateProject((prev) => ({
+      ...prev,
+      board: {
+        ...prev.board,
+        signals: prev.board.signals.map((s) =>
+          s.name === signalName ? { ...s, wires: s.wires.filter((w) => w.id !== wireId) } : s
+        ),
+      },
+    }));
+  };
+
+  const handleRipupSignal = (signalName: string) => {
+    mutateProject((prev) => ({
+      ...prev,
+      board: {
+        ...prev.board,
+        signals: prev.board.signals.map((s) => (s.name === signalName ? { ...s, wires: [], vias: [] } : s)),
+      },
+    }));
+    showToast(`Signál ${signalName} byl celý rozpojen (RIPUP)`);
+  };
+
+  const handleRipupAll = () => {
+    mutateProject((prev) => ({
+      ...prev,
+      board: {
+        ...prev.board,
+        signals: prev.board.signals.map((s) => ({ ...s, wires: [], vias: [] })),
+      },
+    }));
+    showToast('Všechny měděné spoje a prokovy odstraněny (RIPUP ;)');
+  };
+
+  const handleRunAutorouter = () => {
+    const res = autorouteBoard(project, editorLibraries, routeConfig);
+    if (res.routedCount === 0 && res.unroutedCount === 0) {
+      showToast('Všechny airwires jsou již propojeny');
+      return;
+    }
+    if (res.routedCount === 0 && res.unroutedCount > 0) {
+      showToast(
+        `PathFinder AutoRouter nemohl najít bezkolizní cestu pro ${res.unroutedCount} spojů (zkuste otevřít Varianty & PathFinder nebo snížit Clearance)`
+      );
+      return;
+    }
+    mutateProject(() => res.project);
+    setMode('board');
+    if (res.unroutedCount > 0) {
+      showToast(
+        `PathFinder AutoRouter (${res.winningVariant}): ${res.routedCount} spojů, ${res.viaCount} prokovů, ${res.ripupIterations} rip-up (${res.unroutedCount} nepropojeno bez křížení)`
+      );
+    } else {
+      showToast(
+        `PathFinder AutoRouter (${res.winningVariant}): 100 % propojeno (${res.routedCount} spojů, ${res.viaCount} prokovů, 0 křížení)`
+      );
+    }
+  };
+
+  const handleAddHole = (x: number, y: number) => {
+    mutateProject((prev) => ({
+      ...prev,
+      board: {
+        ...prev.board,
+        holes: [...prev.board.holes, { id: `hole_${Date.now().toString(36)}`, x, y, drill: 3.2 }],
+      },
+    }));
+  };
+
+  const handleApplyGrid = (nextGrid: EagleGrid) => {
+    mutateProject(
+      (prev) =>
+        mode === 'board'
+          ? { ...prev, board: { ...prev.board, grid: nextGrid } }
+          : { ...prev, schematic: { ...prev.schematic, grid: nextGrid } },
+      false
+    );
+    showToast(`Mřížka nastavena: ${nextGrid.distance} mm (Alt: ${nextGrid.altDistance} mm, ${nextGrid.style})`);
+  };
+
+  const handleSaveDrcAndBoardSize = (nextDrc: EagleDrcSettings, nextW: number, nextH: number) => {
+    let updatedRef: EagleProject | null = null;
+    mutateProject((prev) => {
+      const resized = resizeBoardOutline(prev, nextW, nextH);
+      updatedRef = {
+        ...resized,
+        board: {
+          ...resized.board,
+          drc: nextDrc,
+        },
+      };
+      return updatedRef;
+    });
+    const target = updatedRef || project;
+    const res = runDrc(target, editorLibraries);
+    setDrcViolations(res);
+    showToast(`DRC dokončeno (${res.length} nálezů) · Deska ${nextW}×${nextH} mm`);
+  };
+
+  const handleOpenNetClasses = (focusSignal?: string | null) => {
+    setNetClassesFocusSignal(focusSignal ?? highlightedNetName ?? null);
+    setNetClassesModalOpen(true);
+  };
+
+  const handleSaveNetRules = (payload: {
+    netClasses: EagleNetClass[];
+    netRuleOverrides: Record<string, EagleNetRuleOverride>;
+    diffPairs: EagleDifferentialPair[];
+  }) => {
+    mutateProject((prev) => ({
+      ...prev,
+      netClasses: payload.netClasses,
+      netRuleOverrides: payload.netRuleOverrides,
+      diffPairs: payload.diffPairs,
+      schematic: {
+        ...prev.schematic,
+        nets: prev.schematic.nets.map((n) => {
+          const ov = payload.netRuleOverrides[n.name];
+          return ov?.netClassId !== undefined ? { ...n, netClass: ov.netClassId } : n;
+        }),
+      },
+    }));
+    showToast(
+      `Pravidla tras uložena (${payload.netClasses.length} tříd, ${Object.keys(payload.netRuleOverrides).length} tras, ${payload.diffPairs.length} diff párů)`
+    );
+  };
+
+  const handleUpdateNetRuleOverride = (signalName: string, patch: Partial<EagleNetRuleOverride> | null) => {
+    mutateProject((prev) => {
+      const nextOverrides = { ...(prev.netRuleOverrides || {}) };
+      if (patch === null) {
+        delete nextOverrides[signalName];
+      } else {
+        const merged: EagleNetRuleOverride = {
+          ...(nextOverrides[signalName] || {}),
+          ...patch,
+        };
+        (Object.keys(merged) as Array<keyof EagleNetRuleOverride>).forEach((k) => {
+          if (merged[k] === undefined) delete merged[k];
+        });
+        if (Object.keys(merged).length === 0) delete nextOverrides[signalName];
+        else nextOverrides[signalName] = merged;
+      }
+      return {
+        ...prev,
+        netRuleOverrides: nextOverrides,
+        schematic: {
+          ...prev.schematic,
+          nets: prev.schematic.nets.map((n) =>
+            n.name === signalName && patch?.netClassId !== undefined ? { ...n, netClass: patch.netClassId } : n
+          ),
+        },
+      };
+    });
+  };
+
+  // =========================================================================
+  // Authentic Autodesk EAGLE Command Line Executor (CMD:)
+  // =========================================================================
+  const handleExecuteCommand = (rawCmd: string) => {
+    const trimmed = rawCmd.trim();
+    const parts = trimmed.split(/\s+/);
+    const cmd = parts[0].toUpperCase();
+    const arg = parts.slice(1).join(' ');
+
+    if (cmd === 'ADD') {
+      setMode('schematic');
+      setAddDialogOpen(true);
+    } else if (cmd === 'INVOKE') {
+      setMode('schematic');
+      if (arg) {
+        const target = project.schematic.parts.find((p) => p.name.toUpperCase() === arg.trim().toUpperCase());
+        if (target) {
+          setInvokeModalPart(target.name);
+        } else {
+          showToast(`Součástka '${arg}' nebyla nalezena`);
+        }
+      } else {
+        setSchematicTool('invoke');
+      }
+    } else if (cmd === 'BOARD' || cmd === 'BRD') {
+      setMode('board');
+    } else if (cmd === 'SCHEMATIC' || cmd === 'SCH') {
+      setMode('schematic');
+    } else if (cmd === 'LIBRARY' || cmd === 'LBR') {
+      setMode('library');
+    } else if (cmd === 'SHEET') {
+      setMode('schematic');
+      if (arg.toUpperCase().startsWith('ADD') || arg.toUpperCase() === 'NEW') {
+        const desc = arg.replace(/^(ADD|NEW)\s*/i, '').trim();
+        handleAddSheet(desc || undefined);
+      } else {
+        const num = parseInt(arg, 10);
+        if (Number.isFinite(num) && num >= 1) {
+          const sheets = project.schematic.sheets || [{ number: 1, description: 'Hlavní zapojení' }];
+          if (sheets.some((s) => s.number === num)) {
+            setActiveSheet(num);
+            showToast(`Přepnuto na list ${num}`);
+          } else {
+            handleAddSheet(`List ${num}`);
+          }
+        }
+      }
+    } else if (cmd === 'EDIT' && /^\.S\d+$/i.test(arg.trim())) {
+      const num = parseInt(arg.trim().slice(2), 10);
+      if (Number.isFinite(num) && num >= 1) {
+        setMode('schematic');
+        setActiveSheet(num);
+        showToast(`Přepnuto na list ${num} (${arg.trim()})`);
+      }
+    } else if (cmd === 'WIDTH') {
+      const w = parseFloat(arg);
+      if (Number.isFinite(w) && w >= 0.08 && w <= 10) {
+        setTraceWidthMm(w);
+        showToast(`Šířka trasy (WIDTH) nastavena na ${w} mm`);
+      }
+    } else if (cmd === 'PAN' || cmd === 'HAND') {
+      if (mode === 'board') setBoardTool('pan');
+      else setSchematicTool('pan');
+    } else if (cmd === 'ZOOM' || cmd === 'WINDOW') {
+      if (arg.toUpperCase() === 'FIT') {
+        triggerZoom('fit');
+      } else if (mode === 'board') {
+        setBoardTool('zoom');
+      } else {
+        setSchematicTool('zoom');
+      }
+    } else if (cmd === 'GROUP') {
+      if (mode === 'board') setBoardTool('group');
+      else setSchematicTool('group');
+    } else if (cmd === 'MOVE') {
+      if (mode === 'board') setBoardTool('move');
+      else setSchematicTool('move');
+    } else if (cmd === 'LOCK') {
+      setMode('board');
+      setBoardTool('lock');
+    } else if (cmd === 'NET') {
+      setMode('schematic');
+      setSchematicTool('net');
+    } else if (cmd === 'WIRE' || cmd === 'LINE' || cmd === 'DIMENSION') {
+      if (mode === 'board' || cmd === 'DIMENSION') {
+        setMode('board');
+        setBoardTool('wire');
+      } else {
+        setSchematicTool('wire');
+      }
+    } else if (cmd === 'RECT' || cmd === 'RECTANGLE' || cmd === 'KEEPOUT' || cmd === 'RESTRICT') {
+      setMode('board');
+      setBoardTool('rect');
+    } else if (cmd === 'CIRCLE') {
+      setMode('board');
+      setBoardTool('circle');
+    } else if (cmd === 'POLYGON' || cmd === 'POLY' || cmd === 'GND') {
+      setMode('board');
+      if (arg) {
+        setPolygonConfig((prev) => ({ ...prev, signalName: arg.trim().toUpperCase() }));
+      }
+      setBoardTool('polygon');
+    } else if (cmd === 'MEASURE') {
+      if (mode === 'board') setBoardTool('measure');
+      else setSchematicTool('measure');
+    } else if (cmd === 'ROUTE') {
+      setMode('board');
+      setBoardTool('route');
+    } else if (cmd === 'AUTO' || cmd === 'AUTOROUTE') {
+      if (arg === ';') {
+        handleRunAutorouter();
+      } else {
+        setMode('board');
+        setAutorouterModalOpen(true);
+      }
+    } else if (cmd === 'RIPUP') {
+      if (arg === ';') {
+        handleRipupAll();
+      } else if (arg) {
+        handleRipupSignal(arg.toUpperCase());
+      } else {
+        setMode('board');
+        setBoardTool('ripup');
+      }
+    } else if (cmd === 'VIA') {
+      setMode('board');
+      setBoardTool('via');
+    } else if (cmd === 'ROTATE') {
+      if (mode === 'board') setBoardTool('rotate');
+      else setSchematicTool('rotate');
+    } else if (cmd === 'MIRROR') {
+      if (mode === 'board') setBoardTool('mirror');
+      else setSchematicTool('mirror');
+    } else if (cmd === 'DELETE') {
+      if (mode === 'board') setBoardTool('delete');
+      else setSchematicTool('delete');
+    } else if (cmd === 'ERC') {
+      const res = runErc(project, editorLibraries);
+      setErcViolations(res);
+      showToast(`ERC dokončeno: ${res.length} upozornění/chyb`);
+    } else if (cmd === 'DRC') {
+      setDrcDialogOpen(true);
+    } else if (cmd === 'CLASS' || cmd === 'NETCLASS' || cmd === 'DIFFPAIR') {
+      handleOpenNetClasses(arg ? arg.trim().toUpperCase() : highlightedNetName);
+    } else if (cmd === 'RATSNEST') {
+      showToast('Ratsnest přepočítán — všechny nejkratší airwires a GND plocha aktualizovány');
+    } else if (cmd === 'LAYER' || cmd === 'DISPLAY') {
+      setLayerDialogOpen(true);
+    } else if (cmd === 'GRID') {
+      const num = parseFloat(arg);
+      if (Number.isFinite(num) && num > 0) {
+        const cur = mode === 'board' ? project.board.grid : project.schematic.grid;
+        handleApplyGrid({ ...cur, distance: num });
+      } else {
+        setGridDialogOpen(true);
+      }
+    } else if (cmd === 'SMASH') {
+      setMode('board');
+      if (arg) {
+        handleSmashElement(arg.trim().toUpperCase());
+      } else {
+        setBoardTool('smash');
+      }
+    } else if (cmd === 'TEXT') {
+      if (mode === 'board') setBoardTool('text');
+      else setSchematicTool('text');
+    } else if (cmd === 'ISOLATE' || cmd === 'ISO') {
+      setMode('board');
+      if (!arg) {
+        handleToggleIsolateMode();
+      } else if (arg.toUpperCase() === 'OFF' || arg.toUpperCase() === 'ALL') {
+        handleClearIsolatedSignals();
+        showToast('Izolovaný režim ukončen — zobrazeny všechny signály');
+      } else {
+        const names = arg
+          .split(/[\s,;]+/)
+          .map((s) => s.trim().toUpperCase())
+          .filter(Boolean);
+        setIsolatedSignals(names);
+        setIsolateModeActive(names.length > 0);
+        if (names.length > 0) {
+          setHighlightedNetName(names[0]);
+          showToast(`Izolovány signály: ${names.join(', ')}`);
+        }
+      }
+    } else if (cmd === 'SHOW' && arg) {
+      setHighlightedNetName(arg.toUpperCase());
+      showToast(`Zvýrazněn signál ${arg.toUpperCase()}`);
+    } else if (cmd === 'ZOOM' || cmd === 'FIT') {
+      triggerZoom('fit');
+    } else if (cmd === 'CAM' || cmd === 'EXPORT') {
+      setCamModalOpen(true);
+    } else if (cmd === 'GIT') {
+      setGitModalOpen(true);
+    } else {
+      showToast(`Neznámý příkaz '${rawCmd}' (zkuste: ADD, SHEET 2, GROUP, MOVE, NET, ROUTE, WIDTH 0.4, POLYGON GND, AUTO, RIPUP ;, DRC, GRID)`);
+    }
+  };
+
+  // =========================================================================
+  // Project, Library, XML Import & Git Sync Handlers
+  // =========================================================================
+  const handleCreateNewProject = async (name: string, description: string) => {
+    const id = `proj_${name.replace(/[^a-zA-Z0-9_\-]/g, '_').toLowerCase().slice(0, 40)}_${Date.now().toString(36)}`;
+    const fresh: EagleProject = {
+      id,
+      name,
+      description,
+      eagleVersion: '9.6.2',
+      revision: 1,
+      updatedAt: new Date().toISOString(),
+      schematic: {
+        grid: { distance: 2.54, unit: 'mm', display: true, style: 'lines', multiple: 1, altDistance: 1.27 },
+        parts: [],
+        instances: [],
+        nets: [],
+        plainWires: [
+          { id: 'f1', x1: -10, y1: -50, x2: 145, y2: -50, width: 0.254, layer: 94 },
+          { id: 'f2', x1: 145, y1: -50, x2: 145, y2: 55, width: 0.254, layer: 94 },
+          { id: 'f3', x1: 145, y1: 55, x2: -10, y2: 55, width: 0.254, layer: 94 },
+          { id: 'f4', x1: -10, y1: 55, x2: -10, y2: -50, width: 0.254, layer: 94 },
+        ],
+        plainTexts: [{ id: 't1', x: 95, y: -46, size: 2.2, layer: 94, value: name.toUpperCase() }],
+      },
+      board: {
+        grid: { distance: 1.27, unit: 'mm', display: true, style: 'lines', multiple: 1, altDistance: 0.254 },
+        widthMm: 60,
+        heightMm: 40,
+        plainWires: [
+          { id: 'd1', x1: 0, y1: 0, x2: 60, y2: 0, width: 0.15, layer: 20 },
+          { id: 'd2', x1: 60, y1: 0, x2: 60, y2: 40, width: 0.15, layer: 20 },
+          { id: 'd3', x1: 60, y1: 40, x2: 0, y2: 40, width: 0.15, layer: 20 },
+          { id: 'd4', x1: 0, y1: 40, x2: 0, y2: 0, width: 0.15, layer: 20 },
+        ],
+        plainTexts: [],
+        holes: [],
+        elements: [],
+        signals: [],
+        drc: { minClearanceMm: 0.2, minTraceWidthMm: 0.15, minDrillMm: 0.3, boardEdgeClearanceMm: 0.5 },
+      },
+    };
+    setProject(fresh);
+    setHistoryPast([]);
+    setHistoryFuture([]);
+    setIsolatedSignals([]);
+    setIsolateModeActive(false);
+    setMode('schematic');
+    setProjectEmbeddedLibraries([]);
+    if (uid) {
+      await triggerCloudAndGitSave(fresh, allLibraries);
+    }
+    showToast(`Vytvořen nový projekt ${name}`);
+  };
+
+  const handleOpenCloudProject = (projectId: string) => {
+    const meta = cloudProjects.find((p) => p.id === projectId);
+    if (!meta) return;
+    lastSavedRevisionRef.current = 0;
+    setProjectEmbeddedLibraries([]);
+    setIsolatedSignals([]);
+    setIsolateModeActive(false);
+    setProject((prev) => ({
+      ...prev,
+      id: meta.id,
+      name: meta.name,
+      description: meta.description,
+      eagleVersion: meta.eagleVersion,
+      gitRepo: meta.gitRepo,
+      gitBranch: meta.gitBranch,
+      gitPath: meta.gitPath,
+      gitLastCommitSha: meta.gitLastCommitSha,
+    }));
+    setMode('schematic');
+    showToast(`Načítám projekt ${meta.name} z cloudu...`);
+  };
+
+  const handleDeleteProject = async (projectId: string) => {
+    if (!uid) return;
+    if (project.id === projectId) {
+      if (saveTimerRef.current) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+      setProject((prev) => ({
+        ...prev,
+        id: `proj_local_${Date.now().toString(36)}`,
+      }));
+      // Allow React effect cleanup to unsubscribe from projects/{id}/files/* before deleting parent doc
+      await new Promise((resolve) => window.setTimeout(resolve, 60));
+    }
+    await deleteProjectFromCloud(projectId);
+    showToast('Projekt byl odstraněn z cloudu');
+  };
+
+  const handleToggleLibrary = async (libId: string) => {
+    const isBuiltIn = builtInLibraries.some((l) => l.id === libId);
+    if (isBuiltIn) {
+      setBuiltInLibraries((prev) => prev.map((l) => (l.id === libId ? { ...l, enabled: !l.enabled } : l)));
+    } else {
+      const target = cloudLibraries.find((l) => l.id === libId);
+      if (target && uid) {
+        await toggleCloudLibraryEnabled(libId, !target.enabled);
+      } else {
+        setCloudLibraries((prev) => prev.map((l) => (l.id === libId ? { ...l, enabled: !l.enabled } : l)));
+      }
+    }
+  };
+
+  const handleSaveLibrary = async (updated: EagleLibrary) => {
+    setCloudLibraries((prev) => {
+      const exists = prev.some((l) => l.id === updated.id);
+      return exists ? prev.map((l) => (l.id === updated.id ? updated : l)) : [...prev, updated];
+    });
+    setActiveLibraryId(updated.id);
+    const devCount = Object.keys(updated.devicesets).length;
+    if (uid) {
+      try {
+        await saveLibraryToCloud(uid, updated);
+        showToast(`Knihovna ${updated.name} (${devCount} součástek) uložena a synchronizována do cloudu`);
+      } catch (err) {
+        console.error('Failed to save library to cloud:', err);
+        showToast(
+          err instanceof Error
+            ? `Chyba ukládání ${updated.name} do cloudu: ${err.message}`
+            : `Knihovna ${updated.name} je načtena lokálně, ale nepodařilo se ji uložit do cloudu`
+        );
+      }
+    } else {
+      showToast(`Knihovna ${updated.name} (${devCount} součástek) uložena lokálně (přihlaste se pro cloud synchronizaci)`);
+    }
+  };
+
+  const handleCreateNewLibrary = () => {
+    const freshLib: EagleLibrary = {
+      id: `lib_user_${Date.now().toString(36)}`,
+      name: `custom-parts-${cloudLibraries.length + 1}.lbr`,
+      description: 'Vlastní moderní knihovna Autodesk EAGLE (.lbr)',
+      enabled: true,
+      builtIn: false,
+      symbols: {
+        IC_CUSTOM: {
+          name: 'IC_CUSTOM',
+          wires: [
+            { id: 'w1', x1: -5.08, y1: 5.08, x2: 5.08, y2: 5.08, width: 0.254, layer: 94 },
+            { id: 'w2', x1: 5.08, y1: 5.08, x2: 5.08, y2: -5.08, width: 0.254, layer: 94 },
+            { id: 'w3', x1: 5.08, y1: -5.08, x2: -5.08, y2: -5.08, width: 0.254, layer: 94 },
+            { id: 'w4', x1: -5.08, y1: -5.08, x2: -5.08, y2: 5.08, width: 0.254, layer: 94 },
+          ],
+          rects: [],
+          circles: [],
+          texts: [
+            { id: 't1', x: -5.08, y: 6, size: 1.524, layer: 95, value: '>NAME' },
+            { id: 't2', x: -5.08, y: -7.2, size: 1.524, layer: 96, value: '>VALUE' },
+          ],
+          pins: [
+            { name: 'VCC', x: -7.62, y: 2.54, length: 'short', direction: 'pwr', rot: 0 },
+            { name: 'GND', x: -7.62, y: -2.54, length: 'short', direction: 'pwr', rot: 0 },
+            { name: 'SIG', x: 7.62, y: 0, length: 'short', direction: 'io', rot: 180 },
+          ],
+        },
+      },
+      packages: {
+        'SOT-23-3': {
+          name: 'SOT-23-3',
+          description: 'Standard SOT-23-3 SMD Footprint',
+          wires: [
+            { id: 'pw1', x1: -1.5, y1: 0.7, x2: 1.5, y2: 0.7, width: 0.127, layer: 21 },
+            { id: 'pw2', x1: 1.5, y1: 0.7, x2: 1.5, y2: -0.7, width: 0.127, layer: 21 },
+            { id: 'pw3', x1: 1.5, y1: -0.7, x2: -1.5, y2: -0.7, width: 0.127, layer: 21 },
+            { id: 'pw4', x1: -1.5, y1: -0.7, x2: -1.5, y2: 0.7, width: 0.127, layer: 21 },
+          ],
+          rects: [],
+          circles: [],
+          texts: [{ id: 'pt1', x: -1.4, y: 1.4, size: 0.8, layer: 25, value: '>NAME' }],
+          smds: [
+            { name: '1', x: -0.95, y: -1.1, dx: 0.65, dy: 0.85, layer: 1 },
+            { name: '2', x: 0.95, y: -1.1, dx: 0.65, dy: 0.85, layer: 1 },
+            { name: '3', x: 0, y: 1.1, dx: 0.65, dy: 0.85, layer: 1 },
+          ],
+          pads: [],
+          holes: [],
+        },
+      },
+      devicesets: {
+        CUSTOM_PART: {
+          name: 'CUSTOM_PART',
+          prefix: 'U',
+          description: 'Vlastní SMD součástka SOT-23-3',
+          symbolName: 'IC_CUSTOM',
+          packageName: 'SOT-23-3',
+          defaultValue: 'CUSTOM',
+          connects: [
+            { gate: 'G$1', pin: 'VCC', pad: '1' },
+            { gate: 'G$1', pin: 'GND', pad: '2' },
+            { gate: 'G$1', pin: 'SIG', pad: '3' },
+          ],
+        },
+      },
+      updatedAt: new Date().toISOString(),
+    };
+    void handleSaveLibrary(freshLib);
+    setMode('library');
+  };
+
+  const handleDeleteLibrary = async (libId: string) => {
+    setCloudLibraries((prev) => prev.filter((l) => l.id !== libId));
+    if (uid) {
+      await deleteCloudLibrary(libId);
+    }
+    showToast('Knihovna odstraněna');
+  };
+
+  const handleExportLibraryXml = (lib: EagleLibrary) => {
+    const xml = serializeLibraryToXml(lib);
+    const blob = new Blob([xml], { type: 'application/xml;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = lib.name.toLowerCase().endsWith('.lbr') ? lib.name : `${lib.name}.lbr`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleImportEagleFiles = async (fileList: FileList | File[]) => {
+    const files = Array.from(fileList);
+    if (files.length === 0) return;
+
+    let importedLibsCount = 0;
+    let importedEpfCount = 0;
+    let parsedSch: {
+      name: string;
+      schematic: EagleProject['schematic'];
+      embeddedLibraries: EagleLibrary[];
+      netClasses?: EagleNetClass[];
+    } | null = null;
+    let parsedBrd: {
+      name: string;
+      board: EagleProject['board'];
+      embeddedLibraries: EagleLibrary[];
+      netClasses?: EagleNetClass[];
+    } | null = null;
+    const newlyAddedLibs: EagleLibrary[] = [];
+
+    let totalImportedDevices = 0;
+
+    for (const file of files) {
+      const lower = file.name.toLowerCase();
+      try {
+        const buffer = await file.arrayBuffer();
+        const text = decodeEagleFileBuffer(buffer);
+        if (lower.endsWith('.lbr')) {
+          const parsedLib = parseLibraryXml(text, file.name);
+          const existingByName = cloudLibraries.find(
+            (l) => l.name.toLowerCase() === parsedLib.name.toLowerCase()
+          );
+          const lib = existingByName ? { ...parsedLib, id: existingByName.id } : parsedLib;
+          await handleSaveLibrary(lib);
+          newlyAddedLibs.push(lib);
+          importedLibsCount += 1;
+          totalImportedDevices += Object.keys(lib.devicesets).length;
+        } else if (lower.endsWith('.sch')) {
+          const { schematic, embeddedLibraries, netClasses } = parseSchematicXml(text);
+          parsedSch = {
+            name: file.name.replace(/\.sch$/i, ''),
+            schematic,
+            embeddedLibraries,
+            netClasses,
+          };
+        } else if (lower.endsWith('.brd')) {
+          const { board, embeddedLibraries, netClasses } = parseBoardXml(text);
+          parsedBrd = {
+            name: file.name.replace(/\.brd$/i, ''),
+            board,
+            embeddedLibraries,
+            netClasses,
+          };
+        } else if (lower.endsWith('.epf')) {
+          importedEpfCount += 1;
+        } else if (lower.endsWith('.xml')) {
+          // Auto-detect EAGLE XML root type
+          if (text.includes('<library')) {
+            const parsedLib = parseLibraryXml(text, file.name);
+            const existingByName = cloudLibraries.find(
+              (l) => l.name.toLowerCase() === parsedLib.name.toLowerCase()
+            );
+            const lib = existingByName ? { ...parsedLib, id: existingByName.id } : parsedLib;
+            await handleSaveLibrary(lib);
+            newlyAddedLibs.push(lib);
+            importedLibsCount += 1;
+            totalImportedDevices += Object.keys(lib.devicesets).length;
+          } else if (text.includes('<schematic')) {
+            const { schematic, embeddedLibraries, netClasses } = parseSchematicXml(text);
+            parsedSch = { name: file.name.replace(/\.xml$/i, ''), schematic, embeddedLibraries, netClasses };
+          } else if (text.includes('<board')) {
+            const { board, embeddedLibraries, netClasses } = parseBoardXml(text);
+            parsedBrd = { name: file.name.replace(/\.xml$/i, ''), board, embeddedLibraries, netClasses };
+          }
+        }
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : `Nepodařilo se načíst ${file.name}`);
+      }
+    }
+
+    // Store project-embedded libraries in dedicated state so Firestore library snapshots never wipe them
+    const embeddedByName = new Map<string, EagleLibrary>();
+    for (const elib of [
+      ...(parsedSch?.embeddedLibraries || []),
+      ...(parsedBrd?.embeddedLibraries || []),
+    ]) {
+      const key = elib.name.replace(/\.lbr$/i, '').toLowerCase();
+      const existing = embeddedByName.get(key);
+      if (!existing) {
+        embeddedByName.set(key, elib);
+      } else {
+        embeddedByName.set(key, {
+          ...existing,
+          symbols: { ...existing.symbols, ...elib.symbols },
+          packages: { ...existing.packages, ...elib.packages },
+          devicesets: { ...existing.devicesets, ...elib.devicesets },
+        });
+      }
+    }
+    const embeddedAll = Array.from(embeddedByName.values());
+    if (parsedSch || parsedBrd) {
+      setProjectEmbeddedLibraries(embeddedAll);
+    }
+
+    const mergedLibs = [...embeddedAll, ...newlyAddedLibs, ...cloudLibraries, ...builtInLibraries];
+
+    // Import paired .sch + .brd (or single .sch / .brd) as a cleanly saved EAGLE project
+    if (parsedSch || parsedBrd) {
+      const projName = parsedSch?.name || parsedBrd?.name || project.name;
+      const newProjectId = `proj_${projName.replace(/[^a-zA-Z0-9_\-]/g, '_').toLowerCase().slice(0, 38)}_${Date.now().toString(36)}`;
+
+      const importedClasses = parsedBrd?.netClasses || parsedSch?.netClasses;
+      let importedProject: EagleProject = {
+        ...project,
+        id: newProjectId,
+        name: projName,
+        description: `Importováno z Autodesk EAGLE (${[
+          parsedSch ? '.sch' : null,
+          parsedBrd ? '.brd' : null,
+          importedEpfCount > 0 ? '.epf' : null,
+        ]
+          .filter(Boolean)
+          .join(' + ')})`,
+        revision: 1,
+        updatedAt: new Date().toISOString(),
+        schematic: parsedSch ? parsedSch.schematic : project.schematic,
+        board: parsedBrd ? parsedBrd.board : project.board,
+        netClasses: importedClasses && importedClasses.length > 0 ? importedClasses : project.netClasses,
+      };
+
+      // Only synthesize board elements from schematic when .brd was NOT provided alongside .sch
+      if (parsedSch && !parsedBrd) {
+        importedProject = syncSchematicToBoard(
+          {
+            ...importedProject,
+            board: {
+              ...importedProject.board,
+              elements: [],
+              signals: [],
+            },
+          },
+          mergedLibs
+        );
+      }
+
+      setProject(importedProject);
+      setHistoryPast([]);
+      setHistoryFuture([]);
+      setSelectedPartName(null);
+      setSelectedSchematicWire(null);
+      setSelectedBoardTrace(null);
+      setMode(parsedSch ? 'schematic' : 'board');
+
+      if (uid) {
+        await triggerCloudAndGitSave(importedProject, mergedLibs);
+      }
+    }
+
+    const summary: string[] = [];
+    if (parsedSch && parsedBrd) summary.push(`projekt ${parsedSch.name} (.sch + .brd)`);
+    else if (parsedSch) summary.push(`schéma ${parsedSch.name}.sch`);
+    else if (parsedBrd) summary.push(`deska ${parsedBrd.name}.brd`);
+    if (importedLibsCount > 0) summary.push(`${importedLibsCount}× knihovna .lbr (${totalImportedDevices} součástek)`);
+    if (importedEpfCount > 0 && !parsedSch && !parsedBrd) summary.push('konfigurace .epf');
+
+    if (summary.length > 0) {
+      showToast(`Import z Autodesk EAGLE dokončen: ${summary.join(', ')}`);
+    } else {
+      showToast('Vyberte soubory Autodesk EAGLE (.sch, .brd, .lbr nebo .epf)');
+    }
+  };
+
+  const handleGitPullImported = async (payload: {
+    headSha: string;
+    files: Array<{ path: string; name: string; ext: 'sch' | 'brd' | 'lbr'; content: string }>;
+    repoLabel: string;
+  }) => {
+    let schLoaded = false;
+    let brdLoaded = false;
+    let lbrCount = 0;
+
+    for (const f of payload.files) {
+      try {
+        if (f.ext === 'lbr') {
+          const lib = parseLibraryXml(f.content, f.name);
+          lib.sourceRepo = payload.repoLabel;
+          await handleSaveLibrary(lib);
+          lbrCount += 1;
+        } else if (f.ext === 'sch' && !schLoaded) {
+          const { schematic, embeddedLibraries } = parseSchematicXml(f.content);
+          mutateProject((prev) => ({
+            ...prev,
+            name: f.name.replace(/\.sch$/i, ''),
+            schematic,
+            gitRepo: payload.repoLabel,
+            gitLastCommitSha: payload.headSha,
+          }));
+          if (embeddedLibraries.length > 0) {
+            setProjectEmbeddedLibraries((prev) => [...prev, ...embeddedLibraries]);
+          }
+          schLoaded = true;
+        } else if (f.ext === 'brd' && !brdLoaded) {
+          const { board, embeddedLibraries } = parseBoardXml(f.content);
+          mutateProject((prev) => ({
+            ...prev,
+            board,
+            gitRepo: payload.repoLabel,
+            gitLastCommitSha: payload.headSha,
+          }));
+          if (embeddedLibraries.length > 0) {
+            setProjectEmbeddedLibraries((prev) => [...prev, ...embeddedLibraries]);
+          }
+          brdLoaded = true;
+        }
+      } catch {
+        // skip unsupported or corrupted file
+      }
+    }
+    showToast(`Git Pull dokončen: ${lbrCount} knihoven .lbr${schLoaded ? ', schéma .sch' : ''}${brdLoaded ? ', deska .brd' : ''}`);
+  };
+
+  const handleQuickPushLibraryToGit = async (lib: EagleLibrary) => {
+    if (!gitConfig?.owner || !gitConfig?.repo) {
+      setGitModalTab('settings');
+      setGitModalOpen(true);
+      showToast('Nejprve si nastavte vlastní Git repozitář pro nahrání knihovny');
+      return;
+    }
+    try {
+      const prefix = (gitConfig.basePath || '').replace(/^\/+|\/+$/g, '');
+      const fileName = lib.name.toLowerCase().endsWith('.lbr') ? lib.name : `${lib.name}.lbr`;
+      const path = prefix ? `${prefix}/libraries/${fileName}` : `libraries/${fileName}`;
+      const res = await pushFilesToGit({
+        provider: gitConfig.provider || 'github',
+        serverUrl: gitConfig.serverUrl,
+        owner: gitConfig.owner,
+        repo: gitConfig.repo,
+        branch: gitConfig.branch || 'main',
+        message: `Upload EAGLE library ${fileName}`,
+        authorName: gitConfig.authorName || undefined,
+        authorEmail: gitConfig.authorEmail || undefined,
+        files: [{ path, content: serializeLibraryToXml(lib) }],
+      });
+      if (uid) await saveUserGitConfig(uid, { ...gitConfig, lastSyncSha: res.sha });
+      showToast(`Knihovna ${fileName} nahrána na Git (${res.shortSha})`);
+    } catch (err) {
+      setGitModalTab('settings');
+      setGitModalOpen(true);
+      showToast(err instanceof Error ? err.message : 'Připojte svůj Git účet v Nastavení Gitu');
+    }
+  };
+
+  const handleSaveGitConfig = async (cfg: GitRepoConfig) => {
+    setGitConfig(cfg);
+    if (uid) {
+      await saveUserGitConfig(uid, cfg);
+    }
+  };
+
+  const handleSaveUserGitToken = async (payload: {
+    provider: GitProvider;
+    serverUrl: string;
+    accessToken: string;
+  }): Promise<string | null> => {
+    if (!uid) return null;
+    const hint = await saveUserGitCredentials(uid, payload);
+    setSavedTokenHint(hint);
+    return hint;
+  };
+
+  const handleClearUserGitToken = async () => {
+    if (!uid) return;
+    await deleteUserGitCredentials(uid);
+    setSavedTokenHint(null);
+  };
+
+  const handleToggleLayer = (layerNum: number) => {
+    if (soloLayerNum !== null) {
+      setSoloLayerNum(null);
+      preSoloVisibilityRef.current = null;
+    }
+    setLayers((prev) => prev.map((l) => (l.number === layerNum ? { ...l, visible: !l.visible } : l)));
+  };
+
+  const handleUpdateLayer = (layerNum: number, patch: Partial<EagleLayer>) => {
+    setLayers((prev) => prev.map((l) => (l.number === layerNum ? { ...l, ...patch } : l)));
+  };
+
+  const handleToggleSoloLayer = (layerNum: number) => {
+    if (soloLayerNum === layerNum) {
+      const saved = preSoloVisibilityRef.current;
+      setSoloLayerNum(null);
+      preSoloVisibilityRef.current = null;
+      if (saved) {
+        setLayers((prev) => prev.map((l) => ({ ...l, visible: saved.get(l.number) ?? l.visible })));
+      }
+      showToast('Solo režim ukončen — vrstvy obnoveny');
+    } else {
+      if (soloLayerNum === null) {
+        preSoloVisibilityRef.current = new Map(layers.map((l) => [l.number, l.visible]));
+      }
+      setSoloLayerNum(layerNum);
+      setLayers((prev) => prev.map((l) => ({ ...l, visible: l.number === layerNum || l.number === 20 })));
+      const lObj = layers.find((l) => l.number === layerNum);
+      showToast(`Solo vrstva: ${layerNum} ${lObj?.name || ''} (+ 20 Dimension)`);
+    }
+  };
+
+  const handleApplyVisibleLayerSet = (visibleNums: number[], label?: string) => {
+    const set = new Set(visibleNums);
+    setSoloLayerNum(null);
+    preSoloVisibilityRef.current = null;
+    setLayers((prev) => prev.map((l) => ({ ...l, visible: set.has(l.number) })));
+    if (label) showToast(`Aplikován preset vrstev: ${label}`);
+  };
+
+  const handleApplyLayerPreset = (
+    preset: 'all' | 'top' | 'bottom' | 'none' | 'copper' | 'assembly' | 'keepout'
+  ) => {
+    setSoloLayerNum(null);
+    preSoloVisibilityRef.current = null;
+    if (preset === 'all') {
+      setLayers((prev) => prev.map((l) => ({ ...l, visible: true })));
+      showToast('Zobrazeny všechny vrstvy');
+      return;
+    }
+    const found = BUILTIN_BOARD_LAYER_PRESETS.find((p) => p.id === preset);
+    if (found) {
+      handleApplyVisibleLayerSet(found.visibleLayers, found.name);
+    }
+  };
+
+  const handleSaveCustomPreset = (name: string) => {
+    const visibleLayers = layers.filter((l) => l.visible).map((l) => l.number);
+    const nextPreset: BoardLayerPreset = {
+      id: `preset_${Date.now().toString(36)}`,
+      name,
+      visibleLayers,
+    };
+    setCustomLayerPresets((prev) => {
+      const updated = [...prev, nextPreset];
+      saveCustomLayerPresets(updated);
+      return updated;
+    });
+    showToast(`Preset vrstev „${name}“ uložen (${visibleLayers.length} vrstev)`);
+  };
+
+  const handleDeleteCustomPreset = (id: string) => {
+    setCustomLayerPresets((prev) => {
+      const updated = prev.filter((p) => p.id !== id);
+      saveCustomLayerPresets(updated);
+      return updated;
+    });
+  };
+
+  const handleAddCustomLayer = (number: number, name: string, color: string) => {
+    setLayers((prev) => {
+      if (prev.some((l) => l.number === number)) return prev;
+      return [
+        ...prev,
+        { number, name, color, fill: 1, visible: true, active: true, custom: true },
+      ].sort((a, b) => a.number - b.number);
+    });
+    showToast(`Přidána vlastní vrstva ${number} ${name}`);
+  };
+
+  const handleDeleteCustomLayer = (number: number) => {
+    setLayers((prev) => prev.filter((l) => !(l.number === number && l.custom)));
+    showToast(`Vlastní vrstva ${number} byla odstraněna`);
+  };
+
+  const handleResetLayerColors = () => {
+    const stdColors = new Map(STANDARD_EAGLE_LAYERS.map((l) => [l.number, l.color]));
+    setLayers((prev) => prev.map((l) => ({ ...l, color: stdColors.get(l.number) || l.color })));
+    showToast('Výchozí barvy vrstev EAGLE obnoveny');
+  };
+
+  const handleUnlockAllLayers = () => {
+    setLayers((prev) => prev.map((l) => ({ ...l, locked: false })));
+    showToast('Všechny vrstvy odemčeny');
+  };
+
+  const handleChangePlainShapeLayer = (
+    kind: 'wire' | 'rect' | 'circle' | 'polygon',
+    id: string,
+    newLayer: number
+  ) => {
+    mutateProject((prev) => ({
+      ...prev,
+      board: {
+        ...prev.board,
+        plainWires:
+          kind === 'wire'
+            ? prev.board.plainWires.map((w) => (w.id === id ? { ...w, layer: newLayer } : w))
+            : prev.board.plainWires,
+        plainRects:
+          kind === 'rect'
+            ? (prev.board.plainRects || []).map((r, i) =>
+                (r.id || `bpr_${i}`) === id ? { ...r, layer: newLayer } : r
+              )
+            : prev.board.plainRects,
+        plainCircles:
+          kind === 'circle'
+            ? (prev.board.plainCircles || []).map((c, i) =>
+                (c.id || `bpc_${i}`) === id ? { ...c, layer: newLayer } : c
+              )
+            : prev.board.plainCircles,
+        plainPolygons:
+          kind === 'polygon'
+            ? (prev.board.plainPolygons || []).map((p) => (p.id === id ? { ...p, layer: newLayer } : p))
+            : prev.board.plainPolygons,
+      },
+    }));
+    const targetName = layers.find((l) => l.number === newLayer)?.name || String(newLayer);
+    showToast(`Objekt přesunut do vrstvy ${newLayer} ${targetName}`);
+  };
+
+  const handleMoveBoardLayerObjects = (fromLayer: number, toLayer: number) => {
+    if (fromLayer === toLayer) return;
+    let movedCount = 0;
+    mutateProject((prev) => {
+      const canMoveTraces = fromLayer >= 1 && fromLayer <= 16 && toLayer >= 1 && toLayer <= 16;
+      const nextSignals = canMoveTraces
+        ? prev.board.signals.map((sig) => ({
+            ...sig,
+            wires: sig.wires.map((w) => {
+              if (w.layer === fromLayer) {
+                movedCount++;
+                return { ...w, layer: toLayer };
+              }
+              return w;
+            }),
+            polygons: sig.polygons.map((p) => {
+              if (p.layer === fromLayer) {
+                movedCount++;
+                return { ...p, layer: toLayer };
+              }
+              return p;
+            }),
+          }))
+        : prev.board.signals;
+
+      const nextPlainWires = prev.board.plainWires.map((w) => {
+        if (w.layer === fromLayer) {
+          movedCount++;
+          return { ...w, layer: toLayer };
+        }
+        return w;
+      });
+      const nextPlainRects = (prev.board.plainRects || []).map((r) => {
+        if (r.layer === fromLayer) {
+          movedCount++;
+          return { ...r, layer: toLayer };
+        }
+        return r;
+      });
+      const nextPlainCircles = (prev.board.plainCircles || []).map((c) => {
+        if (c.layer === fromLayer) {
+          movedCount++;
+          return { ...c, layer: toLayer };
+        }
+        return c;
+      });
+      const nextPlainPolygons = (prev.board.plainPolygons || []).map((p) => {
+        if (p.layer === fromLayer) {
+          movedCount++;
+          return { ...p, layer: toLayer };
+        }
+        return p;
+      });
+      const nextPlainTexts = prev.board.plainTexts.map((t) => {
+        if (t.layer === fromLayer) {
+          movedCount++;
+          return { ...t, layer: toLayer };
+        }
+        return t;
+      });
+
+      return {
+        ...prev,
+        board: {
+          ...prev.board,
+          signals: nextSignals,
+          plainWires: nextPlainWires,
+          plainRects: nextPlainRects,
+          plainCircles: nextPlainCircles,
+          plainPolygons: nextPlainPolygons,
+          plainTexts: nextPlainTexts,
+        },
+      };
+    });
+    showToast(
+      movedCount > 0
+        ? `Přesunuto ${movedCount} objektů z vrstvy ${fromLayer} do vrstvy ${toLayer}`
+        : `Na vrstvě ${fromLayer} nebyly žádné přesunutelné objekty`
+    );
+  };
+
+  const handleClearBoardLayerObjects = (layerNum: number) => {
+    mutateProject((prev) => ({
+      ...prev,
+      board: {
+        ...prev.board,
+        signals:
+          layerNum >= 1 && layerNum <= 16
+            ? prev.board.signals.map((sig) => ({
+                ...sig,
+                wires: sig.wires.filter((w) => w.layer !== layerNum),
+                polygons: sig.polygons.filter((p) => p.layer !== layerNum),
+              }))
+            : layerNum === 18
+            ? prev.board.signals.map((sig) => ({ ...sig, vias: [] }))
+            : prev.board.signals,
+        plainWires: prev.board.plainWires.filter((w) => w.layer !== layerNum),
+        plainRects: (prev.board.plainRects || []).filter((r) => r.layer !== layerNum),
+        plainCircles: (prev.board.plainCircles || []).filter((c) => c.layer !== layerNum),
+        plainPolygons: (prev.board.plainPolygons || []).filter((p) => p.layer !== layerNum),
+        plainTexts: prev.board.plainTexts.filter((t) => t.layer !== layerNum),
+        holes: layerNum === 45 ? [] : prev.board.holes,
+      },
+    }));
+    const lName = layers.find((l) => l.number === layerNum)?.name || '';
+    showToast(`Objekty na vrstvě ${layerNum} ${lName} byly vyčištěny (Ctrl+Z vrátí zpět)`);
+  };
+
+  const handleFlipSignalTracesLayer = (signalName: string) => {
+    mutateProject((prev) => ({
+      ...prev,
+      board: {
+        ...prev.board,
+        signals: prev.board.signals.map((sig) =>
+          sig.name === signalName
+            ? {
+                ...sig,
+                wires: sig.wires.map((w) =>
+                  w.layer === 1 ? { ...w, layer: 16 } : w.layer === 16 ? { ...w, layer: 1 } : w
+                ),
+              }
+            : sig
+        ),
+      },
+    }));
+    showToast(`Trasy signálu ${signalName} přehozeny mezi 1 Top ↔ 16 Bottom`);
+  };
+
+  // Authentic EAGLE contextual bottom hint bar copy based on active tool
+  const activeToolHint = useMemo(() => {
+    if (mode === 'schematic') {
+      const map: Record<SchematicTool, string> = {
+        info: 'INFO (I): Klikněte na součástku nebo spoj pro inspekci · Tažení zleva doprava = Window (celé), zprava doleva = Crossing (dotčené)',
+        pan: 'RUČIČKA / PAN (Q): Táhněte levým tlačítkem (nebo touchpadem) pro plynulý posun pohledu okna',
+        zoom: 'LUPA / ZOOM WINDOW (Z): Tažením označte obdélník, který se přiblíží na celé okno · Levý klik = přiblížit · Pravý klik / Alt+klik = oddálit · F2 = vše',
+        show: 'SHOW (S): Klikněte na spoj nebo součástku pro zvýraznění celé sítě napříč schématem i DPS',
+        group: 'GROUP (G): AutoCAD výběr — zleva doprava (modré) vybere jen celé objekty, zprava doleva (zelené) i částečně dotčené součástky a spoje',
+        move: 'MOVE (M): Přesouvejte součástky i vybrané spoje · Tažení po prázdné ploše = AutoCAD výběr · Pravý klik = otočit 90° · Alt = jemná mřížka',
+        copy: 'COPY (C): Klikněte na součástku pro okamžité duplikování',
+        mirror: 'MIRROR (F): Klikněte na součástku pro horizontální zrcadlení',
+        rotate: 'ROTATE (R): Klikněte na součástku pro otočení o 90°',
+        delete: 'DELETE (D): Klikněte na součástku nebo spoj pro odstranění',
+        add: 'ADD (A): Klikněte na plátno pro umístění · Pravý klik / R = otočit 90° · U víceblokových IO (74139) automaticky vkládá další hradlo · Esc = konec',
+        invoke: 'INVOKE (K): Klikněte na víceblokovou součástku (např. 74HC139) pro vytažení dalších hradel (A, B) nebo skrytého napájecího bloku (PWR)',
+        net: 'NET (N): Klikněte na pin pro zahájení elektrického spoje · Pravý klik přepíná Wire Bend (0–4) · Esc = konec',
+        wire: 'WIRE (W): Kreslení dokumentačních čar na vrstvě 94 · Pravý klik přepíná Wire Bend · Esc = konec',
+        junction: 'JUNCTION (J): Klikněte na křížení spojů pro vytvoření elektrického uzlu',
+        label: 'LABEL (L): Klikněte pro vložení štítku názvu aktuálně vybrané sítě',
+        name: 'NAME: Klikněte na součástku nebo vodič sítě pro přejmenování označení (např. R12, VCC)',
+        value: 'VALUE: Klikněte na součástku pro změnu hodnoty (např. 10k, 100nF)',
+        text: 'TEXT (T): Klikněte na plátno pro vložení víceřádkového Rich Textu (tučné, kurzíva, barva, zarovnání)',
+        measure: 'MEASURE (E): Klikněte na dva body pro přesné měření vzdálenosti (mm / mil) a úhlu',
+      };
+      return map[schematicTool];
+    }
+    if (mode === 'board') {
+      const map: Record<BoardTool, string> = {
+        info: 'INFO (I): Klikněte na pouzdro nebo měděnou trasu pro úpravu · Ctrl+klik na trasu/pad/airwire = izolovat signál (přidat další)',
+        pan: 'RUČIČKA / PAN (Q): Táhněte levým tlačítkem (nebo touchpadem) pro plynulý posun pohledu desky',
+        zoom: 'LUPA / ZOOM WINDOW (Z): Tažením označte obdélník, který se přiblíží na celé okno · Levý klik = přiblížit · Pravý klik / Alt+klik = oddálit · F2 = celá deska',
+        show: 'SHOW (S): Klikněte na pad nebo trasu pro zvýraznění · Ctrl+klik přidá signál do izolovaného režimu (Esc = zobrazit vše)',
+        group: 'GROUP (G): AutoCAD výběr — zleva doprava (modré) vybere jen celé součástky a trasy, zprava doleva (zelené) i částečně dotčené',
+        move: 'MOVE (M): Přesouvejte pouzdra, trasy i popisky za jejich anchor bod (+) · Pravý klik při tažení = otočit 90° · Ctrl+klik na signál = izolovat',
+        mirror: 'MIRROR (F): Přesune součástku na opačnou stranu DPS (Top ↔ Bottom)',
+        rotate: 'ROTATE (R): Klikněte na anchor bod (+) součástky, textu nebo odděleného popisku pro otočení o 90°',
+        lock: 'LOCK (L): Klikněte na součástku pro zamknutí/odemknutí pozice proti nechtěnému posunu',
+        route: 'ROUTE (U): Klikněte na pad nebo airwire · Pravý klik mění Wire Bend (0–4) · Mezerník = vložit Via a přepnout vrstvu (1–16) · Esc = konec',
+        ripup: 'RIPUP (K): Klikněte na segment trasy pro odstranění · Pravý klik na trasu → Ripup celý signál nebo izolovat',
+        via: 'VIA (V): Klikněte pro vložení prokovu skrz vrstvy 1–16',
+        polygon: 'POLYGON (P): Naklikejte rohy měděné plochy (GND Plane na vrstvě 1–16) nebo zakázané zóny Restrict/Keepout · Dvojklik uzavře plochu',
+        wire: 'LINE / WIRE (W): Kreslení čar v aktivní vrstvě (20 Dimension, 41/42/43 Restrict, 39/40 Keepout, 46 Milling, 21 tPlace) · Pravý klik mění Wire Bend',
+        rect: 'RECT / KEEPOUT (B): Klikněte na dva protilehlé rohy pro vytvoření zóny Restrict/Keepout (tRestrict, bRestrict, vRestrict, tKeepout) nebo obdélníku',
+        circle: 'CIRCLE (C): Klikněte na střed a poté poloměr kružnice v aktivní vrstvě (20 Dimension, 46 Milling, Restrict/Keepout, tPlace)',
+        hole: 'HOLE (H): Klikněte pro vložení montážního otvoru 3.2 mm (Layer 45)',
+        measure: 'MEASURE (E): Klikněte na dva body pro měření rozteče v mm a mil',
+        text: 'TEXT (T): Klikněte na desku pro vložení víceřádkového Rich Textu na libovolnou vrstvu (potisk, dokumentace, měď)',
+        name: 'NAME (N): Klikněte na součástku nebo trasu/signál pro rychlé přejmenování',
+        value: 'VALUE: Klikněte na součástku pro rychlou změnu hodnoty (např. 10k, 100nF)',
+        smash: 'SMASH (X): Klikněte na součástku pro oddělení >NAME a >VALUE — získají vlastní anchor bod (+) pro samostatný posun a otočení',
+        delete: 'DELETE (D): Klikněte na trasu, text, čáru (Dimension) nebo zónu Keepout/Restrict pro odstranění',
+      };
+      return map[boardTool];
+    }
+    return '';
+  }, [mode, schematicTool, boardTool]);
+
+  return (
+    <div className="h-screen w-screen flex flex-col bg-[#181B20] text-[#E6E9EF] overflow-hidden">
+      <TopBar
+        mode={mode}
+        onChangeMode={setMode}
+        project={project}
+        user={user}
+        cloudSyncState={cloudSyncState}
+        gitConfig={gitConfig}
+        cursorCoords={cursorCoords}
+        altPressed={altPressed}
+        canUndo={historyPast.length > 0}
+        canRedo={historyFuture.length > 0}
+        onUndo={handleUndo}
+        onRedo={handleRedo}
+        onOpenGridDialog={() => setGridDialogOpen(true)}
+        onOpenLayerDialog={() => setLayerDialogOpen(true)}
+        onOpenDrcDialog={() => setDrcDialogOpen(true)}
+        onOpenNetClasses={() => handleOpenNetClasses(highlightedNetName)}
+        onRunErc={() => {
+          const res = runErc(project, editorLibraries);
+          setErcViolations(res);
+          showToast(`ERC kontrola dokončena (${res.length} nálezů)`);
+        }}
+        onRunRatsnest={() => showToast('Ratsnest přepočítán — nejkratší airwires aktualizovány')}
+        onRunAutorouter={() => {
+          setMode('board');
+          setAutorouterModalOpen(true);
+        }}
+        onRipupAll={handleRipupAll}
+        onOpenAddDialog={() => {
+          setMode('schematic');
+          setAddDialogOpen(true);
+        }}
+        onZoomAction={triggerZoom}
+        activeNavTool={
+          mode === 'board'
+            ? boardTool === 'pan' || boardTool === 'zoom'
+              ? boardTool
+              : null
+            : mode === 'schematic'
+            ? schematicTool === 'pan' || schematicTool === 'zoom'
+              ? schematicTool
+              : null
+            : null
+        }
+        onSelectNavTool={(navTool) => {
+          if (mode === 'board') {
+            setBoardTool(navTool);
+          } else if (mode === 'schematic') {
+            setPendingAddPart(null);
+            setSchematicTool(navTool);
+          }
+        }}
+        onExecuteCommand={handleExecuteCommand}
+        onManualSave={() => {
+          if (uid) {
+            void triggerCloudAndGitSave(project, editorLibraries);
+          } else {
+            void signInWithGoogle().catch(() => showToast('Přihlášení zrušeno'));
+          }
+        }}
+        onOpenGitModal={() => {
+          setGitModalTab(gitConfig?.owner && gitConfig?.repo ? 'push' : 'settings');
+          setGitModalOpen(true);
+        }}
+        onOpenCamModal={() => setCamModalOpen(true)}
+        onSignIn={() => {
+          void signInWithGoogle()
+            .then(() => showToast('Přihlášeno — cloudová synchronizace a vaše nastavení Gitu aktivní'))
+            .catch(() => showToast('Přihlášení se nezdařilo nebo bylo zrušeno'));
+        }}
+        onSignOut={() => {
+          void Promise.allSettled([disconnectGit(), signOutUser()]).then(() =>
+            showToast('Odhlášeno — cloudová i Git relace bezpečně ukončena')
+          );
+        }}
+      />
+
+      {/* Main Workspace Area */}
+      <div className="flex flex-1 min-h-0 overflow-hidden">
+        {mode === 'control-panel' && (
+          <ControlPanel
+            currentProject={project}
+            cloudProjects={cloudProjects}
+            libraries={allLibraries}
+            gitConfig={gitConfig}
+            isAuthenticated={Boolean(user)}
+            onOpenProject={handleOpenCloudProject}
+            onCreateNewProject={handleCreateNewProject}
+            onDeleteProject={handleDeleteProject}
+            onSwitchToSchematic={() => setMode('schematic')}
+            onSwitchToBoard={() => setMode('board')}
+            onToggleLibrary={handleToggleLibrary}
+            onOpenLibraryEditor={(libId) => {
+              setActiveLibraryId(libId);
+              setMode('library');
+            }}
+            onCreateNewLibrary={handleCreateNewLibrary}
+            onDeleteLibrary={handleDeleteLibrary}
+            onImportEagleFiles={handleImportEagleFiles}
+            onExportLibraryXml={handleExportLibraryXml}
+            onOpenGitModal={() => {
+              setGitModalTab('push');
+              setGitModalOpen(true);
+            }}
+            onOpenCamModal={() => setCamModalOpen(true)}
+            onQuickPushLibraryToGit={handleQuickPushLibraryToGit}
+            onQuickPushProjectToGit={() => {
+              setGitModalTab('push');
+              setGitModalOpen(true);
+            }}
+          />
+        )}
+
+        {mode === 'schematic' && (
+          <>
+            <SchematicCanvas
+              project={project}
+              libraries={editorLibraries}
+              activeSheet={activeSheet}
+              onSelectSheet={setActiveSheet}
+              onAddSheet={handleAddSheet}
+              onRenameSheet={handleRenameSheet}
+              onUpdateSheetMeta={handleUpdateSheetMeta}
+              onReorderSheet={handleReorderSheet}
+              onDuplicateSheet={handleDuplicateSheet}
+              onDeleteSheet={handleDeleteSheet}
+              onMovePartsToSheet={handleMovePartsToSheet}
+              activeTool={schematicTool}
+              onSelectTool={setSchematicTool}
+              altPressed={altPressed}
+              selectedPartName={selectedPartName}
+              selectedNetWire={selectedSchematicWire}
+              highlightedNetName={highlightedNetName}
+              onSelectPart={(name) => {
+                setSelectedPartName(name);
+                if (name) setSelectedSchematicWire(null);
+              }}
+              onSelectNetWire={(wire) => {
+                setSelectedSchematicWire(wire);
+                if (wire) setSelectedPartName(null);
+              }}
+              onSelectNet={setHighlightedNetName}
+              pendingAddPart={pendingAddPart}
+              onPlacePendingPart={handlePlacePendingPart}
+              onCancelPendingPart={() => setPendingAddPart(null)}
+              pendingInvokeGate={pendingInvokeGate}
+              onInvokePart={handleOpenInvokeModal}
+              onPlaceInvokedGate={handlePlaceInvokedGate}
+              onCancelInvokeGate={() => setPendingInvokeGate(null)}
+              onQuickAddSupply={handleQuickAddSupply}
+              onMoveInstancesAndWiresGroup={handleMoveInstancesAndWiresGroup}
+              onRotateInstance={handleRotateInstance}
+              onMirrorInstance={handleMirrorInstance}
+              onDeletePart={handleDeletePart}
+              onDeleteSelectionGroup={handleDeleteSelectionGroup}
+              onCopyPart={handleCopyPart}
+              onRenamePartPrompt={(pName) =>
+                openInlinePrompt('Přejmenovat součástku (NAME)', 'Nové označení (např. R12, U3)', pName, (v) =>
+                  handleUpdatePartProp(pName, { newName: v })
+                )
+              }
+              onEditValuePrompt={(pName) => {
+                const cur = project.schematic.parts.find((p) => p.name === pName)?.value || '';
+                openInlinePrompt('Změnit hodnotu (VALUE)', `Hodnota pro ${pName}`, cur, (v) =>
+                  handleUpdatePartProp(pName, { value: v })
+                );
+              }}
+              onRenameNetPrompt={(netName) =>
+                openInlinePrompt('Přejmenovat síť (NAME)', `Nový název sítě ${netName}`, netName, (v) =>
+                  handleRenameNet(netName, v)
+                )
+              }
+              onEditNetWireWidthPrompt={(netName, wireId, currentWidth) =>
+                openInlinePrompt(
+                  'Šířka vodiče sítě (WIDTH mm)',
+                  `Zadejte tloušťku vodiče pro ${netName} (mm)`,
+                  String(currentWidth),
+                  (v) => {
+                    const num = parseFloat(v);
+                    if (Number.isFinite(num) && num >= 0.08 && num <= 5) {
+                      handleUpdateSchematicWire(netName, wireId, { width: num });
+                    }
+                  }
+                )
+              }
+              onOpenNetClasses={handleOpenNetClasses}
+              onAddNetWire={handleAddNetWire}
+              onAddPlainWire={handleAddSchematicPlainWire}
+              onDeleteNetWire={handleDeleteNetWire}
+              onAddJunction={handleAddJunction}
+              onAddNetLabel={handleAddNetLabel}
+              onAddPlainText={handleAddPlainText}
+              onEditPlainText={handleEditSchematicPlainText}
+              onMovePlainText={handleMoveSchematicPlainText}
+              onRotatePlainText={handleRotateSchematicPlainText}
+              onDeletePlainText={handleDeleteSchematicPlainText}
+              onMoveNetLabel={handleMoveSchematicNetLabel}
+              onRotateNetLabel={handleRotateSchematicNetLabel}
+              onDeleteNetLabel={handleDeleteSchematicNetLabel}
+              onOpenAddDialog={() => setAddDialogOpen(true)}
+              onRunErc={() => {
+                const res = runErc(project, editorLibraries);
+                setErcViolations(res);
+                showToast(`ERC kontrola dokončena (${res.length} nálezů)`);
+              }}
+              ercViolations={ercViolations}
+              onCursorMove={(x, y) => setCursorCoords({ x, y })}
+              zoomCommand={zoomCommand}
+            />
+            <InspectorPanel
+              mode="schematic"
+              project={project}
+              libraries={editorLibraries}
+              layers={layers}
+              selectedPartName={selectedPartName}
+              selectedBoardTrace={selectedBoardTrace}
+              selectedSchematicWire={selectedSchematicWire}
+              highlightedNetName={highlightedNetName}
+              ercViolations={ercViolations}
+              drcViolations={drcViolations}
+              onSelectPart={(name) => {
+                setSelectedPartName(name);
+                if (name) setSelectedSchematicWire(null);
+              }}
+              onSelectNet={setHighlightedNetName}
+              onUpdatePartProp={handleUpdatePartProp}
+              onChangePartPackage={handleChangePartPackage}
+              onInvokeGate={handleStartPlaceInvokedGate}
+              onOpenInvokeModal={handleOpenInvokeModal}
+              onJumpToSheet={(sheetNum) => setActiveSheet(sheetNum)}
+              onUpdateBoardTrace={handleUpdateBoardTrace}
+              onApplySignalTraceWidth={handleApplySignalTraceWidth}
+              onUpdateSchematicWire={handleUpdateSchematicWire}
+              onApplyNetWireWidth={handleApplyNetWireWidth}
+              onQuickAddNetLabel={(netName, x, y) => handleAddNetLabel(x, y, netName)}
+              onRipupBoardTrace={handleRipupTrace}
+              onRipupSignal={handleRipupSignal}
+              onRenameNet={handleRenameNet}
+              onDeleteSchematicWire={(netName, wireId) => {
+                handleDeleteNetWire(netName, wireId);
+                setSelectedSchematicWire(null);
+              }}
+              routeConfig={routeConfig}
+              onUpdateNetRuleOverride={handleUpdateNetRuleOverride}
+              onOpenNetClasses={handleOpenNetClasses}
+              onToggleLayer={handleToggleLayer}
+            />
+          </>
+        )}
+
+        {mode === 'board' && (
+          <>
+            <BoardCanvas
+              project={project}
+              libraries={editorLibraries}
+              layers={layers}
+              dimInactiveLayers={dimInactiveLayers}
+              soloLayerNum={soloLayerNum}
+              onToggleDimInactiveLayers={() => setDimInactiveLayers((v) => !v)}
+              onToggleSoloLayer={handleToggleSoloLayer}
+              onChangePlainShapeLayer={handleChangePlainShapeLayer}
+              activeTool={boardTool}
+              onSelectTool={setBoardTool}
+              altPressed={altPressed}
+              routingLayer={routingLayer}
+              onChangeRoutingLayer={setRoutingLayer}
+              traceWidthMm={traceWidthMm}
+              onChangeTraceWidth={setTraceWidthMm}
+              routeConfig={routeConfig}
+              onChangeRouteConfig={handleUpdateRouteConfig}
+              polygonConfig={polygonConfig}
+              onChangePolygonConfig={handleUpdatePolygonConfig}
+              onPourFullBoardGroundPlane={handlePourFullBoardGroundPlane}
+              onDeletePolygonPour={handleDeletePolygonPour}
+              selectedElementName={selectedPartName}
+              selectedTrace={selectedBoardTrace}
+              highlightedSignalName={highlightedNetName}
+              onSelectElement={(name) => {
+                setSelectedPartName(name);
+                if (name) setSelectedBoardTrace(null);
+              }}
+              onSelectTrace={(trace) => {
+                setSelectedBoardTrace(trace);
+                if (trace) setSelectedPartName(null);
+              }}
+              onSelectSignal={setHighlightedNetName}
+              onMoveElementsAndTracesGroup={handleMoveElementsAndTracesGroup}
+              onRotateElement={handleRotateElement}
+              onMirrorElement={handleMirrorElement}
+              onToggleElementLock={handleToggleElementLock}
+              onAddTraceSegment={handleAddTraceSegment}
+              onAddVia={handleAddVia}
+              onAddPolygonPour={handleAddPolygonPour}
+              onAddBoardPlainWire={handleAddBoardPlainWire}
+              onAddBoardPlainRect={handleAddBoardPlainRect}
+              onAddBoardPlainCircle={handleAddBoardPlainCircle}
+              onAddBoardPlainPolygon={handleAddBoardPlainPolygon}
+              onDeleteBoardPlainShape={handleDeleteBoardPlainShape}
+              onUpdateTraceProp={handleUpdateBoardTrace}
+              onRipupTrace={(sig, wireId) => {
+                handleRipupTrace(sig, wireId);
+                if (selectedBoardTrace?.wireId === wireId) setSelectedBoardTrace(null);
+              }}
+              onDeleteTracesGroup={handleDeleteTracesGroup}
+              onRipupSignal={(sig) => {
+                handleRipupSignal(sig);
+                if (selectedBoardTrace?.signal === sig) setSelectedBoardTrace(null);
+              }}
+              onRipupAll={() => {
+                handleRipupAll();
+                setSelectedBoardTrace(null);
+              }}
+              onAddHole={handleAddHole}
+              onAddBoardPlainText={handleAddBoardPlainText}
+              onEditBoardPlainText={handleEditBoardPlainText}
+              onMoveBoardText={handleMoveBoardText}
+              onRotateBoardText={handleRotateBoardText}
+              onDeleteBoardPlainText={handleDeleteBoardPlainText}
+              onSmashElement={handleSmashElement}
+              onRenameElementPrompt={(elName) =>
+                openInlinePrompt('Přejmenovat součástku (NAME)', `Nové označení pro ${elName}`, elName, (v) =>
+                  handleUpdatePartProp(elName, { newName: v })
+                )
+              }
+              onEditElementValuePrompt={(elName) => {
+                const cur = project.board.elements.find((e) => e.name === elName)?.value || '';
+                openInlinePrompt('Změnit hodnotu (VALUE)', `Hodnota pro ${elName}`, cur, (v) =>
+                  handleUpdatePartProp(elName, { value: v })
+                );
+              }}
+              onRenameSignalPrompt={(sigName) =>
+                openInlinePrompt('Přejmenovat signál / síť (NAME)', `Nový název signálu ${sigName}`, sigName, (v) =>
+                  handleRenameNet(sigName, v)
+                )
+              }
+              onEditTraceWidthPrompt={(sigName, wireId, currentWidth) =>
+                openInlinePrompt(
+                  'Šířka trasy (WIDTH mm)',
+                  `Nová šířka pro segment signálu ${sigName} (mm)`,
+                  String(currentWidth),
+                  (v) => {
+                    const num = parseFloat(v);
+                    if (Number.isFinite(num) && num >= 0.08 && num <= 10) {
+                      handleUpdateBoardTrace(sigName, wireId, { width: num });
+                    }
+                  }
+                )
+              }
+              onApplySignalTraceWidth={handleApplySignalTraceWidth}
+              onFlipSignalTracesLayer={handleFlipSignalTracesLayer}
+              isolatedSignals={isolatedSignals}
+              isolateModeActive={isolateModeActive}
+              onToggleIsolateMode={handleToggleIsolateMode}
+              onToggleIsolatedSignal={handleToggleIsolatedSignal}
+              onClearIsolatedSignals={handleClearIsolatedSignals}
+              onOpenLayerDialog={() => setLayerDialogOpen(true)}
+              onOpenDrcDialog={() => setDrcDialogOpen(true)}
+              onRunRatsnest={() => showToast('Ratsnest přepočítán — nejkratší airwires aktualizovány')}
+              onRunAutorouter={handleRunAutorouter}
+              onOpenAutorouterModal={() => setAutorouterModalOpen(true)}
+              onOpenNetClasses={handleOpenNetClasses}
+              drcViolations={drcViolations}
+              onCursorMove={(x, y) => setCursorCoords({ x, y })}
+              zoomCommand={zoomCommand}
+            />
+            <InspectorPanel
+              mode="board"
+              project={project}
+              libraries={editorLibraries}
+              layers={layers}
+              routingLayer={routingLayer}
+              onChangeRoutingLayer={setRoutingLayer}
+              soloLayerNum={soloLayerNum}
+              dimInactiveLayers={dimInactiveLayers}
+              onToggleSoloLayer={handleToggleSoloLayer}
+              onToggleDimInactiveLayers={() => setDimInactiveLayers((v) => !v)}
+              onUpdateLayer={handleUpdateLayer}
+              onApplyLayerPreset={handleApplyLayerPreset}
+              onOpenLayerDialog={() => setLayerDialogOpen(true)}
+              onFlipSignalTracesLayer={handleFlipSignalTracesLayer}
+              selectedPartName={selectedPartName}
+              selectedBoardTrace={selectedBoardTrace}
+              selectedSchematicWire={selectedSchematicWire}
+              highlightedNetName={highlightedNetName}
+              isolatedSignals={isolatedSignals}
+              isolateModeActive={isolateModeActive}
+              onToggleIsolateMode={handleToggleIsolateMode}
+              onToggleIsolatedSignal={handleToggleIsolatedSignal}
+              onClearIsolatedSignals={handleClearIsolatedSignals}
+              ercViolations={ercViolations}
+              drcViolations={drcViolations}
+              onSelectPart={(name) => {
+                setSelectedPartName(name);
+                if (name) setSelectedBoardTrace(null);
+              }}
+              onSelectNet={setHighlightedNetName}
+              onUpdatePartProp={handleUpdatePartProp}
+              onChangePartPackage={handleChangePartPackage}
+              onSmashElement={handleSmashElement}
+              onInvokeGate={handleStartPlaceInvokedGate}
+              onOpenInvokeModal={handleOpenInvokeModal}
+              onJumpToSheet={(sheetNum) => {
+                setMode('schematic');
+                setActiveSheet(sheetNum);
+              }}
+              onUpdateBoardTrace={handleUpdateBoardTrace}
+              onApplySignalTraceWidth={handleApplySignalTraceWidth}
+              onRipupBoardTrace={(sig, wireId) => {
+                handleRipupTrace(sig, wireId);
+                setSelectedBoardTrace(null);
+              }}
+              onRipupSignal={(sig) => {
+                handleRipupSignal(sig);
+                setSelectedBoardTrace(null);
+              }}
+              onRenameNet={handleRenameNet}
+              onDeleteSchematicWire={handleDeleteNetWire}
+              routeConfig={routeConfig}
+              onUpdateNetRuleOverride={handleUpdateNetRuleOverride}
+              onOpenNetClasses={handleOpenNetClasses}
+              onToggleLayer={handleToggleLayer}
+            />
+          </>
+        )}
+
+        {mode === 'library' && (
+          <LibraryEditor
+            libraries={allLibraries}
+            activeLibraryId={activeLibraryId}
+            onSelectLibrary={setActiveLibraryId}
+            onSaveLibrary={handleSaveLibrary}
+            onPushLibraryToGit={handleQuickPushLibraryToGit}
+            onExportLibraryXml={handleExportLibraryXml}
+            onCreateNewLibrary={handleCreateNewLibrary}
+          />
+        )}
+      </div>
+
+      {/* Authentic EAGLE Bottom Contextual Tool Hint Bar */}
+      {(mode === 'schematic' || mode === 'board') && (
+        <div className="h-6 bg-[#14171D] border-t border-[#2A303B] px-3 flex items-center justify-between text-[11px] text-[#94A3B8] shrink-0 select-none overflow-hidden">
+          <span className="truncate">{activeToolHint}</span>
+          <span className="hidden md:inline font-mono-cad text-[#64748B] shrink-0 ml-4">
+            Kolečko = Zoom · Prostřední / Shift+Tah = Pan · F2 = Fit · F6 = Grid
+          </span>
+        </div>
+      )}
+
+      {/* Dialogs */}
+      <AddPartDialog
+        open={addDialogOpen}
+        libraries={allLibraries}
+        onClose={() => setAddDialogOpen(false)}
+        onSelectDevice={(library, deviceset) => {
+          setPendingAddPart({ library, deviceset });
+          setSchematicTool('add');
+          setMode('schematic');
+        }}
+      />
+
+      <GitSyncModal
+        open={gitModalOpen}
+        initialTab={gitModalTab}
+        userEmail={user?.email || null}
+        userDisplayName={user?.displayName || null}
+        isAuthenticated={Boolean(user)}
+        savedTokenHint={savedTokenHint}
+        project={project}
+        libraries={editorLibraries}
+        gitConfig={gitConfig}
+        onClose={() => setGitModalOpen(false)}
+        onSaveGitConfig={handleSaveGitConfig}
+        onSaveUserGitToken={handleSaveUserGitToken}
+        onClearUserGitToken={handleClearUserGitToken}
+        onGitPullImported={handleGitPullImported}
+        onGitPushSucceeded={(sha, summary) => {
+          setProject((p) => ({ ...p, gitLastCommitSha: sha }));
+          showToast(summary);
+        }}
+      />
+
+      <CamExportModal
+        open={camModalOpen}
+        project={project}
+        libraries={editorLibraries}
+        onClose={() => setCamModalOpen(false)}
+      />
+
+      <LayerDialog
+        open={layerDialogOpen}
+        layers={layers}
+        board={project.board}
+        libraries={editorLibraries}
+        soloLayerNum={soloLayerNum}
+        dimInactiveLayers={dimInactiveLayers}
+        customPresets={customLayerPresets}
+        onClose={() => setLayerDialogOpen(false)}
+        onToggleLayer={handleToggleLayer}
+        onUpdateLayer={handleUpdateLayer}
+        onToggleSoloLayer={handleToggleSoloLayer}
+        onToggleDimInactiveLayers={() => setDimInactiveLayers((v) => !v)}
+        onApplyPreset={handleApplyLayerPreset}
+        onApplyVisibleLayerSet={handleApplyVisibleLayerSet}
+        onSaveCustomPreset={handleSaveCustomPreset}
+        onDeleteCustomPreset={handleDeleteCustomPreset}
+        onAddCustomLayer={handleAddCustomLayer}
+        onDeleteCustomLayer={handleDeleteCustomLayer}
+        onResetLayerColors={handleResetLayerColors}
+        onUnlockAllLayers={handleUnlockAllLayers}
+        onMoveBoardLayerObjects={handleMoveBoardLayerObjects}
+        onClearBoardLayerObjects={handleClearBoardLayerObjects}
+      />
+
+      <GridDialog
+        open={gridDialogOpen}
+        grid={mode === 'board' ? project.board.grid : project.schematic.grid}
+        onClose={() => setGridDialogOpen(false)}
+        onApply={handleApplyGrid}
+      />
+
+      <DrcDialog
+        open={drcDialogOpen}
+        drc={project.board.drc}
+        boardWidthMm={project.board.widthMm}
+        boardHeightMm={project.board.heightMm}
+        onClose={() => setDrcDialogOpen(false)}
+        onSaveAndCheck={handleSaveDrcAndBoardSize}
+      />
+
+      <AutorouterModal
+        open={autorouterModalOpen}
+        project={project}
+        libraries={editorLibraries}
+        routeConfig={routeConfig}
+        onChangeRouteConfig={handleUpdateRouteConfig}
+        onUpdateNetRuleOverride={(sig, patch) => handleUpdateNetRuleOverride(sig, patch)}
+        onApplyRoutedProject={(routedProj, summary) => {
+          mutateProject(() => routedProj);
+          setMode('board');
+          showToast(summary);
+        }}
+        onOpenNetClasses={() => handleOpenNetClasses(highlightedNetName)}
+        onClose={() => setAutorouterModalOpen(false)}
+      />
+
+      <NetClassesModal
+        open={netClassesModalOpen}
+        project={project}
+        routeConfig={routeConfig}
+        focusSignal={netClassesFocusSignal}
+        onSaveRules={handleSaveNetRules}
+        onClose={() => setNetClassesModalOpen(false)}
+      />
+
+      <RichTextModal
+        open={Boolean(richTextModal)}
+        mode={richTextModal?.mode || 'schematic'}
+        title={
+          richTextModal?.editingId
+            ? 'Upravit víceřádkový text (Rich Text)'
+            : richTextModal?.mode === 'board'
+              ? 'Vložit text na desku (Rich Text)'
+              : 'Vložit text do schématu (Rich Text)'
+        }
+        initialValues={richTextModal?.initialValues || {}}
+        onSave={handleSaveRichText}
+        onClose={() => setRichTextModal(null)}
+      />
+
+      <InvokeGateModal
+        open={Boolean(invokeModalPart)}
+        partName={invokeModalPart}
+        project={project}
+        libraries={editorLibraries}
+        activeSheet={activeSheet}
+        onStartPlaceGate={handleStartPlaceInvokedGate}
+        onJumpToSheet={(sheetNum) => {
+          setMode('schematic');
+          setActiveSheet(sheetNum);
+          setInvokeModalPart(null);
+        }}
+        onClose={() => setInvokeModalPart(null)}
+      />
+
+      {/* Inline CAD Prompt Modal (replaces browser window.prompt) */}
+      {promptDialog && (
+        <div className="fixed inset-0 z-50 bg-black/65 flex items-center justify-center p-4">
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              promptDialog.onConfirm(promptValue);
+              setPromptDialog(null);
+            }}
+            className="w-full max-w-sm bg-[#1E2229] border border-[#343B47] rounded-lg p-5 space-y-4 shadow-2xl"
+          >
+            <h3 className="font-display text-sm font-semibold text-white">{promptDialog.title}</h3>
+            <div>
+              <label className="block text-xs text-[#9AA5B4] mb-1">{promptDialog.label}</label>
+              <input
+                type="text"
+                autoFocus
+                value={promptValue}
+                onChange={(e) => setPromptValue(e.target.value)}
+                className="w-full bg-[#13161B] border border-[#343B47] rounded px-3 py-2 text-xs text-white font-mono-cad focus:outline-none focus:border-[#2E7DDF]"
+              />
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setPromptDialog(null)}
+                className="px-3.5 py-1.5 bg-[#262C36] hover:bg-[#323A47] text-[#C5CCD6] text-xs rounded"
+              >
+                Zrušit
+              </button>
+              <button
+                type="submit"
+                className="px-3.5 py-1.5 bg-[#2E7DDF] hover:bg-[#3A8BEE] text-white text-xs font-medium rounded"
+              >
+                Potvrdit
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Quiet Toast Feedback */}
+      {toast && (
+        <div className="fixed bottom-4 right-4 z-50 bg-[#1E2430] border border-[#384459] text-white text-xs px-4 py-2.5 rounded shadow-xl">
+          {toast}
+        </div>
+      )}
+    </div>
+  );
+}

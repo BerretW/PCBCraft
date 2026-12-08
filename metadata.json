@@ -1,0 +1,6 @@
+{
+  "name": "EAGLE Cloud EDA",
+  "description": "Web-based 1:1 Autodesk EAGLE PCB & Schematic CAD suite with modern EAGLE XML library support, online cloud login, and real-time Git repository synchronization.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
