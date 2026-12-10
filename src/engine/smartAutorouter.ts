@@ -425,9 +425,9 @@ export interface VariantProgressSnapshot {
 }
 
 export function solveSingleVariant(
-  baseProject: EagleProject,
+  rawBaseProject: EagleProject,
   libraries: EagleLibrary[],
-  cfg: EagleRouteConfig,
+  rawCfg: EagleRouteConfig,
   spec: VariantSpec,
   onProgress?: (snap: VariantProgressSnapshot) => void
 ): {
@@ -445,6 +445,105 @@ export function solveSingleVariant(
   let lastProgressEmitMs = variantStartMs;
   const topDir = normalizeDir(spec.topDirection);
   const botDir = normalizeDir(spec.bottomDirection);
+
+  // Synchronize effective DRC & NetClass 0 with explicit AutoRouter Setup settings (e.g. USB-C 0.10mm or 6mil)
+  // AND recover legacy saved projects that have stale default board.drc (0.20mm, no druName) while NetClass 0 is tighter (e.g. 0.1524mm).
+  const rawDrc = rawBaseProject.board.drc || {
+    minClearanceMm: 0.2,
+    minTraceWidthMm: 0.15,
+    minDrillMm: 0.3,
+    boardEdgeClearanceMm: 0.5,
+  };
+  const rawDrcMinClr = Number.isFinite(rawDrc.minClearanceMm) ? rawDrc.minClearanceMm : 0.2;
+  const defNetCls = rawBaseProject.netClasses?.find((c) => c.id === 0);
+  const hasExplicitDru = Boolean(rawDrc.druName && rawDrc.druName.trim().length > 0);
+  let effectiveCfgClr = Number.isFinite(rawCfg.clearanceMm) ? rawCfg.clearanceMm : rawDrcMinClr;
+  if (
+    !hasExplicitDru &&
+    defNetCls &&
+    Number.isFinite(defNetCls.clearanceMm) &&
+    defNetCls.clearanceMm > 0 &&
+    defNetCls.clearanceMm < rawDrcMinClr - 1e-4 &&
+    Math.abs(effectiveCfgClr - rawDrcMinClr) < 0.002
+  ) {
+    effectiveCfgClr = defNetCls.clearanceMm;
+  }
+  effectiveCfgClr = Math.max(0.06, effectiveCfgClr);
+
+  const effectiveDrcMinClr = Math.min(rawDrcMinClr, effectiveCfgClr);
+  const clrDelta = Math.max(0, rawDrcMinClr - effectiveDrcMinClr);
+  const nextDrcMatrix = rawDrc.clearanceMatrix ? { ...rawDrc.clearanceMatrix } : undefined;
+  if (nextDrcMatrix && clrDelta > 1e-4) {
+    const scalePair = (v: number | undefined): number | undefined =>
+      typeof v === 'number' && Number.isFinite(v)
+        ? Math.max(effectiveDrcMinClr, Number((v - clrDelta).toFixed(4)))
+        : v;
+    nextDrcMatrix.wireWireMm = scalePair(nextDrcMatrix.wireWireMm);
+    nextDrcMatrix.wirePadMm = scalePair(nextDrcMatrix.wirePadMm);
+    nextDrcMatrix.wireViaMm = scalePair(nextDrcMatrix.wireViaMm);
+    nextDrcMatrix.padPadMm = scalePair(nextDrcMatrix.padPadMm);
+    nextDrcMatrix.padViaMm = scalePair(nextDrcMatrix.padViaMm);
+    nextDrcMatrix.viaViaMm = scalePair(nextDrcMatrix.viaViaMm);
+    nextDrcMatrix.smdWireMm = scalePair(nextDrcMatrix.smdWireMm);
+    nextDrcMatrix.smdPadMm = scalePair(nextDrcMatrix.smdPadMm);
+    nextDrcMatrix.smdViaMm = scalePair(nextDrcMatrix.smdViaMm);
+    nextDrcMatrix.smdSmdMm = scalePair(nextDrcMatrix.smdSmdMm);
+    nextDrcMatrix.drillClearanceMm = scalePair(nextDrcMatrix.drillClearanceMm);
+    nextDrcMatrix.sameSignalViaViaMm = scalePair(nextDrcMatrix.sameSignalViaViaMm);
+  }
+  const effectiveMinTraceW = Math.min(
+    Number.isFinite(rawDrc.minTraceWidthMm) ? rawDrc.minTraceWidthMm : 0.15,
+    Math.max(0.08, rawCfg.traceWidthMm || 0.254)
+  );
+  const effectiveMinDrill = Math.min(
+    Number.isFinite(rawDrc.minDrillMm) ? rawDrc.minDrillMm : 0.3,
+    Math.max(0.15, rawCfg.viaDrillMm || 0.4)
+  );
+  const cfgAnnular =
+    rawCfg.viaDiameterMm > rawCfg.viaDrillMm
+      ? Math.max(0.08, (rawCfg.viaDiameterMm - rawCfg.viaDrillMm) / 2)
+      : undefined;
+  const effectiveAnnular =
+    cfgAnnular !== undefined && rawDrc.annularRingMm !== undefined
+      ? Math.min(rawDrc.annularRingMm, cfgAnnular)
+      : rawDrc.annularRingMm;
+
+  const effectiveBoardDrc = {
+    ...rawDrc,
+    minClearanceMm: effectiveDrcMinClr,
+    minTraceWidthMm: effectiveMinTraceW,
+    minDrillMm: effectiveMinDrill,
+    ...(effectiveAnnular !== undefined ? { annularRingMm: effectiveAnnular } : {}),
+    ...(nextDrcMatrix ? { clearanceMatrix: nextDrcMatrix } : {}),
+  };
+
+  const effectiveNetClasses = rawBaseProject.netClasses
+    ? rawBaseProject.netClasses.map((c) =>
+        c.id === 0 && effectiveCfgClr < c.clearanceMm - 1e-4
+          ? { ...c, clearanceMm: effectiveCfgClr }
+          : c
+      )
+    : undefined;
+  const effectiveClassMatrix =
+    rawBaseProject.classClearanceMatrix &&
+    rawBaseProject.classClearanceMatrix['0:0'] !== undefined &&
+    effectiveCfgClr < rawBaseProject.classClearanceMatrix['0:0'] - 1e-4
+      ? { ...rawBaseProject.classClearanceMatrix, '0:0': effectiveCfgClr }
+      : rawBaseProject.classClearanceMatrix;
+
+  const cfg: EagleRouteConfig = {
+    ...rawCfg,
+    clearanceMm: effectiveCfgClr,
+  };
+  const baseProject: EagleProject = {
+    ...rawBaseProject,
+    board: {
+      ...rawBaseProject.board,
+      drc: effectiveBoardDrc,
+    },
+    ...(effectiveNetClasses ? { netClasses: effectiveNetClasses } : {}),
+    ...(effectiveClassMatrix ? { classClearanceMatrix: effectiveClassMatrix } : {}),
+  };
 
   // Prepare working signal list (either preserving existing wires or ripping up first)
   const preExistingWireIds = new Set<string>();
@@ -579,7 +678,17 @@ export function solveSingleVariant(
     if (lNum === 1) return topDir;
     if (lNum === 16) return botDir;
     const customDir = cfg.layerDirections?.[lNum];
-    return customDir || '*';
+    if (customDir) return customDir;
+    // On multi-layer H/V boards, alternate orthogonal routing highways across inner layers
+    // instead of chaotic omni-directional '*' so inner layers act as clean Manhattan channels!
+    if (topDir === '-' || topDir === '|') {
+      return layerIdx % 2 === 0 ? topDir : topDir === '-' ? '|' : '-';
+    }
+    if (botDir === '-' || botDir === '|') {
+      const distFromBot = numLayers - 1 - layerIdx;
+      return distFromBot % 2 === 0 ? botDir : botDir === '-' ? '|' : '-';
+    }
+    return '*';
   };
 
   const sigNameToId = new Map<string, number>();
@@ -619,8 +728,9 @@ export function solveSingleVariant(
     maxY = Math.max(workingBoard.heightMm || 40, 20);
   }
 
-  // Track minimum pitch between distinct foreign pads for smart adaptive grid sizing
+  // Track minimum pitch AND per-component dominant pitch for smart adaptive grid sizing
   let minPadPitch = 2.54;
+  const componentPitches: number[] = [];
   const restringPct = 0.25;
   const minAnnular = workingBoard.drc?.annularRingMm || 0.24;
 
@@ -683,11 +793,18 @@ export function solveSingleVariant(
     }
 
     // Estimate local pitch inside component
+    let elMinPitch = Infinity;
     for (let i = 0; i < elPadPts.length && i < 64; i++) {
       for (let j = i + 1; j < elPadPts.length && j < 64; j++) {
         const d = Math.hypot(elPadPts[i].x - elPadPts[j].x, elPadPts[i].y - elPadPts[j].y);
-        if (d > 0.25 && d < minPadPitch) minPadPitch = d;
+        if (d > 0.25) {
+          if (d < minPadPitch) minPadPitch = d;
+          if (d < elMinPitch) elMinPitch = d;
+        }
       }
+    }
+    if (Number.isFinite(elMinPitch) && elPadPts.length >= 3) {
+      componentPitches.push(elMinPitch);
     }
 
     for (const hole of pkg.holes) {
@@ -723,44 +840,82 @@ export function solveSingleVariant(
   // so every DIP/connector pin AND every 1.27mm mid-channel between pins lands dead-center on grid lines!
   const rawSpanX = Math.max(10, maxX - minX);
   const rawSpanY = Math.max(10, maxY - minY);
+  const boardAreaMm2 = rawSpanX * rawSpanY;
   const userGridMm = cfg.routingGridMm || 0.35;
-  const isUltraFineGrid = userGridMm < 0.2 || minPadPitch <= 0.68;
+  componentPitches.sort((a, b) => a - b);
+  const dominantPadPitch =
+    componentPitches.length > 0 ? componentPitches[Math.floor(componentPitches.length * 0.5)] : minPadPitch;
+
+  const isUltraFineGrid = userGridMm < 0.2 || (minPadPitch <= 0.68 && boardAreaMm2 <= 10000);
   const baseBudget = isUltraFineGrid
     ? cfg.effort === 'ultra'
-      ? 680000
+      ? 1150000
       : cfg.effort === 'high'
-      ? 520000
+      ? 920000
       : cfg.effort === 'medium'
-      ? 380000
-      : 240000
+      ? 740000
+      : 560000
+    : boardAreaMm2 > 15000 && dominantPadPitch >= 2.0
+    ? cfg.effort === 'ultra'
+      ? 760000
+      : cfg.effort === 'high'
+      ? 420000
+      : cfg.effort === 'medium'
+      ? 240000
+      : 200000
     : cfg.effort === 'ultra'
-    ? 320000
+    ? 900000
     : cfg.effort === 'high'
-    ? 240000
+    ? 700000
     : cfg.effort === 'medium'
-    ? 165000
-    : 95000;
-  const maxCellsPerLayer = Math.max(25000, Math.floor(baseBudget / Math.max(1, numLayers / 2)));
-  const minStepForBudget = Math.sqrt((rawSpanX * rawSpanY) / maxCellsPerLayer);
+    ? 520000
+    : 320000;
+  // Keep full per-layer grid resolution on 2L and 4L boards (never coarsen a 4L board to a 0.635mm grid!).
+  // Only gently cap per-layer cells on 6L–16L boards so total TypedArray memory stays fast and bounded.
+  const totalCellCap = isUltraFineGrid ? 2200000 : 1400000;
+  const maxCellsPerLayer = Math.max(
+    40000,
+    Math.min(baseBudget, Math.floor(totalCellCap / Math.max(1, numLayers)))
+  );
+  const minStepForBudget = Math.sqrt(boardAreaMm2 / maxCellsPerLayer);
+
+  // On compact boards with fine-pitch SMD (<= 0.68mm e.g. USB-C), auto-refine grid to 0.10mm;
+  // on large mixed boards (> 100cm2) dominated by 2.54mm/1.27mm components, pick a 1.27mm lattice divisor
+  // that maximizes trace-to-trace packing density (avoiding quantization dead-zones like 0.3175mm for 0.42mm pitch!).
+  const effectivePitchForAuto = boardAreaMm2 > 10000 && dominantPadPitch >= 1.1 ? dominantPadPitch : minPadPitch;
   const pitchStep =
-    minPadPitch <= 0.68
-      ? Math.max(0.05, minPadPitch / 5.0)
-      : minPadPitch < 0.95
-      ? Math.max(0.1, minPadPitch / 3.5)
-      : Math.max(0.2, minPadPitch / 6.0);
+    effectivePitchForAuto <= 0.68
+      ? Math.max(0.05, effectivePitchForAuto / 5.0)
+      : effectivePitchForAuto < 0.95
+      ? Math.max(0.1, effectivePitchForAuto / 3.5)
+      : Math.min(0.254, Math.max(0.127, effectivePitchForAuto / 10.0));
   const desiredPitchStep = Math.min(userGridMm, pitchStep);
   const rawStep = Math.max(0.05, desiredPitchStep, minStepForBudget);
 
-  // Lock step to an exact divisor of 1.27mm on 1.27mm/2.54mm pitch boards when user grid is >= 0.20mm
+  // Lock step to a 1.27mm lattice divisor that achieves the TIGHTEST quantized trace-to-trace pitch!
+  const estTraceW = Math.max(0.1, cfg.traceWidthMm || 0.254);
+  const estClr = Math.max(0.06, cfg.clearanceMm ?? workingBoard.drc?.minClearanceMm ?? 0.2);
+  const estMinTracePitch = estTraceW + estClr + 0.015;
   let step = rawStep;
-  if (minPadPitch >= 1.1 && userGridMm >= 0.2) {
-    const pitchDivisors = [1.27 / 6, 1.27 / 5, 1.27 / 4, 1.27 / 3, 1.27 / 2]; // 0.2117, 0.254, 0.3175, 0.4233, 0.635 mm
-    step = pitchDivisors[pitchDivisors.length - 1];
-    for (const cand of pitchDivisors) {
-      if (cand + 0.015 >= rawStep) {
-        step = cand;
-        break;
+  if (dominantPadPitch >= 1.1 && userGridMm >= 0.15) {
+    const pitchDivisors = [1.27 / 8, 1.27 / 6, 1.27 / 5, 1.27 / 4, 1.27 / 3, 1.27 / 2]; // 0.1588, 0.2117, 0.254, 0.3175, 0.4233, 0.635 mm
+    const feasible = pitchDivisors.filter((cand) => cand + 0.015 >= rawStep);
+    if (feasible.length > 0) {
+      let bestCand = feasible[0];
+      let bestQuantPitch = Math.ceil(estMinTracePitch / bestCand) * bestCand;
+      for (let i = 1; i < feasible.length; i++) {
+        const cand = feasible[i];
+        // Only consider coarser divisor if it actually improves quantized trace packing density (and stays <= 0.45mm)
+        if (cand > 0.45) break;
+        const qPitch = Math.ceil(estMinTracePitch / cand) * cand;
+        if (qPitch + 0.02 < bestQuantPitch) {
+          bestCand = cand;
+          bestQuantPitch = qPitch;
+        }
       }
+      step = bestCand;
+    } else {
+      step = pitchDivisors[pitchDivisors.length - 1];
     }
   }
 
@@ -854,7 +1009,7 @@ export function solveSingleVariant(
   const powerTraceWidth = Math.max(signalTraceWidth, cfg.powerTraceWidthMm ?? signalTraceWidth);
   const baseTraceRadius = signalTraceWidth / 2;
   const drcClr = resolveDrcClearanceMatrix(workingBoard.drc);
-  const clearance = Math.max(0.1, cfg.clearanceMm ?? drcClr.wireWireMm ?? workingBoard.drc?.minClearanceMm ?? 0.2);
+  const clearance = Math.max(0.06, cfg.clearanceMm ?? drcClr.wireWireMm ?? workingBoard.drc?.minClearanceMm ?? 0.2);
   const wireWireClr = Math.max(clearance, drcClr.wireWireMm);
   const wirePadClr = Math.max(clearance, drcClr.wirePadMm);
   const smdWireClr = Math.max(clearance, drcClr.smdWireMm);
@@ -963,11 +1118,30 @@ export function solveSingleVariant(
   };
 
   // 1. Stamp all pads & holes across all relevant active copper layers using DRC clearance matrix
+  // Build 4mm spatial hash for pads/holes once (reused in A* wide-track checks, Phase 3 & Phase 6!)
+  const SH_CELL = 4.0;
+  const shKey = (bx: number, by: number) => ((bx + 4096) << 14) | (by + 4096);
+  const padHash = new Map<number, PadObstacle[]>();
   for (const p of padObstacles) {
     const objClr = p.kind === 'hole' ? drillClr : p.kind === 'smd' ? smdWireClr : wirePadClr;
     for (let lIdx = 0; lIdx < numLayers; lIdx++) {
       if (p.layerMask & (1 << lIdx)) {
         stampFixedBox(lIdx, p.x, p.y, p.rx, p.ry, p.sigId, p.kind !== 'hole', Boolean(p.isRound), objClr);
+      }
+    }
+    const bx0 = Math.floor((p.x - p.rx) / SH_CELL);
+    const bx1 = Math.floor((p.x + p.rx) / SH_CELL);
+    const by0 = Math.floor((p.y - p.ry) / SH_CELL);
+    const by1 = Math.floor((p.y + p.ry) / SH_CELL);
+    for (let by = by0; by <= by1; by++) {
+      for (let bx = bx0; bx <= bx1; bx++) {
+        const k = shKey(bx, by);
+        let b = padHash.get(k);
+        if (!b) {
+          b = [];
+          padHash.set(k, b);
+        }
+        b.push(p);
       }
     }
   }
@@ -1017,6 +1191,8 @@ export function solveSingleVariant(
       const gy0 = toGy(zMinY - padMargin);
       const gy1 = toGy(zMaxY + padMargin);
       const isMilling = z.layer === 46;
+      const platedSlotSigId =
+        isMilling && z.platedSlotSignal ? (sigNameToId.get(z.platedSlotSignal) ?? -1) : -1;
 
       for (let gy = gy0; gy <= gy1; gy++) {
         const wy = toWorldY(gy);
@@ -1028,8 +1204,15 @@ export function solveSingleVariant(
               if (isMilling) {
                 for (let lIdx = 0; lIdx < numLayers; lIdx++) {
                   const idx = cellIdx(lIdx, gx, gy);
-                  fixedCore[idx] = -1;
-                  fixedHalo1[idx] = -1;
+                  if (platedSlotSigId > 0) {
+                    // Plated slotted hole inside a component pad (e.g. USB-C shield / DC jack):
+                    // allow the owning signal to connect cleanly while still blocking all foreign signals!
+                    markFixedCore(idx, platedSlotSigId);
+                    markFixedHalo(idx, platedSlotSigId);
+                  } else {
+                    fixedCore[idx] = -1;
+                    fixedHalo1[idx] = -1;
+                  }
                 }
               } else {
                 if (z.blocksTop && topIdx >= 0) {
@@ -1078,14 +1261,31 @@ export function solveSingleVariant(
 
   // Collect per-track cell footprints for dynamic PathFinder stamping/unstamping
   const isNearAnyPad = (wx: number, wy: number, radius: number): boolean => {
-    for (let i = 0; i < padObstacles.length; i++) {
-      const p = padObstacles[i];
-      if (Math.abs(wx - p.x) <= p.rx + radius && Math.abs(wy - p.y) <= p.ry + radius) {
-        return true;
+    const bx0 = Math.floor((wx - radius) / SH_CELL);
+    const bx1 = Math.floor((wx + radius) / SH_CELL);
+    const by0 = Math.floor((wy - radius) / SH_CELL);
+    const by1 = Math.floor((wy + radius) / SH_CELL);
+    for (let by = by0; by <= by1; by++) {
+      for (let bx = bx0; bx <= bx1; bx++) {
+        const bucket = padHash.get(shKey(bx, by));
+        if (!bucket) continue;
+        for (let i = 0; i < bucket.length; i++) {
+          const p = bucket[i];
+          if (Math.abs(wx - p.x) <= p.rx + radius && Math.abs(wy - p.y) <= p.ry + radius) {
+            return true;
+          }
+        }
       }
     }
     return false;
   };
+
+  // For class 0 (default), rasterize its own class-0↔class-0 clearance so default traces pack at 1× pitch;
+  // non-default classes (e.g. power/HV/RF) rasterize their full max-class clearance moat AND check wideDynOffsets in A*!
+  const getRasterClearanceForClass = (netClassId: number): number =>
+    netClassId === 0
+      ? getClassPairClearanceMm(baseProject, 0, 0, wireWireClr)
+      : getMaxClassClearanceForClass(baseProject, netClassId);
 
   const rasterizeTrackCells = (
     wires: EagleWire[],
@@ -1202,7 +1402,15 @@ export function solveSingleVariant(
     }
   };
 
+  const recordsBySigId = new Map<number, Set<RoutedTrackRecord>>();
+
   const stampTrackDynamic = (rec: RoutedTrackRecord) => {
+    let sigSet = recordsBySigId.get(rec.sigId);
+    if (!sigSet) {
+      sigSet = new Set();
+      recordsBySigId.set(rec.sigId, sigSet);
+    }
+    sigSet.add(rec);
     for (let i = 0; i < rec.cellsCore.length; i++) {
       addSlot(dynCoreSigA, dynCoreCntA, dynCoreSigB, dynCoreCntB, dynCoreOverflow, rec.cellsCore[i], rec.sigId);
     }
@@ -1212,6 +1420,7 @@ export function solveSingleVariant(
   };
 
   const unstampTrackDynamic = (rec: RoutedTrackRecord) => {
+    recordsBySigId.get(rec.sigId)?.delete(rec);
     for (let i = 0; i < rec.cellsCore.length; i++) {
       removeSlot(dynCoreSigA, dynCoreCntA, dynCoreSigB, dynCoreCntB, dynCoreOverflow, rec.cellsCore[i], rec.sigId);
     }
@@ -1567,8 +1776,24 @@ export function solveSingleVariant(
     const endPadGyRad = Math.ceil(endPadRy / step);
     // Wider surface-escape radius when escaping an SMD pad to drop a Via onto an inner assigned layer
     const smdViaEscapeExtra = Math.max(5.5, taskViaDiameter * 4.5 + step * 6);
-    const wideTrackExtraRadius = Math.max(0, (traceWidth - signalTraceWidth) / 2);
-    const wideTrackPadCells = wideTrackExtraRadius > 0.06 ? Math.ceil(wideTrackExtraRadius / step) : 0;
+    const wideTrackExtraRadius = Math.max(0, traceWidth / 2 - minLegalTraceRadius);
+    const needsExactWidePadCheck =
+      wideTrackExtraRadius > 0.04 &&
+      Boolean(taskRules.hasOverride || taskRules.netClassId !== 0 || taskRules.diffPair || traceWidth > signalTraceWidth + 0.04);
+    const taskRasterClr = Math.max(taskRules.effectiveClearanceMm, getRasterClearanceForClass(taskRules.netClassId));
+    const reqDynSpanMm = traceWidth / 2 + taskRasterClr + baseTraceRadius + 0.008;
+    const wideDynOffsets: Array<{ dx: number; dy: number }> = [];
+    if (reqDynSpanMm > step + 0.002) {
+      const rDynCells = Math.min(3, Math.ceil(reqDynSpanMm / step));
+      for (let dy = -rDynCells; dy <= rDynCells; dy++) {
+        for (let dx = -rDynCells; dx <= rDynCells; dx++) {
+          if (dx === 0 && dy === 0) continue;
+          if (Math.hypot(dx * step, dy * step) < reqDynSpanMm) {
+            wideDynOffsets.push({ dx, dy });
+          }
+        }
+      }
+    }
 
     const evalCell = (layerIdx: number, gx: number, gy: number, ignoreLayerRestriction = false): number => {
       if (layerIdx < 0 || layerIdx >= numLayers) return -1;
@@ -1638,20 +1863,37 @@ export function solveSingleVariant(
         if (fh1 !== 0 && fh1 !== sigId) return -1;
         if (fh2 !== 0 && fh2 !== sigId) return -1;
 
-        // If routing a wider trace (e.g. 0.5..0.7mm power track), ensure extra radius doesn't clip foreign pad halos
-        if (wideTrackPadCells > 0 && pinCrowdPenalty[idx] > 0.25) {
-          for (let ndy = -wideTrackPadCells; ndy <= wideTrackPadCells; ndy++) {
-            const ngy = gy + ndy;
-            if (ngy < 0 || ngy >= rows) continue;
-            for (let ndx = -wideTrackPadCells; ndx <= wideTrackPadCells; ndx++) {
-              if (ndx === 0 && ndy === 0) continue;
-              const ngx = gx + ndx;
-              if (ngx < 0 || ngx >= cols) continue;
-              const nIdx = layerIdx * layerSize + ngy * cols + ngx;
-              const nfc = fixedCore[nIdx];
-              if (nfc !== 0 && nfc !== sigId) return -1;
-              const nfh1 = fixedHalo1[nIdx];
-              if (nfh1 === -1 || (nfh1 !== 0 && nfh1 !== sigId)) return -1;
+        // Exact geometric pad-clearance guard for wide/fixed-width power tracks (e.g. 0.508mm +5V):
+        // fixedHalo1 uses minLegalTraceRadius (for default-class neckdown), so wide tracks that cannot neck down
+        // verify exact pad edge distance via 4mm padHash — zero false blocking AND zero Phase 6E rip-ups!
+        if (needsExactWidePadCheck && pinCrowdPenalty[idx] > 0) {
+          const wxCell = toWorldX(gx);
+          const wyCell = toWorldY(gy);
+          const halfW = traceWidth / 2;
+          const qRad = halfW + Math.max(wirePadClr, smdWireClr, drillClr) + 0.2;
+          const pbx0 = Math.floor((wxCell - qRad) / SH_CELL);
+          const pbx1 = Math.floor((wxCell + qRad) / SH_CELL);
+          const pby0 = Math.floor((wyCell - qRad) / SH_CELL);
+          const pby1 = Math.floor((wyCell + qRad) / SH_CELL);
+          for (let pby = pby0; pby <= pby1; pby++) {
+            for (let pbx = pbx0; pbx <= pbx1; pbx++) {
+              const pBucket = padHash.get(shKey(pbx, pby));
+              if (!pBucket) continue;
+              for (let pi = 0; pi < pBucket.length; pi++) {
+                const p = pBucket[pi];
+                if (p.sigId === sigId) continue;
+                if (!(p.layerMask & layerBit)) continue;
+                const objClr = p.kind === 'hole' ? drillClr : p.kind === 'smd' ? smdWireClr : wirePadClr;
+                const reqDist = halfW + objClr - 0.01;
+                const dxAbs = Math.abs(wxCell - p.x);
+                const dyAbs = Math.abs(wyCell - p.y);
+                if (dxAbs > p.rx + reqDist || dyAbs > p.ry + reqDist) continue;
+                const distFromShape =
+                  p.isRound && Math.abs(p.rx - p.ry) < 0.05
+                    ? Math.max(0, Math.hypot(dxAbs, dyAbs) - p.rx)
+                    : Math.hypot(Math.max(0, dxAbs - p.rx), Math.max(0, dyAbs - p.ry));
+                if (distFromShape < reqDist) return -1;
+              }
             }
           }
         }
@@ -1701,6 +1943,21 @@ export function solveSingleVariant(
         }
       }
 
+      if (wideDynOffsets.length > 0) {
+        const lOff = layerIdx * layerSize;
+        for (let wi = 0; wi < wideDynOffsets.length; wi++) {
+          const ngx = gx + wideDynOffsets[wi].dx;
+          const ngy = gy + wideDynOffsets[wi].dy;
+          if (ngx < 0 || ngx >= cols || ngy < 0 || ngy >= rows) continue;
+          const nIdx = lOff + ngy * cols + ngx;
+          const nfCore = countForeignDynCore(nIdx, sigId);
+          if (nfCore > 0) {
+            if (!allowSharing) return -1;
+            extraCost += (8.0 + historyCost[nIdx] * 1.8) * presentFactor * nfCore;
+          }
+        }
+      }
+
       if (diffMateWires && !nearStart && !nearEnd) {
         const wxCell = toWorldX(gx);
         const wyCell = toWorldY(gy);
@@ -1726,57 +1983,71 @@ export function solveSingleVariant(
       return extraCost;
     };
 
-    const canPlaceViaAt = (gx: number, gy: number, fromLayerIdx: number, toLayerIdx: number): number => {
-      if (numLayers < 2 || fromLayerIdx === toLayerIdx) return -1;
-      if (gx < 0 || gx >= cols || gy < 0 || gy >= rows) return -1;
-      if (viaRestrictMask[gy * cols + gx] !== 0) return -1;
-      // Target layer must be legally usable here (allowed or end-escape)
-      const cFrom = evalCell(fromLayerIdx, gx, gy, false);
-      if (cFrom < 0) return -1;
-      const cTo = evalCell(toLayerIdx, gx, gy, false);
-      if (cTo < 0) return -1;
-      let viaPenalty = cFrom + cTo;
-      // Because plated through-hole vias span 1-16, verify drill clearance across ALL active layers!
-      for (let lIdx = 0; lIdx < numLayers; lIdx++) {
-        if (lIdx !== fromLayerIdx && lIdx !== toLayerIdx) {
-          const cMid = evalCell(lIdx, gx, gy, true);
-          if (cMid < 0) return -1;
+    // Precompute circular via footprint offsets (exact Euclidean radius instead of an oversized square box!)
+    const extraViaRadMm = Math.max(0, taskViaDiameter / 2 - baseTraceRadius);
+    const viaOffsets: Array<{ dx: number; dy: number }> = [];
+    const maxViaCellR = Math.min(taskViaCellRadius, Math.ceil((extraViaRadMm + step * 0.1) / step));
+    const maxViaDistMm = extraViaRadMm + step * 0.1;
+    for (let dy = -maxViaCellR; dy <= maxViaCellR; dy++) {
+      for (let dx = -maxViaCellR; dx <= maxViaCellR; dx++) {
+        if (dx === 0 && dy === 0) continue;
+        if (Math.hypot(dx * step, dy * step) <= maxViaDistMm) {
+          viaOffsets.push({ dx, dy });
         }
       }
-      for (let dy = -taskViaCellRadius; dy <= taskViaCellRadius; dy++) {
-        for (let dx = -taskViaCellRadius; dx <= taskViaCellRadius; dx++) {
-          if (dx === 0 && dy === 0) continue;
-          let sum = 0;
-          for (let lIdx = 0; lIdx < numLayers; lIdx++) {
-            const c = evalCell(lIdx, gx + dx, gy + dy, true);
-            if (c < 0) return -1;
-            sum += c;
+    }
+
+    // Shared through-hole via body check at (gx, gy): computed ONCE per A* node even on 4-16 layer boards!
+    // Returns -1 if blocked by via-restrict, board edge, or foreign copper on any layer; otherwise max halo/core penalty.
+    const computeViaBodyPenaltyAt = (gx: number, gy: number): number => {
+      if (numLayers < 2) return -1;
+      if (gx < 0 || gx >= cols || gy < 0 || gy >= rows) return -1;
+      const flatCenter = gy * cols + gx;
+      if (viaRestrictMask[flatCenter] !== 0) return -1;
+      // Verify center cell is drill-legal on ALL active layers (through-hole via spans 1-16)
+      for (let lIdx = 0; lIdx < numLayers; lIdx++) {
+        const cMid = evalCell(lIdx, gx, gy, true);
+        if (cMid < 0) return -1;
+      }
+      let viaPenalty = 0;
+      for (let oi = 0; oi < viaOffsets.length; oi++) {
+        const ngx = gx + viaOffsets[oi].dx;
+        const ngy = gy + viaOffsets[oi].dy;
+        if (ngx < 0 || ngx >= cols || ngy < 0 || ngy >= rows) return -1;
+        const nFlat = ngy * cols + ngx;
+        if (mainOutline && task.bothInsideBoard && boardMask[nFlat] === 2) return -1;
+        let sum = 0;
+        for (let lIdx = 0; lIdx < numLayers; lIdx++) {
+          const nIdx = lIdx * layerSize + nFlat;
+          const nfc = fixedCore[nIdx];
+          if (nfc !== 0 && nfc !== sigId) return -1;
+          const nfh1 = fixedHalo1[nIdx];
+          if (nfh1 === -1 || (nfh1 !== 0 && nfh1 !== sigId)) return -1;
+          const nfh2 = fixedHalo2[nIdx];
+          if (nfh2 !== 0 && nfh2 !== sigId) return -1;
+          const fCore = countForeignDynCore(nIdx, sigId);
+          const fHalo = countForeignDynHalo(nIdx, sigId);
+          if (!allowSharing) {
+            if (fCore > 0 || fHalo > 0) return -1;
+          } else {
+            if (fCore > 0) sum += (14.0 + historyCost[nIdx] * 2.4) * presentFactor * fCore;
+            else if (fHalo > 0) sum += (5.0 + historyCost[nIdx] * 1.4) * presentFactor * fHalo;
           }
-          if (sum > viaPenalty) viaPenalty = sum;
         }
+        if (sum > viaPenalty) viaPenalty = sum;
       }
       return viaPenalty;
     };
 
-    searchEpoch++;
-    heapSize = 0;
-
-    // Mark goal cells across all valid end layers (allowed or end-escape)
-    const validEndMask = task.endMask & (taskAllowedMask | endEscapeMask);
-    for (let lIdx = 0; lIdx < numLayers; lIdx++) {
-      if (!(validEndMask & (1 << lIdx))) continue;
-      goalToken[cellIdx(lIdx, endGx, endGy)] = searchEpoch;
-    }
-
-    // Full Transitive Multi-Island Steiner Tree discovery:
-    // Collect all currently active wires of `sigId`, partition them into the connected copper island
-    // reachable from `(task.x1, task.y1)` (startIslandWires) and the connected copper island
-    // reachable from `(task.x2, task.y2)` (endIslandWires), ensuring start and end islands never mix!
+    // Full Transitive Multi-Island Steiner Tree discovery (O(W) spatial-hashed for large power/GND nets!)
     const allSigWires: EagleWire[] = [...(fixedWiresBySig.get(sigId) || [])];
-    for (const rec of activeRecords.values()) {
-      if (rec.sigId !== sigId || rec.id === task.id) continue;
-      for (let wIdx = 0; wIdx < rec.wires.length; wIdx++) {
-        allSigWires.push(rec.wires[wIdx]);
+    const sigActiveRecs = recordsBySigId.get(sigId);
+    if (sigActiveRecs) {
+      for (const rec of sigActiveRecs) {
+        if (rec.id === task.id) continue;
+        for (let wIdx = 0; wIdx < rec.wires.length; wIdx++) {
+          allSigWires.push(rec.wires[wIdx]);
+        }
       }
     }
 
@@ -1802,24 +2073,94 @@ export function solveSingleVariant(
         );
       };
 
-      const expandIsland = (seedX: number, seedY: number, targetSet: Set<number>, forbiddenSet?: Set<number>) => {
-        const queue: number[] = [];
+      // Build lightweight spatial grid for O(W) island BFS when signal has many wires (e.g. GND / +5V)
+      const useWireHash = allSigWires.length > 24;
+      const wireCellMm = 4.0;
+      const wireBuckets = useWireHash ? new Map<number, number[]>() : null;
+      const wKey = (bx: number, by: number) => ((bx + 4096) << 14) | (by + 4096);
+      if (wireBuckets) {
         for (let i = 0; i < allSigWires.length; i++) {
-          if (forbiddenSet?.has(i)) continue;
           const w = allSigWires[i];
-          if (pointToSegmentDist(seedX, seedY, w.x1, w.y1, w.x2, w.y2) <= TOUCH_EPS) {
-            targetSet.add(i);
-            queue.push(i);
+          const bx0 = Math.floor((Math.min(w.x1, w.x2) - TOUCH_EPS) / wireCellMm);
+          const bx1 = Math.floor((Math.max(w.x1, w.x2) + TOUCH_EPS) / wireCellMm);
+          const by0 = Math.floor((Math.min(w.y1, w.y2) - TOUCH_EPS) / wireCellMm);
+          const by1 = Math.floor((Math.max(w.y1, w.y2) + TOUCH_EPS) / wireCellMm);
+          for (let by = by0; by <= by1; by++) {
+            for (let bx = bx0; bx <= bx1; bx++) {
+              const k = wKey(bx, by);
+              let arr = wireBuckets.get(k);
+              if (!arr) {
+                arr = [];
+                wireBuckets.set(k, arr);
+              }
+              arr.push(i);
+            }
           }
         }
-        while (queue.length > 0) {
-          const curIdx = queue.shift()!;
+      }
+
+      const expandIsland = (seedX: number, seedY: number, targetSet: Set<number>, forbiddenSet?: Set<number>) => {
+        const queue: number[] = [];
+        if (wireBuckets) {
+          const bx0 = Math.floor((seedX - TOUCH_EPS) / wireCellMm);
+          const bx1 = Math.floor((seedX + TOUCH_EPS) / wireCellMm);
+          const by0 = Math.floor((seedY - TOUCH_EPS) / wireCellMm);
+          const by1 = Math.floor((seedY + TOUCH_EPS) / wireCellMm);
+          for (let by = by0; by <= by1; by++) {
+            for (let bx = bx0; bx <= bx1; bx++) {
+              const cand = wireBuckets.get(wKey(bx, by));
+              if (!cand) continue;
+              for (let ci = 0; ci < cand.length; ci++) {
+                const i = cand[ci];
+                if (targetSet.has(i) || forbiddenSet?.has(i)) continue;
+                const w = allSigWires[i];
+                if (pointToSegmentDist(seedX, seedY, w.x1, w.y1, w.x2, w.y2) <= TOUCH_EPS) {
+                  targetSet.add(i);
+                  queue.push(i);
+                }
+              }
+            }
+          }
+        } else {
+          for (let i = 0; i < allSigWires.length; i++) {
+            if (forbiddenSet?.has(i)) continue;
+            const w = allSigWires[i];
+            if (pointToSegmentDist(seedX, seedY, w.x1, w.y1, w.x2, w.y2) <= TOUCH_EPS) {
+              targetSet.add(i);
+              queue.push(i);
+            }
+          }
+        }
+        let qHead = 0;
+        while (qHead < queue.length) {
+          const curIdx = queue[qHead++];
           const curW = allSigWires[curIdx];
-          for (let j = 0; j < allSigWires.length; j++) {
-            if (targetSet.has(j) || forbiddenSet?.has(j)) continue;
-            if (wiresTouch(curW, allSigWires[j])) {
-              targetSet.add(j);
-              queue.push(j);
+          if (wireBuckets) {
+            const bx0 = Math.floor((Math.min(curW.x1, curW.x2) - TOUCH_EPS) / wireCellMm);
+            const bx1 = Math.floor((Math.max(curW.x1, curW.x2) + TOUCH_EPS) / wireCellMm);
+            const by0 = Math.floor((Math.min(curW.y1, curW.y2) - TOUCH_EPS) / wireCellMm);
+            const by1 = Math.floor((Math.max(curW.y1, curW.y2) + TOUCH_EPS) / wireCellMm);
+            for (let by = by0; by <= by1; by++) {
+              for (let bx = bx0; bx <= bx1; bx++) {
+                const cand = wireBuckets.get(wKey(bx, by));
+                if (!cand) continue;
+                for (let ci = 0; ci < cand.length; ci++) {
+                  const j = cand[ci];
+                  if (targetSet.has(j) || forbiddenSet?.has(j)) continue;
+                  if (wiresTouch(curW, allSigWires[j])) {
+                    targetSet.add(j);
+                    queue.push(j);
+                  }
+                }
+              }
+            }
+          } else {
+            for (let j = 0; j < allSigWires.length; j++) {
+              if (targetSet.has(j) || forbiddenSet?.has(j)) continue;
+              if (wiresTouch(curW, allSigWires[j])) {
+                targetSet.add(j);
+                queue.push(j);
+              }
             }
           }
         }
@@ -1829,250 +2170,318 @@ export function solveSingleVariant(
       expandIsland(task.x2, task.y2, endIslandSet, startIslandSet);
     }
 
-    const targetAnchors: { gx: number; gy: number; wx: number; wy: number }[] = [
-      { gx: endGx, gy: endGy, wx: task.x2, wy: task.y2 },
-    ];
-    const steinerSnapMap = new Map<number, { x: number; y: number }>();
-
-    for (const wIdx of endIslandSet) {
-      const w = allSigWires[wIdx];
-      const lIdx = layerNumToIdx.get(w.layer);
-      if (lIdx === undefined || !(taskAllowedMask & (1 << lIdx))) continue;
-      const samples = Math.max(2, Math.min(14, Math.ceil(Math.hypot(w.x2 - w.x1, w.y2 - w.y1) / (step * 2.5))));
-      for (let s = 0; s <= samples; s++) {
-        const t = s / samples;
-        const px = w.x1 + (w.x2 - w.x1) * t;
-        const py = w.y1 + (w.y2 - w.y1) * t;
-        const gx = toGx(px);
-        const gy = toGy(py);
-        const idx = cellIdx(lIdx, gx, gy);
-        goalToken[idx] = searchEpoch;
-        steinerSnapMap.set(idx, { x: px, y: py });
-        if (s === 0 || s === samples || s === Math.floor(samples / 2)) {
-          targetAnchors.push({ gx, gy, wx: px, wy: py });
-        }
-      }
-    }
-
-    const anchorCount = Math.min(12, targetAnchors.length);
-    const computeHeuristic = (gx: number, gy: number): number => {
-      if (anchorCount === 1) {
-        const adx = Math.abs(endGx - gx);
-        const ady = Math.abs(endGy - gy);
-        return (adx > ady ? adx : ady) + 0.41421356 * (adx < ady ? adx : ady);
-      }
-      let best = Infinity;
-      for (let i = 0; i < anchorCount; i++) {
-        const adx = Math.abs(targetAnchors[i].gx - gx);
-        const ady = Math.abs(targetAnchors[i].gy - gy);
-        const h = (adx > ady ? adx : ady) + 0.41421356 * (adx < ady ? adx : ady);
-        if (h < best) best = h;
-      }
-      return best;
-    };
-
-    // Seed starting layer(s) (allowed or start-escape) + Transitive Start-Island Steiner sources
-    const steinerStartSnapMap = new Map<number, { x: number; y: number }>();
+    const validEndMask = task.endMask & (taskAllowedMask | endEscapeMask);
     const validStartMask = task.startMask & (taskAllowedMask | startEscapeMask);
-    for (let lIdx = 0; lIdx < numLayers; lIdx++) {
-      if (!(validStartMask & (1 << lIdx))) continue;
-      const sIdx = cellIdx(lIdx, startGx, startGy);
-      visitedToken[sIdx] = searchEpoch;
-      gScore[sIdx] = 0;
-      parentCell[sIdx] = -1;
-      heapPush(sIdx, computeHeuristic(startGx, startGy));
-    }
 
-    for (const wIdx of startIslandSet) {
-      const w = allSigWires[wIdx];
-      const lIdx = layerNumToIdx.get(w.layer);
-      if (lIdx === undefined || !(taskAllowedMask & (1 << lIdx))) continue;
-      const samples = Math.max(2, Math.min(12, Math.ceil(Math.hypot(w.x2 - w.x1, w.y2 - w.y1) / (step * 3))));
-      for (let s = 0; s <= samples; s++) {
-        const t = s / samples;
-        const px = w.x1 + (w.x2 - w.x1) * t;
-        const py = w.y1 + (w.y2 - w.y1) * t;
-        const gx = toGx(px);
-        const gy = toGy(py);
-        const sIdx = cellIdx(lIdx, gx, gy);
-        if (visitedToken[sIdx] !== searchEpoch && goalToken[sIdx] !== searchEpoch) {
-          visitedToken[sIdx] = searchEpoch;
-          gScore[sIdx] = 0.05;
-          parentCell[sIdx] = -1;
-          steinerStartSnapMap.set(sIdx, { x: px, y: py });
-          heapPush(sIdx, computeHeuristic(gx, gy));
-        }
-      }
-    }
-
-    let goalIdx = -1;
-    let expansions = 0;
-    const maxExpansions = allowSharing
-      ? Math.min(totalCells, 45000)
-      : Math.min(totalCells, 55000);
-    const hWeight = allowSharing ? 1.32 : 1.18;
-
-    // Fast target-escape pre-check in strict mode (allowSharing === false):
-    // If the target endpoint (and its Steiner island) is locally boxed in within a 10-cell radius,
-    // fail in <= 120 expansions (< 0.02 ms) instead of flood-filling 55,000 cells from start!
+    // Fast target/start escape pre-check in strict mode (allowSharing === false):
+    // If an isolated endpoint is locally boxed in within a 7-cell radius, fail in < 0.02 ms instead of flood-filling!
     if (!allowSharing && endIslandSet.size === 0) {
       const manhattanTotal = Math.abs(endGx - startGx) + Math.abs(endGy - startGy);
       if (manhattanTotal > 12) {
-        let canEscapeTarget = false;
-        const probeMax = 90;
-        const probeQueue: number[] = [];
-        const probeVisited = new Set<number>();
-        for (let lIdx = 0; lIdx < numLayers; lIdx++) {
-          if (!(validEndMask & (1 << lIdx))) continue;
-          const eIdx = cellIdx(lIdx, endGx, endGy);
-          probeVisited.add(eIdx);
-          probeQueue.push(eIdx);
-        }
-        let qHead = 0;
-        while (qHead < probeQueue.length && qHead < probeMax) {
-          const cur = probeQueue[qHead++];
-          const cLayer = Math.floor(cur / layerSize);
-          const rem = cur - cLayer * layerSize;
-          const cy = Math.floor(rem / cols);
-          const cx = rem - cy * cols;
-          if (Math.abs(cx - endGx) + Math.abs(cy - endGy) >= 7) {
-            canEscapeTarget = true;
-            break;
+        const probeCanEscape = (px0: number, py0: number, layerMask0: number): boolean => {
+          const probeMax = 90;
+          const probeQueue: number[] = [];
+          const probeVisited = new Set<number>();
+          for (let lIdx = 0; lIdx < numLayers; lIdx++) {
+            if (!(layerMask0 & (1 << lIdx))) continue;
+            const eIdx = cellIdx(lIdx, px0, py0);
+            probeVisited.add(eIdx);
+            probeQueue.push(eIdx);
           }
-          for (let d = 0; d < DIRS.length; d++) {
-            const nx = cx + DIRS[d].dx;
-            const ny = cy + DIRS[d].dy;
-            if (evalCell(cLayer, nx, ny, false) < 0) continue;
-            const nIdx = cellIdx(cLayer, nx, ny);
-            if (!probeVisited.has(nIdx)) {
-              probeVisited.add(nIdx);
-              probeQueue.push(nIdx);
+          let qHead = 0;
+          while (qHead < probeQueue.length && qHead < probeMax) {
+            const cur = probeQueue[qHead++];
+            const cLayer = Math.floor(cur / layerSize);
+            const rem = cur - cLayer * layerSize;
+            const cy = Math.floor(rem / cols);
+            const cx = rem - cy * cols;
+            if (Math.abs(cx - px0) + Math.abs(cy - py0) >= 7) return true;
+            for (let d = 0; d < 4; d++) {
+              const nx = cx + DIRS[d].dx;
+              const ny = cy + DIRS[d].dy;
+              if (evalCell(cLayer, nx, ny, false) < 0) continue;
+              const nIdx = cellIdx(cLayer, nx, ny);
+              if (!probeVisited.has(nIdx)) {
+                probeVisited.add(nIdx);
+                probeQueue.push(nIdx);
+              }
+            }
+            const cFromProbe = evalCell(cLayer, cx, cy, false);
+            if (cFromProbe >= 0 && computeViaBodyPenaltyAt(cx, cy) >= 0) {
+              for (let oLayer = 0; oLayer < numLayers; oLayer++) {
+                if (oLayer === cLayer) continue;
+                if (!((taskAllowedMask | layerMask0) & (1 << oLayer))) continue;
+                const vIdx = cellIdx(oLayer, cx, cy);
+                if (!probeVisited.has(vIdx) && evalCell(oLayer, cx, cy, false) >= 0) {
+                  probeVisited.add(vIdx);
+                  probeQueue.push(vIdx);
+                }
+              }
             }
           }
-          for (let oLayer = 0; oLayer < numLayers; oLayer++) {
-            if (oLayer === cLayer) continue;
-            if (!((taskAllowedMask | endEscapeMask) & (1 << oLayer))) continue;
-            const vIdx = cellIdx(oLayer, cx, cy);
-            if (!probeVisited.has(vIdx) && canPlaceViaAt(cx, cy, cLayer, oLayer) >= 0) {
-              probeVisited.add(vIdx);
-              probeQueue.push(vIdx);
-            }
-          }
-        }
-        if (!canEscapeTarget) return null;
+          return false;
+        };
+        if (!probeCanEscape(endGx, endGy, validEndMask)) return null;
+        if (startIslandSet.size === 0 && !probeCanEscape(startGx, startGy, validStartMask)) return null;
       }
     }
 
-    while (heapSize > 0 && expansions < maxExpansions) {
-      const curr = heapPop();
-      if (closedToken[curr] === searchEpoch) continue;
-      closedToken[curr] = searchEpoch;
-      expansions++;
+    const steinerSnapMap = new Map<number, { x: number; y: number }>();
+    const steinerStartSnapMap = new Map<number, { x: number; y: number }>();
+    const distCells = Math.abs(endGx - startGx) + Math.abs(endGy - startGy);
 
-      if (goalToken[curr] === searchEpoch) {
-        goalIdx = curr;
-        break;
+    // Two-stage Adaptive Weighted A*:
+    // Stage 0: Fast corridor bounding-box search (converges 95%+ of nets in 200..2,000 expansions!)
+    // Stage 1: Full-board fallback with stronger greedy guidance & higher expansion cap for long cross-board nets!
+    const hasSharedAllowedLayer = (task.startMask & task.endMask & taskAllowedMask) !== 0;
+    const forbidVias = taskRules.maxVias === 0 && hasSharedAllowedLayer;
+    const taskViaMult =
+      taskRules.maxVias !== undefined && taskRules.maxVias <= 1
+        ? 2.4
+        : taskRules.classType === 'rf-cpwg' ||
+            taskRules.classType === 'rf-microstrip' ||
+            taskRules.classType === 'analog-sensitive'
+          ? 2.0
+          : 1.0;
+
+    let goalIdx = -1;
+    const useTwoStage = distCells > 24 && startIslandSet.size === 0 && endIslandSet.size === 0;
+    const maxStages = useTwoStage ? 2 : 1;
+
+    for (let stage = 0; stage < maxStages && goalIdx < 0; stage++) {
+      searchEpoch++;
+      heapSize = 0;
+      steinerSnapMap.clear();
+      steinerStartSnapMap.clear();
+
+      // Mark goal cells across all valid end layers
+      for (let lIdx = 0; lIdx < numLayers; lIdx++) {
+        if (!(validEndMask & (1 << lIdx))) continue;
+        goalToken[cellIdx(lIdx, endGx, endGy)] = searchEpoch;
       }
 
-      const currLayer = Math.floor(curr / layerSize);
-      const rem = curr - currLayer * layerSize;
-      const cy = Math.floor(rem / cols);
-      const cx = rem - cy * cols;
-      const currG = gScore[curr];
-
-      const prev = parentCell[curr];
-      let prevDx = 0;
-      let prevDy = 0;
-      if (prev >= 0) {
-        const prevLayer = Math.floor(prev / layerSize);
-        if (prevLayer === currLayer) {
-          const pRem = prev - prevLayer * layerSize;
-          const py = Math.floor(pRem / cols);
-          const px = pRem - py * cols;
-          prevDx = cx - px;
-          prevDy = cy - py;
+      const targetAnchors: { gx: number; gy: number; wx: number; wy: number }[] = [
+        { gx: endGx, gy: endGy, wx: task.x2, wy: task.y2 },
+      ];
+      for (const wIdx of endIslandSet) {
+        const w = allSigWires[wIdx];
+        const lIdx = layerNumToIdx.get(w.layer);
+        if (lIdx === undefined || !(taskAllowedMask & (1 << lIdx))) continue;
+        const samples = Math.max(2, Math.min(14, Math.ceil(Math.hypot(w.x2 - w.x1, w.y2 - w.y1) / (step * 2.5))));
+        for (let s = 0; s <= samples; s++) {
+          const t = s / samples;
+          const px = w.x1 + (w.x2 - w.x1) * t;
+          const py = w.y1 + (w.y2 - w.y1) * t;
+          const gx = toGx(px);
+          const gy = toGy(py);
+          const idx = cellIdx(lIdx, gx, gy);
+          goalToken[idx] = searchEpoch;
+          steinerSnapMap.set(idx, { x: px, y: py });
+          if (s === 0 || s === samples || s === Math.floor(samples / 2)) {
+            targetAnchors.push({ gx, gy, wx: px, wy: py });
+          }
         }
       }
 
-      const layerPref = getLayerPref(currLayer);
+      const anchorCount = Math.min(12, targetAnchors.length);
+      const computeHeuristic = (gx: number, gy: number): number => {
+        if (anchorCount === 1) {
+          const adx = Math.abs(endGx - gx);
+          const ady = Math.abs(endGy - gy);
+          return (adx > ady ? adx : ady) + 0.41421356 * (adx < ady ? adx : ady);
+        }
+        let best = Infinity;
+        for (let i = 0; i < anchorCount; i++) {
+          const adx = Math.abs(targetAnchors[i].gx - gx);
+          const ady = Math.abs(targetAnchors[i].gy - gy);
+          const h = (adx > ady ? adx : ady) + 0.41421356 * (adx < ady ? adx : ady);
+          if (h < best) best = h;
+        }
+        return best;
+      };
 
-      for (let d = 0; d < DIRS.length; d++) {
-        const dir = DIRS[d];
-        const nx = cx + dir.dx;
-        const ny = cy + dir.dy;
+      // Seed starting layer(s) + Transitive Start-Island Steiner sources
+      for (let lIdx = 0; lIdx < numLayers; lIdx++) {
+        if (!(validStartMask & (1 << lIdx))) continue;
+        const sIdx = cellIdx(lIdx, startGx, startGy);
+        visitedToken[sIdx] = searchEpoch;
+        gScore[sIdx] = 0;
+        parentCell[sIdx] = -1;
+        heapPush(sIdx, computeHeuristic(startGx, startGy));
+      }
 
-        let extra = evalCell(currLayer, nx, ny, false);
-        if (extra < 0) continue;
+      for (const wIdx of startIslandSet) {
+        const w = allSigWires[wIdx];
+        const lIdx = layerNumToIdx.get(w.layer);
+        if (lIdx === undefined || !(taskAllowedMask & (1 << lIdx))) continue;
+        const samples = Math.max(2, Math.min(12, Math.ceil(Math.hypot(w.x2 - w.x1, w.y2 - w.y1) / (step * 3))));
+        for (let s = 0; s <= samples; s++) {
+          const t = s / samples;
+          const px = w.x1 + (w.x2 - w.x1) * t;
+          const py = w.y1 + (w.y2 - w.y1) * t;
+          const gx = toGx(px);
+          const gy = toGy(py);
+          const sIdx = cellIdx(lIdx, gx, gy);
+          if (visitedToken[sIdx] !== searchEpoch && goalToken[sIdx] !== searchEpoch) {
+            visitedToken[sIdx] = searchEpoch;
+            gScore[sIdx] = 0.05;
+            parentCell[sIdx] = -1;
+            steinerStartSnapMap.set(sIdx, { x: px, y: py });
+            heapPush(sIdx, computeHeuristic(gx, gy));
+          }
+        }
+      }
 
-        if (dir.dx !== 0 && dir.dy !== 0) {
-          const cA = evalCell(currLayer, cx + dir.dx, cy, false);
-          const cB = evalCell(currLayer, cx, cy + dir.dy, false);
-          if (cA < 0 || cB < 0) continue;
-          extra += (cA + cB) * 0.5;
+      const bounded = useTwoStage && stage === 0;
+      const boxMargin = Math.max(24, Math.round(distCells * (allowSharing ? 0.30 : 0.38)));
+      const boxMinGx = bounded ? Math.max(0, Math.min(startGx, endGx) - boxMargin) : 0;
+      const boxMaxGx = bounded ? Math.min(cols - 1, Math.max(startGx, endGx) + boxMargin) : cols - 1;
+      const boxMinGy = bounded ? Math.max(0, Math.min(startGy, endGy) - boxMargin) : 0;
+      const boxMaxGy = bounded ? Math.min(rows - 1, Math.max(startGy, endGy) + boxMargin) : rows - 1;
+
+      const hWeight =
+        stage === 1
+          ? allowSharing
+            ? Math.min(3.6, 2.75 + Math.min(1.0, presentFactor * 0.04))
+            : 1.95
+          : allowSharing
+          ? Math.min(2.85, 1.95 + Math.max(0, distCells - 35) * 0.0045 + Math.min(0.65, presentFactor * 0.02))
+          : Math.min(1.75, 1.35 + Math.max(0, distCells - 60) * 0.0025);
+
+      const layerExpMult = numLayers > 2 ? Math.min(2.2, 1 + (numLayers - 2) * 0.35) : 1;
+      const maxExpansions =
+        stage === 1
+          ? Math.min(totalCells, Math.round(Math.max(80000, distCells * 320) * layerExpMult))
+          : allowSharing
+          ? Math.min(totalCells, Math.round(Math.max(14000, distCells * 95) * layerExpMult))
+          : Math.min(totalCells, Math.round(Math.max(36000, distCells * 175) * layerExpMult));
+
+      let expansions = 0;
+
+      while (heapSize > 0 && expansions < maxExpansions) {
+        const curr = heapPop();
+        if (closedToken[curr] === searchEpoch) continue;
+        closedToken[curr] = searchEpoch;
+        expansions++;
+
+        if (goalToken[curr] === searchEpoch) {
+          goalIdx = curr;
+          break;
         }
 
-        if (taskRules.noRightAngles && prev >= 0 && (prevDx !== 0 || prevDy !== 0)) {
-          const turnDot = prevDx * dir.dx + prevDy * dir.dy;
-          if (turnDot <= 0) {
-            const targetIsGoal = goalToken[cellIdx(currLayer, nx, ny)] === searchEpoch;
-            if (!targetIsGoal) continue;
+        const currLayer = (curr / layerSize) | 0;
+        const rem = curr - currLayer * layerSize;
+        const cy = (rem / cols) | 0;
+        const cx = rem - cy * cols;
+        const currG = gScore[curr];
+
+        const prev = parentCell[curr];
+        let prevDx = 0;
+        let prevDy = 0;
+        let prevWasVia = false;
+        if (prev >= 0) {
+          const prevLayer = (prev / layerSize) | 0;
+          if (prevLayer === currLayer) {
+            const pRem = prev - prevLayer * layerSize;
+            const py = (pRem / cols) | 0;
+            const px = pRem - py * cols;
+            prevDx = cx - px;
+            prevDy = cy - py;
+          } else {
+            prevWasVia = true;
           }
         }
 
-        let stepCost = dir.baseCost;
-        if (!taskRules.noRightAngles && !taskRules.diffPair) {
-          if (layerPref === '-' && dir.dy !== 0) {
-            stepCost *= dir.dx === 0 ? 2.85 : 1.95;
-          } else if (layerPref === '|' && dir.dx !== 0) {
-            stepCost *= dir.dy === 0 ? 2.85 : 1.95;
+        const layerPref = getLayerPref(currLayer);
+
+        // Cache the 4 cardinal neighbor evaluations so diagonals reuse them (cuts evalCell calls in half: 16 -> 8!)
+        const cRight = cx + 1 <= boxMaxGx ? evalCell(currLayer, cx + 1, cy, false) : -1;
+        const cLeft = cx - 1 >= boxMinGx ? evalCell(currLayer, cx - 1, cy, false) : -1;
+        const cDown = cy + 1 <= boxMaxGy ? evalCell(currLayer, cx, cy + 1, false) : -1;
+        const cUp = cy - 1 >= boxMinGy ? evalCell(currLayer, cx, cy - 1, false) : -1;
+
+        for (let d = 0; d < 8; d++) {
+          const dir = DIRS[d];
+          const nx = cx + dir.dx;
+          const ny = cy + dir.dy;
+          if (nx < boxMinGx || nx > boxMaxGx || ny < boxMinGy || ny > boxMaxGy) continue;
+
+          let extra: number;
+          if (d === 0) extra = cRight;
+          else if (d === 1) extra = cLeft;
+          else if (d === 2) extra = cDown;
+          else if (d === 3) extra = cUp;
+          else {
+            const cA = dir.dx > 0 ? cRight : cLeft;
+            const cB = dir.dy > 0 ? cDown : cUp;
+            if (cA < 0 || cB < 0) continue;
+            const diagExtra = evalCell(currLayer, nx, ny, false);
+            if (diagExtra < 0) continue;
+            extra = diagExtra + (cA + cB) * 0.5;
+          }
+          if (extra < 0) continue;
+
+          const nIdx = currLayer * layerSize + ny * cols + nx;
+          if (closedToken[nIdx] === searchEpoch) continue;
+
+          if (taskRules.noRightAngles && prev >= 0 && (prevDx !== 0 || prevDy !== 0)) {
+            const turnDot = prevDx * dir.dx + prevDy * dir.dy;
+            if (turnDot <= 0 && goalToken[nIdx] !== searchEpoch) continue;
+          }
+
+          let stepCost = dir.baseCost;
+          if (!taskRules.noRightAngles && !taskRules.diffPair) {
+            // Strong Manhattan highways in Phase 1; relax non-preferred direction cost in strict Phase 2 recovery
+            // so the last stubborn nets can snake cleanly through open same-layer gaps without extra vias!
+            const nonPrefOrth = allowSharing ? 2.65 : 1.22;
+            const nonPrefDiag = allowSharing ? 1.85 : 1.12;
+            if (layerPref === '-' && dir.dy !== 0) {
+              stepCost *= dir.dx === 0 ? nonPrefOrth : nonPrefDiag;
+            } else if (layerPref === '|' && dir.dx !== 0) {
+              stepCost *= dir.dy === 0 ? nonPrefOrth : nonPrefDiag;
+            }
+          }
+          if (prev >= 0 && (prevDx !== dir.dx || prevDy !== dir.dy)) {
+            stepCost += taskRules.noRightAngles ? 0.14 : 0.22;
+          }
+
+          const tentativeG = currG + stepCost + extra;
+          if (visitedToken[nIdx] !== searchEpoch || tentativeG < gScore[nIdx]) {
+            visitedToken[nIdx] = searchEpoch;
+            gScore[nIdx] = tentativeG;
+            parentCell[nIdx] = curr;
+            heapPush(nIdx, tentativeG + computeHeuristic(nx, ny) * hWeight);
           }
         }
-        if (prev >= 0 && (prevDx !== dir.dx || prevDy !== dir.dy)) {
-          stepCost += taskRules.noRightAngles ? 0.14 : 0.22;
-        }
 
-        const nIdx = cellIdx(currLayer, nx, ny);
-        if (closedToken[nIdx] === searchEpoch) continue;
-        const tentativeG = currG + stepCost + extra;
-        if (visitedToken[nIdx] !== searchEpoch || tentativeG < gScore[nIdx]) {
-          visitedToken[nIdx] = searchEpoch;
-          gScore[nIdx] = tentativeG;
-          parentCell[nIdx] = curr;
-          heapPush(nIdx, tentativeG + computeHeuristic(nx, ny) * hWeight);
-        }
-      }
-
-      // Via transitions to ANY other usable active layer (honors maxVias === 0 planar RF/Hi-Z rule!)
-      const hasSharedAllowedLayer = (task.startMask & task.endMask & taskAllowedMask) !== 0;
-      const forbidVias = taskRules.maxVias === 0 && hasSharedAllowedLayer;
-      if (!forbidVias) {
-        const currIsEscapeOnly = (taskAllowedMask & (1 << currLayer)) === 0;
-        const taskViaMult =
-          taskRules.maxVias !== undefined && taskRules.maxVias <= 1
-            ? 2.4
-            : taskRules.classType === 'rf-cpwg' ||
-                taskRules.classType === 'rf-microstrip' ||
-                taskRules.classType === 'analog-sensitive'
-              ? 2.0
-              : 1.0;
-        for (let otherLayer = 0; otherLayer < numLayers; otherLayer++) {
-          if (otherLayer === currLayer) continue;
-          const otherBit = 1 << otherLayer;
-          if (!((taskAllowedMask | endEscapeMask) & otherBit)) continue;
-          const viaIdx = cellIdx(otherLayer, cx, cy);
-          if (closedToken[viaIdx] === searchEpoch) continue;
-          const viaExtra = canPlaceViaAt(cx, cy, currLayer, otherLayer);
-          if (viaExtra >= 0) {
-            const transitionCost =
-              currIsEscapeOnly && (taskAllowedMask & otherBit) !== 0
-                ? Math.max(3, effViaCost * 0.45)
-                : effViaCost * taskViaMult;
-            const tentativeG = currG + transitionCost + viaExtra * 0.5;
-            if (visitedToken[viaIdx] !== searchEpoch || tentativeG < gScore[viaIdx]) {
-              visitedToken[viaIdx] = searchEpoch;
-              gScore[viaIdx] = tentativeG;
-              parentCell[viaIdx] = curr;
-              heapPush(viaIdx, tentativeG + computeHeuristic(cx, cy) * hWeight);
+        // Via transitions to ANY other usable active layer (skip redundant back-to-back via at same cell)
+        if (!forbidVias && !prevWasVia && numLayers >= 2) {
+          const cFromVia = evalCell(currLayer, cx, cy, false);
+          if (cFromVia >= 0) {
+            const bodyPen = computeViaBodyPenaltyAt(cx, cy);
+            if (bodyPen >= 0) {
+              const currIsEscapeOnly = (taskAllowedMask & (1 << currLayer)) === 0;
+              for (let otherLayer = 0; otherLayer < numLayers; otherLayer++) {
+                if (otherLayer === currLayer) continue;
+                const otherBit = 1 << otherLayer;
+                if (!((taskAllowedMask | endEscapeMask) & otherBit)) continue;
+                const viaIdx = otherLayer * layerSize + cy * cols + cx;
+                if (closedToken[viaIdx] === searchEpoch) continue;
+                const cToVia = evalCell(otherLayer, cx, cy, false);
+                if (cToVia < 0) continue;
+                const viaExtra = Math.max(bodyPen, cFromVia + cToVia);
+                const transitionCost =
+                  currIsEscapeOnly && (taskAllowedMask & otherBit) !== 0
+                    ? Math.max(3, effViaCost * 0.45)
+                    : effViaCost * taskViaMult;
+                const tentativeG = currG + transitionCost + viaExtra * 0.5;
+                if (visitedToken[viaIdx] !== searchEpoch || tentativeG < gScore[viaIdx]) {
+                  visitedToken[viaIdx] = searchEpoch;
+                  gScore[viaIdx] = tentativeG;
+                  parentCell[viaIdx] = curr;
+                  heapPush(viaIdx, tentativeG + computeHeuristic(cx, cy) * hWeight);
+                }
+              }
             }
           }
         }
@@ -2200,12 +2609,11 @@ export function solveSingleVariant(
       pushSeg(lastNode, { layerIdx: lastNode.layerIdx, x: finalEndPt.x, y: finalEndPt.y });
     }
 
-    const taskClassMaxClr = getMaxClassClearanceForClass(baseProject, taskRules.netClassId);
     const { cellsCore, cellsHalo } = rasterizeTrackCells(
       wires,
       vias,
       traceWidth,
-      Math.max(taskRules.effectiveClearanceMm, taskClassMaxClr)
+      taskRasterClr
     );
     return {
       id: task.id,
@@ -2253,8 +2661,8 @@ export function solveSingleVariant(
   // PHASE 1: PathFinder Negotiated Congestion Rip-Up & Reroute Iterations
   // ============================================================================
   const maxRipupIters =
-    cfg.effort === 'ultra' ? 26 : cfg.effort === 'high' ? 20 : cfg.effort === 'medium' ? 14 : 6;
-  let presentFactor = 2.2;
+    cfg.effort === 'ultra' ? 24 : cfg.effort === 'high' ? 18 : cfg.effort === 'medium' ? 14 : 8;
+  let presentFactor = 2.6;
   let ripupIterations = 0;
 
   const emitLiveProgress = (phaseLabel: string, force = false) => {
@@ -2328,11 +2736,14 @@ export function solveSingleVariant(
         const fw = fixedWires[i];
         if (pointToSegmentDist(pt.x, pt.y, fw.x1, fw.y1, fw.x2, fw.y2) <= 0.45) return true;
       }
-      for (const other of activeRecords.values()) {
-        if (other.sigId !== rec.sigId || other.id === rec.id) continue;
-        for (let i = 0; i < other.wires.length; i++) {
-          const w = other.wires[i];
-          if (pointToSegmentDist(pt.x, pt.y, w.x1, w.y1, w.x2, w.y2) <= 0.45) return true;
+      const sigRecs = recordsBySigId.get(rec.sigId);
+      if (sigRecs) {
+        for (const other of sigRecs) {
+          if (other.id === rec.id) continue;
+          for (let i = 0; i < other.wires.length; i++) {
+            const w = other.wires[i];
+            if (pointToSegmentDist(pt.x, pt.y, w.x1, w.y1, w.x2, w.y2) <= 0.45) return true;
+          }
         }
       }
       return false;
@@ -2361,6 +2772,9 @@ export function solveSingleVariant(
   emitLiveProgress(`Pass 1 (${activeRecords.size}/${orderedTasks.length})`, true);
 
   // Negotiated congestion rip-up & reroute iterations
+  const histVisitToken = new Int32Array(totalCells);
+  let histEpoch = 0;
+
   for (let iter = 1; iter <= maxRipupIters; iter++) {
     const conflictedTasks: ConnectionTask[] = [];
     const unroutedTasks: ConnectionTask[] = [];
@@ -2381,20 +2795,28 @@ export function solveSingleVariant(
     ripupIterations = iter;
     emitLiveProgress(`Rip-Up #${iter}/${maxRipupIters} (${conflictedTasks.length} kolizí)`);
 
-    // Update PathFinder historical congestion penalties ONLY where 2+ DISTINCT signals collide
-    for (let i = 0; i < totalCells; i++) {
-      const dCore = distinctDynCoreNets(i);
-      if (dCore > 1) {
-        historyCost[i] = Math.min(80, historyCost[i] + 1.8 * (dCore - 1));
-      } else {
-        const dHalo = distinctDynHaloNets(i);
-        if (dHalo > 1) {
-          historyCost[i] = Math.min(40, historyCost[i] + 0.65 * (dHalo - 1));
+    // Update PathFinder historical congestion penalties incrementally ONLY on cells touched by conflicted tracks!
+    histEpoch++;
+    for (let ti = 0; ti < conflictedTasks.length; ti++) {
+      const rec = activeRecords.get(conflictedTasks[ti].id);
+      if (!rec) continue;
+      for (let ci = 0; ci < rec.cellsHalo.length; ci++) {
+        const idx = rec.cellsHalo[ci];
+        if (histVisitToken[idx] === histEpoch) continue;
+        histVisitToken[idx] = histEpoch;
+        const dCore = distinctDynCoreNets(idx);
+        if (dCore > 1) {
+          historyCost[idx] = Math.min(90, historyCost[idx] + 2.4 * (dCore - 1));
+        } else {
+          const dHalo = distinctDynHaloNets(idx);
+          if (dHalo > 1) {
+            historyCost[idx] = Math.min(48, historyCost[idx] + 0.9 * (dHalo - 1));
+          }
         }
       }
     }
 
-    presentFactor = Math.min(55, presentFactor * 1.45);
+    presentFactor = Math.min(60, presentFactor * 1.55);
 
     // Reroute unrouted tasks first, then conflicted tasks (rotate order slightly to break symmetry deadlocks)
     const toReroute = [...unroutedTasks, ...conflictedTasks];
@@ -2408,6 +2830,7 @@ export function solveSingleVariant(
       }
 
       const desiredW = getDesiredTraceWidth(task.sigName, task.isPower);
+      const hasExplicitWidth = Boolean(task.rules.hasOverride || task.rules.netClassId !== 0 || task.rules.diffPair);
       // In final 2 iterations, try strict conflict-free first before falling back to high-cost sharing
       let nextRec =
         iter >= maxRipupIters - 1
@@ -2416,7 +2839,7 @@ export function solveSingleVariant(
       if (!nextRec) {
         nextRec = routeTaskAStar(task, true, presentFactor, desiredW, `i${iter}`);
       }
-      if (!nextRec && desiredW > signalTraceWidth) {
+      if (!nextRec && !hasExplicitWidth && desiredW > signalTraceWidth) {
         nextRec = routeTaskAStar(task, true, presentFactor, signalTraceWidth, `i${iter}f`);
       }
 
@@ -2429,7 +2852,7 @@ export function solveSingleVariant(
   }
 
   // ============================================================================
-  // PHASE 2: Strict Zero-Conflict Legalization & Targeted Blocker Rip-Up
+  // PHASE 2: Strict Zero-Conflict Legalization & Multi-Round Targeted Blocker Rip-Up
   // ============================================================================
   emitLiveProgress('Legalizace & čištění kolizí', true);
   // Remove any remaining tracks that still overlap a foreign track or lost their Steiner anchor
@@ -2445,12 +2868,14 @@ export function solveSingleVariant(
     }
   }
 
-  // Try strict conflict-free routing for all remaining unrouted tasks
-  const stillFailed: ConnectionTask[] = [];
+  // Try strict conflict-free routing for all remaining unrouted tasks (short-first clears tight pin escapes!)
+  remainingUnrouted.sort((a, b) => a.length - b.length);
+  let stillFailed: ConnectionTask[] = [];
   for (const task of remainingUnrouted) {
     const desiredW = getDesiredTraceWidth(task.sigName, task.isPower);
+    const hasExplicitWidth = Boolean(task.rules.hasOverride || task.rules.netClassId !== 0 || task.rules.diffPair);
     let rec = routeTaskAStar(task, false, 1, desiredW, 'leg');
-    if (!rec && desiredW > signalTraceWidth) {
+    if (!rec && !hasExplicitWidth && desiredW > signalTraceWidth) {
       rec = routeTaskAStar(task, false, 1, signalTraceWidth, 'legf');
     }
     if (rec) {
@@ -2461,110 +2886,157 @@ export function solveSingleVariant(
     }
   }
 
-  // Targeted Blocker Rip-Up: for each still-blocked airwire, probe which 1..5 routed nets block it,
+  // Multi-Round Targeted Blocker Rip-Up: for each still-blocked airwire, probe which 1..8 routed nets block it,
   // temporarily rip them up, route the blocked net strictly, then re-route the blockers strictly!
-  const maxTargetedAttempts =
-    cfg.effort === 'low' ? 16 : Math.max(stillFailed.length, 120);
-  for (let fi = 0; fi < stillFailed.length && fi < maxTargetedAttempts; fi++) {
-    const blockedTask = stillFailed[fi];
-    const blockedDesiredW = getDesiredTraceWidth(blockedTask.sigName, blockedTask.isPower);
-    // Probe path using soft sharing to discover exact blocking nets
-    const probe =
-      routeTaskAStar(blockedTask, true, 12, blockedDesiredW, `probe${fi}`) ||
-      (blockedDesiredW > signalTraceWidth
-        ? routeTaskAStar(blockedTask, true, 12, signalTraceWidth, `probe${fi}f`)
-        : null);
-    if (!probe) continue;
+  const taskById = new Map<string, ConnectionTask>();
+  for (const t of tasks) taskById.set(t.id, t);
 
-    // Find which active records collide with probe's cells
-    const probeCellSet = new Set(probe.cellsCore);
-    const blockerIds: string[] = [];
-    for (const [recId, rec] of activeRecords.entries()) {
-      if (rec.sigId === blockedTask.sigId) continue;
-      let touches = false;
-      for (let k = 0; k < rec.cellsHalo.length; k++) {
-        if (probeCellSet.has(rec.cellsHalo[k])) {
-          touches = true;
-          break;
+  const maxBlockerRounds = cfg.effort === 'low' ? 2 : 3;
+  const maxBlockersAllowed = cfg.effort === 'low' ? 7 : 9;
+  for (let bRound = 0; bRound < maxBlockerRounds && stillFailed.length > 0; bRound++) {
+    let roundProgress = 0;
+    const nextStillFailed: ConnectionTask[] = [];
+    const maxTargetedAttempts =
+      cfg.effort === 'low' ? Math.max(stillFailed.length, 48) : Math.max(stillFailed.length * 2, 160);
+
+    for (let fi = 0; fi < stillFailed.length; fi++) {
+      const blockedTask = stillFailed[fi];
+      if (fi >= maxTargetedAttempts) {
+        nextStillFailed.push(blockedTask);
+        continue;
+      }
+
+      const blockedDesiredW = getDesiredTraceWidth(blockedTask.sigName, blockedTask.isPower);
+      const blockedHasExplicitW = Boolean(
+        blockedTask.rules.hasOverride || blockedTask.rules.netClassId !== 0 || blockedTask.rules.diffPair
+      );
+
+      // Quick strict re-try first (previous blocker moves in this round often open a free corridor!)
+      if (bRound > 0 || roundProgress > 0) {
+        const directRec =
+          routeTaskAStar(blockedTask, false, 1, blockedDesiredW, `tbd${bRound}_${fi}`) ||
+          (!blockedHasExplicitW && blockedDesiredW > signalTraceWidth
+            ? routeTaskAStar(blockedTask, false, 1, signalTraceWidth, `tbd${bRound}_${fi}f`)
+            : null);
+        if (directRec) {
+          activeRecords.set(directRec.id, directRec);
+          stampTrackDynamic(directRec);
+          roundProgress++;
+          emitLiveProgress(`Blocker Rip-Up (${activeRecords.size}/${orderedTasks.length})`);
+          continue;
         }
       }
-      if (touches) {
-        blockerIds.push(recId);
-        if (blockerIds.length > 5) break;
-      }
-    }
 
-    if (blockerIds.length === 0 || blockerIds.length > 5) continue;
-
-    // Save & unstamp blockers
-    const savedBlockers: RoutedTrackRecord[] = [];
-    for (const bId of blockerIds) {
-      const bRec = activeRecords.get(bId);
-      if (bRec) {
-        savedBlockers.push(bRec);
-        unstampTrackDynamic(bRec);
-        activeRecords.delete(bId);
-      }
-    }
-
-    // Attempt to route blockedTask strictly at its configured width first, then signal width
-    const newBlockedRec =
-      routeTaskAStar(blockedTask, false, 1, blockedDesiredW, `tb${fi}`) ||
-      (blockedDesiredW > signalTraceWidth
-        ? routeTaskAStar(blockedTask, false, 1, signalTraceWidth, `tb${fi}f`)
-        : null);
-    if (!newBlockedRec) {
-      // Restore blockers
-      for (const sb of savedBlockers) {
-        activeRecords.set(sb.id, sb);
-        stampTrackDynamic(sb);
-      }
-      continue;
-    }
-
-    activeRecords.set(newBlockedRec.id, newBlockedRec);
-    stampTrackDynamic(newBlockedRec);
-
-    // Re-route every displaced blocker strictly!
-    const reroutedBlockers: RoutedTrackRecord[] = [];
-    let allRestored = true;
-    for (const sb of savedBlockers) {
-      const bTask = tasks.find((t) => t.id === sb.id);
-      if (!bTask) {
-        allRestored = false;
-        break;
-      }
-      const bHasExplicitW = Boolean(bTask.rules.hasOverride || bTask.rules.netClassId !== 0 || bTask.rules.diffPair);
-      const nextB =
-        routeTaskAStar(bTask, false, 1, sb.width, `tbr${fi}`) ||
-        (!bHasExplicitW && sb.width > signalTraceWidth
-          ? routeTaskAStar(bTask, false, 1, signalTraceWidth, `tbr${fi}f`)
+      // Probe path using soft sharing to discover exact blocking nets
+      const probe =
+        routeTaskAStar(blockedTask, true, 14 + bRound * 8, blockedDesiredW, `probe${bRound}_${fi}`) ||
+        (!blockedHasExplicitW && blockedDesiredW > signalTraceWidth
+          ? routeTaskAStar(blockedTask, true, 14 + bRound * 8, signalTraceWidth, `probe${bRound}_${fi}f`)
           : null);
-      if (!nextB) {
-        allRestored = false;
-        break;
+      if (!probe) {
+        nextStillFailed.push(blockedTask);
+        continue;
       }
-      reroutedBlockers.push(nextB);
-      activeRecords.set(nextB.id, nextB);
-      stampTrackDynamic(nextB);
+
+      // Find which active records collide with probe's cells
+      const probeCellSet = new Set(probe.cellsCore);
+      const blockerIds: string[] = [];
+      for (const [recId, rec] of activeRecords.entries()) {
+        if (rec.sigId === blockedTask.sigId) continue;
+        let touches = false;
+        for (let k = 0; k < rec.cellsHalo.length; k++) {
+          if (probeCellSet.has(rec.cellsHalo[k])) {
+            touches = true;
+            break;
+          }
+        }
+        if (touches) {
+          blockerIds.push(recId);
+          if (blockerIds.length > maxBlockersAllowed) break;
+        }
+      }
+
+      if (blockerIds.length === 0 || blockerIds.length > maxBlockersAllowed) {
+        nextStillFailed.push(blockedTask);
+        continue;
+      }
+
+      // Save & unstamp blockers
+      const savedBlockers: RoutedTrackRecord[] = [];
+      for (const bId of blockerIds) {
+        const bRec = activeRecords.get(bId);
+        if (bRec) {
+          savedBlockers.push(bRec);
+          unstampTrackDynamic(bRec);
+          activeRecords.delete(bId);
+        }
+      }
+
+      // Attempt to route blockedTask strictly at its configured width first, then signal width if allowed
+      const newBlockedRec =
+        routeTaskAStar(blockedTask, false, 1, blockedDesiredW, `tb${bRound}_${fi}`) ||
+        (!blockedHasExplicitW && blockedDesiredW > signalTraceWidth
+          ? routeTaskAStar(blockedTask, false, 1, signalTraceWidth, `tb${bRound}_${fi}f`)
+          : null);
+      if (!newBlockedRec) {
+        // Restore blockers
+        for (const sb of savedBlockers) {
+          activeRecords.set(sb.id, sb);
+          stampTrackDynamic(sb);
+        }
+        nextStillFailed.push(blockedTask);
+        continue;
+      }
+
+      activeRecords.set(newBlockedRec.id, newBlockedRec);
+      stampTrackDynamic(newBlockedRec);
+
+      // Re-route every displaced blocker strictly!
+      const reroutedBlockers: RoutedTrackRecord[] = [];
+      let allRestored = true;
+      for (const sb of savedBlockers) {
+        const bTask = taskById.get(sb.id);
+        if (!bTask) {
+          allRestored = false;
+          break;
+        }
+        const bHasExplicitW = Boolean(bTask.rules.hasOverride || bTask.rules.netClassId !== 0 || bTask.rules.diffPair);
+        const nextB =
+          routeTaskAStar(bTask, false, 1, sb.width, `tbr${bRound}_${fi}`) ||
+          (!bHasExplicitW && sb.width > signalTraceWidth
+            ? routeTaskAStar(bTask, false, 1, signalTraceWidth, `tbr${bRound}_${fi}f`)
+            : null);
+        if (!nextB) {
+          allRestored = false;
+          break;
+        }
+        reroutedBlockers.push(nextB);
+        activeRecords.set(nextB.id, nextB);
+        stampTrackDynamic(nextB);
+      }
+
+      if (!allRestored) {
+        // Rollback transaction completely
+        for (const rb of reroutedBlockers) {
+          unstampTrackDynamic(rb);
+          activeRecords.delete(rb.id);
+        }
+        unstampTrackDynamic(newBlockedRec);
+        activeRecords.delete(newBlockedRec.id);
+        for (const sb of savedBlockers) {
+          activeRecords.set(sb.id, sb);
+          stampTrackDynamic(sb);
+        }
+        nextStillFailed.push(blockedTask);
+      } else {
+        ripupIterations++;
+        roundProgress++;
+        emitLiveProgress(`Blocker Rip-Up (${activeRecords.size}/${orderedTasks.length})`);
+      }
     }
 
-    if (!allRestored) {
-      // Rollback transaction completely
-      for (const rb of reroutedBlockers) {
-        unstampTrackDynamic(rb);
-        activeRecords.delete(rb.id);
-      }
-      unstampTrackDynamic(newBlockedRec);
-      activeRecords.delete(newBlockedRec.id);
-      for (const sb of savedBlockers) {
-        activeRecords.set(sb.id, sb);
-        stampTrackDynamic(sb);
-      }
-    } else {
-      ripupIterations++;
-      emitLiveProgress(`Blocker Rip-Up (${activeRecords.size}/${orderedTasks.length})`);
-    }
+    stillFailed = nextStillFailed;
+    if (roundProgress === 0) break;
   }
 
   // ============================================================================
@@ -2575,16 +3047,108 @@ export function solveSingleVariant(
   for (let l = 1; l <= 16; l++) allCommittedWiresByLayer.set(l, []);
   const allCommittedVias: Array<{ sigId: number; v: EagleVia }> = [];
 
+  // Wire & via spatial hashes (reuses 4mm SH_CELL / shKey / padHash built above)
+  const wireHashByLayer = new Map<number, Map<number, Array<{ sigId: number; w: EagleWire }>>>();
+  for (let l = 1; l <= 16; l++) wireHashByLayer.set(l, new Map());
+  const viaHash = new Map<number, Array<{ sigId: number; v: EagleVia }>>();
+
+  const insertWireHash = (entry: { sigId: number; w: EagleWire }) => {
+    const lMap = wireHashByLayer.get(entry.w.layer);
+    if (!lMap) return;
+    const hw = (entry.w.width || signalTraceWidth) / 2;
+    const bx0 = Math.floor((Math.min(entry.w.x1, entry.w.x2) - hw) / SH_CELL);
+    const bx1 = Math.floor((Math.max(entry.w.x1, entry.w.x2) + hw) / SH_CELL);
+    const by0 = Math.floor((Math.min(entry.w.y1, entry.w.y2) - hw) / SH_CELL);
+    const by1 = Math.floor((Math.max(entry.w.y1, entry.w.y2) + hw) / SH_CELL);
+    for (let by = by0; by <= by1; by++) {
+      for (let bx = bx0; bx <= bx1; bx++) {
+        const k = shKey(bx, by);
+        let b = lMap.get(k);
+        if (!b) {
+          b = [];
+          lMap.set(k, b);
+        }
+        b.push(entry);
+      }
+    }
+  };
+
+  const removeWiresFromHash = (layer: number, removedIds: Set<string>) => {
+    const lMap = wireHashByLayer.get(layer);
+    if (!lMap || removedIds.size === 0) return;
+    for (const [k, b] of lMap.entries()) {
+      let hasAny = false;
+      for (let i = 0; i < b.length; i++) {
+        if (removedIds.has(b[i].w.id)) {
+          hasAny = true;
+          break;
+        }
+      }
+      if (hasAny) {
+        lMap.set(
+          k,
+          b.filter((x) => !removedIds.has(x.w.id))
+        );
+      }
+    }
+  };
+
+  const insertViaHash = (entry: { sigId: number; v: EagleVia }) => {
+    const vr = (entry.v.diameter || cfg.viaDiameterMm) / 2;
+    const bx0 = Math.floor((entry.v.x - vr) / SH_CELL);
+    const bx1 = Math.floor((entry.v.x + vr) / SH_CELL);
+    const by0 = Math.floor((entry.v.y - vr) / SH_CELL);
+    const by1 = Math.floor((entry.v.y + vr) / SH_CELL);
+    for (let by = by0; by <= by1; by++) {
+      for (let bx = bx0; bx <= bx1; bx++) {
+        const k = shKey(bx, by);
+        let b = viaHash.get(k);
+        if (!b) {
+          b = [];
+          viaHash.set(k, b);
+        }
+        b.push(entry);
+      }
+    }
+  };
+
+  const removeViasFromHash = (removedIds: Set<string>) => {
+    if (removedIds.size === 0) return;
+    for (const [k, b] of viaHash.entries()) {
+      let hasAny = false;
+      for (let i = 0; i < b.length; i++) {
+        if (removedIds.has(b[i].v.id)) {
+          hasAny = true;
+          break;
+        }
+      }
+      if (hasAny) {
+        viaHash.set(
+          k,
+          b.filter((x) => !removedIds.has(x.v.id))
+        );
+      }
+    }
+  };
+
   for (const [sId, wList] of fixedWiresBySig.entries()) {
     for (const w of wList) {
-      if (w.layer >= 1 && w.layer <= 16) allCommittedWiresByLayer.get(w.layer)!.push({ sigId: sId, w });
+      if (w.layer >= 1 && w.layer <= 16) {
+        const e = { sigId: sId, w };
+        allCommittedWiresByLayer.get(w.layer)!.push(e);
+        insertWireHash(e);
+      }
     }
   }
   for (const [sId, vList] of fixedViasBySig.entries()) {
-    for (const v of vList) allCommittedVias.push({ sigId: sId, v });
+    for (const v of vList) {
+      const e = { sigId: sId, v };
+      allCommittedVias.push(e);
+      insertViaHash(e);
+    }
   }
 
-  // Exact geometric clearance check for a single segment on any copper layer 1..16 (AABB-accelerated)
+  // Exact geometric clearance check for a single segment on any copper layer 1..16 (Spatial-Hash accelerated)
   const isSegmentClean = (
     x1: number,
     y1: number,
@@ -2597,6 +3161,7 @@ export function solveSingleVariant(
   ): boolean => {
     const r = width / 2;
     const rulesA = rulesBySigId.get(sigId);
+    const sigNameA = rulesA?.signalName || workingSignals[sigId - 1]?.name || '';
     const isGuardMode = strictClearance <= 0.05;
     const minWireDist = Math.max(0.02, strictClearance);
     const aabbMargin = r + Math.max(minWireDist, 1.6);
@@ -2605,81 +3170,102 @@ export function solveSingleVariant(
     const segMinY = Math.min(y1, y2) - aabbMargin;
     const segMaxY = Math.max(y1, y2) + aabbMargin;
 
-    const layerWires = allCommittedWiresByLayer.get(layer) || [];
-    for (let i = 0; i < layerWires.length; i++) {
-      const fw = layerWires[i];
-      if (fw.sigId === sigId) continue;
-      const wObj = fw.w;
-      if (
-        Math.max(wObj.x1, wObj.x2) < segMinX ||
-        Math.min(wObj.x1, wObj.x2) > segMaxX ||
-        Math.max(wObj.y1, wObj.y2) < segMinY ||
-        Math.min(wObj.y1, wObj.y2) > segMaxY
-      ) {
-        continue;
+    const bx0 = Math.floor(segMinX / SH_CELL);
+    const bx1 = Math.floor(segMaxX / SH_CELL);
+    const by0 = Math.floor(segMinY / SH_CELL);
+    const by1 = Math.floor(segMaxY / SH_CELL);
+
+    const lHash = wireHashByLayer.get(layer);
+    if (lHash) {
+      for (let by = by0; by <= by1; by++) {
+        for (let bx = bx0; bx <= bx1; bx++) {
+          const bucket = lHash.get(shKey(bx, by));
+          if (!bucket) continue;
+          for (let i = 0; i < bucket.length; i++) {
+            const fw = bucket[i];
+            if (fw.sigId === sigId) continue;
+            const wObj = fw.w;
+            if (
+              Math.max(wObj.x1, wObj.x2) < segMinX ||
+              Math.min(wObj.x1, wObj.x2) > segMaxX ||
+              Math.max(wObj.y1, wObj.y2) < segMinY ||
+              Math.min(wObj.y1, wObj.y2) > segMaxY
+            ) {
+              continue;
+            }
+            const d = segmentToSegmentDist(x1, y1, x2, y2, wObj.x1, wObj.y1, wObj.x2, wObj.y2);
+            const rulesB = rulesBySigId.get(fw.sigId);
+            const areDiffMates = Boolean(
+              rulesA?.diffPair && rulesB?.diffPair && rulesA.diffPair.id === rulesB.diffPair.id
+            );
+            let effClr: number;
+            if (areDiffMates && rulesA?.diffPair) {
+              effClr = isGuardMode
+                ? Math.min(minWireDist * 0.55, Math.max(0.03, rulesA.diffPair.gapMm * 0.5))
+                : Math.max(0.05, rulesA.diffPair.gapMm * 0.72);
+            } else {
+              const isShieldPair =
+                /^(GND|AGND|RF_GND)$/i.test(rulesA?.signalName || '') ||
+                /^(GND|AGND|RF_GND)$/i.test(rulesB?.signalName || '');
+              const clrA = isShieldPair ? rulesA?.clearanceMm || 0 : rulesA?.effectiveClearanceMm || rulesA?.clearanceMm || 0;
+              const clrB = isShieldPair ? rulesB?.clearanceMm || 0 : rulesB?.effectiveClearanceMm || rulesB?.clearanceMm || 0;
+              const classPairClr =
+                rulesA && rulesB
+                  ? getClassPairClearanceMm(baseProject, rulesA.netClassId, rulesB.netClassId, wireWireClr)
+                  : wireWireClr;
+              effClr = isGuardMode
+                ? minWireDist * 0.55
+                : Math.max(minWireDist, clrA, clrB, classPairClr);
+            }
+            const req = r + (wObj.width || signalTraceWidth) / 2 + effClr + (isGuardMode ? 0 : 0.006);
+            if (d < req) return false;
+          }
+        }
       }
-      const d = segmentToSegmentDist(x1, y1, x2, y2, wObj.x1, wObj.y1, wObj.x2, wObj.y2);
-      const rulesB = rulesBySigId.get(fw.sigId);
-      const areDiffMates = Boolean(
-        rulesA?.diffPair && rulesB?.diffPair && rulesA.diffPair.id === rulesB.diffPair.id
-      );
-      let effClr: number;
-      if (areDiffMates && rulesA?.diffPair) {
-        effClr = isGuardMode
-          ? Math.min(minWireDist * 0.55, Math.max(0.03, rulesA.diffPair.gapMm * 0.5))
-          : Math.max(0.05, rulesA.diffPair.gapMm * 0.72);
-      } else {
-        const isShieldPair =
-          /^(GND|AGND|RF_GND)$/i.test(rulesA?.signalName || '') ||
-          /^(GND|AGND|RF_GND)$/i.test(rulesB?.signalName || '');
-        const clrA = isShieldPair ? rulesA?.clearanceMm || 0 : rulesA?.effectiveClearanceMm || rulesA?.clearanceMm || 0;
-        const clrB = isShieldPair ? rulesB?.clearanceMm || 0 : rulesB?.effectiveClearanceMm || rulesB?.clearanceMm || 0;
-        const classPairClr =
-          rulesA && rulesB
-            ? getClassPairClearanceMm(baseProject, rulesA.netClassId, rulesB.netClassId, wireWireClr)
-            : wireWireClr;
-        const netClr = isGuardMode
-          ? minWireDist * 0.55
-          : Math.max(minWireDist, clrA, clrB, classPairClr);
-        effClr = netClr;
-      }
-      const req = r + (wObj.width || signalTraceWidth) / 2 + effClr;
-      if (d < req) return false;
     }
 
     const lIdx = layerNumToIdx.get(layer);
     const layerBit = lIdx !== undefined ? 1 << lIdx : 0;
-    for (let i = 0; i < padObstacles.length; i++) {
-      const p = padObstacles[i];
-      if (p.sigId === sigId || (layerBit !== 0 && !(p.layerMask & layerBit))) continue;
-      if (p.x + p.rx < segMinX || p.x - p.rx > segMaxX || p.y + p.ry < segMinY || p.y - p.ry > segMaxY) {
-        continue;
+    for (let by = by0; by <= by1; by++) {
+      for (let bx = bx0; bx <= bx1; bx++) {
+        const pBucket = padHash.get(shKey(bx, by));
+        if (pBucket) {
+          for (let i = 0; i < pBucket.length; i++) {
+            const p = pBucket[i];
+            if (p.sigId === sigId || (layerBit !== 0 && !(p.layerMask & layerBit))) continue;
+            if (p.x + p.rx < segMinX || p.x - p.rx > segMaxX || p.y + p.ry < segMinY || p.y - p.ry > segMaxY) {
+              continue;
+            }
+            const basePadClr = p.kind === 'hole' ? drillClr : p.kind === 'smd' ? smdWireClr : wirePadClr;
+            const rulesP = p.sigId > 0 ? rulesBySigId.get(p.sigId) : undefined;
+            const classPadClr =
+              p.kind !== 'hole' && rulesA && rulesP
+                ? getClassPairClearanceMm(baseProject, rulesA.netClassId, rulesP.netClassId, basePadClr)
+                : basePadClr;
+            const reqPadClr = isGuardMode ? 0.008 : Math.max(0.12, Math.max(minWireDist, classPadClr)) + 0.006;
+            const d = p.isRound
+              ? Math.max(0, pointToSegmentDist(p.x, p.y, x1, y1, x2, y2) - p.rx)
+              : segmentToBoxDist(x1, y1, x2, y2, p.x, p.y, p.rx, p.ry);
+            if (d < r + reqPadClr) return false;
+          }
+        }
+        const vBucket = viaHash.get(shKey(bx, by));
+        if (vBucket) {
+          for (let i = 0; i < vBucket.length; i++) {
+            const fv = vBucket[i];
+            if (fv.sigId === sigId) continue;
+            if (fv.v.x < segMinX || fv.v.x > segMaxX || fv.v.y < segMinY || fv.v.y > segMaxY) continue;
+            const rulesV = rulesBySigId.get(fv.sigId);
+            const classViaClr =
+              rulesA && rulesV
+                ? getClassPairClearanceMm(baseProject, rulesA.netClassId, rulesV.netClassId, wireViaClr)
+                : wireViaClr;
+            const reqViaClr = isGuardMode ? 0.012 : Math.max(0.12, Math.max(minWireDist, classViaClr)) + 0.006;
+            const d = pointToSegmentDist(fv.v.x, fv.v.y, x1, y1, x2, y2);
+            if (d < r + (fv.v.diameter || cfg.viaDiameterMm) / 2 + reqViaClr) return false;
+          }
+        }
       }
-      const basePadClr = p.kind === 'hole' ? drillClr : p.kind === 'smd' ? smdWireClr : wirePadClr;
-      const rulesP = p.sigId > 0 ? rulesBySigId.get(p.sigId) : undefined;
-      const classPadClr =
-        p.kind !== 'hole' && rulesA && rulesP
-          ? getClassPairClearanceMm(baseProject, rulesA.netClassId, rulesP.netClassId, basePadClr)
-          : basePadClr;
-      const reqPadClr = isGuardMode ? 0.008 : Math.max(0.12, Math.max(minWireDist, classPadClr));
-      const d = p.isRound
-        ? Math.max(0, pointToSegmentDist(p.x, p.y, x1, y1, x2, y2) - p.rx)
-        : segmentToBoxDist(x1, y1, x2, y2, p.x, p.y, p.rx, p.ry);
-      if (d < r + reqPadClr) return false;
-    }
-
-    for (let i = 0; i < allCommittedVias.length; i++) {
-      const fv = allCommittedVias[i];
-      if (fv.sigId === sigId) continue;
-      if (fv.v.x < segMinX || fv.v.x > segMaxX || fv.v.y < segMinY || fv.v.y > segMaxY) continue;
-      const rulesV = rulesBySigId.get(fv.sigId);
-      const classViaClr =
-        rulesA && rulesV
-          ? getClassPairClearanceMm(baseProject, rulesA.netClassId, rulesV.netClassId, wireViaClr)
-          : wireViaClr;
-      const reqViaClr = isGuardMode ? 0.012 : Math.max(0.12, Math.max(minWireDist, classViaClr));
-      const d = pointToSegmentDist(fv.v.x, fv.v.y, x1, y1, x2, y2);
-      if (d < r + (fv.v.diameter || cfg.viaDiameterMm) / 2 + reqViaClr) return false;
     }
 
     if (restrictZones.length > 0) {
@@ -2688,6 +3274,7 @@ export function solveSingleVariant(
         const z = restrictZones[i];
         const blocks = z.layer === 46 ? true : layer === 1 ? z.blocksTop : layer === 16 ? z.blocksBottom : false;
         if (!blocks) continue;
+        if (z.layer === 46 && z.platedSlotSignal && z.platedSlotSignal === sigNameA) continue;
         if (segmentTouchesRestrictZone(x1, y1, x2, y2, rMargin, z)) return false;
       }
     }
@@ -2743,7 +3330,7 @@ export function solveSingleVariant(
           x: curr.x + ((next.x - curr.x) / l2) * c,
           y: curr.y + ((next.y - curr.y) / l2) * c,
         };
-        if (isSegmentClean(pA.x, pA.y, pB.x, pB.y, layer, width, sigId, Math.max(0.03, clr * 0.45))) {
+        if (isSegmentClean(pA.x, pA.y, pB.x, pB.y, layer, width, sigId, Math.max(0.08, clr))) {
           out.push(pA, pB);
           chamfered = true;
           break;
@@ -2875,7 +3462,9 @@ export function solveSingleVariant(
         break;
       }
     }
-    if (!geometricallySafe && effectiveWidth > signalTraceWidth) {
+    const recRules = rulesBySigId.get(rec.sigId);
+    const hasExplicitRecW = Boolean(recRules && (recRules.hasOverride || recRules.netClassId !== 0 || recRules.diffPair));
+    if (!geometricallySafe && !hasExplicitRecW && effectiveWidth > signalTraceWidth) {
       effectiveWidth = signalTraceWidth;
       geometricallySafe = true;
       for (const w of rec.wires) {
@@ -2891,10 +3480,14 @@ export function solveSingleVariant(
     const vias = rec.vias;
     committedRecords.push({ rec, width: effectiveWidth, wires, vias });
     for (const w of wires) {
-      allCommittedWiresByLayer.get(w.layer)?.push({ sigId: rec.sigId, w });
+      const e = { sigId: rec.sigId, w };
+      allCommittedWiresByLayer.get(w.layer)?.push(e);
+      insertWireHash(e);
     }
     for (const v of vias) {
-      allCommittedVias.push({ sigId: rec.sigId, v });
+      const e = { sigId: rec.sigId, v };
+      allCommittedVias.push(e);
+      insertViaHash(e);
     }
     routedCount++;
   }
@@ -3071,22 +3664,34 @@ export function solveSingleVariant(
     if (rebuiltWires.length > 0) {
       const oldWireIds = new Set(entry.wires.map((w) => w.id));
       const oldViaIds = new Set(entry.vias.map((v) => v.id));
-      for (const [lKey, list] of allCommittedWiresByLayer.entries()) {
-        allCommittedWiresByLayer.set(
-          lKey,
-          list.filter((x) => !oldWireIds.has(x.w.id))
-        );
+      const touchedLayers = new Set(entry.wires.map((w) => w.layer));
+      for (const lKey of touchedLayers) {
+        const list = allCommittedWiresByLayer.get(lKey);
+        if (list) {
+          allCommittedWiresByLayer.set(
+            lKey,
+            list.filter((x) => !oldWireIds.has(x.w.id))
+          );
+        }
+        removeWiresFromHash(lKey, oldWireIds);
       }
-      for (let vi = allCommittedVias.length - 1; vi >= 0; vi--) {
-        if (oldViaIds.has(allCommittedVias[vi].v.id)) allCommittedVias.splice(vi, 1);
+      if (oldViaIds.size > 0) {
+        for (let vi = allCommittedVias.length - 1; vi >= 0; vi--) {
+          if (oldViaIds.has(allCommittedVias[vi].v.id)) allCommittedVias.splice(vi, 1);
+        }
+        removeViasFromHash(oldViaIds);
       }
       entry.wires = rebuiltWires;
       entry.vias = rebuiltVias;
       for (const w of rebuiltWires) {
-        allCommittedWiresByLayer.get(w.layer)?.push({ sigId: rec.sigId, w });
+        const e = { sigId: rec.sigId, w };
+        allCommittedWiresByLayer.get(w.layer)?.push(e);
+        insertWireHash(e);
       }
       for (const v of rebuiltVias) {
-        allCommittedVias.push({ sigId: rec.sigId, v });
+        const e = { sigId: rec.sigId, v };
+        allCommittedVias.push(e);
+        insertViaHash(e);
       }
     }
   }
@@ -3125,11 +3730,12 @@ export function solveSingleVariant(
     dynHaloCntB.fill(0);
     dynHaloOverflow.fill(0);
     activeRecords.clear();
+    recordsBySigId.clear();
 
     for (let ci = 0; ci < committedRecords.length; ci++) {
       const entry = committedRecords[ci];
       const recRules = rulesBySigId.get(entry.rec.sigId);
-      const recClassMaxClr = recRules ? getMaxClassClearanceForClass(baseProject, recRules.netClassId) : wireWireClr;
+      const recClassMaxClr = recRules ? getRasterClearanceForClass(recRules.netClassId) : wireWireClr;
       const { cellsCore, cellsHalo } = rasterizeTrackCells(
         entry.wires,
         entry.vias,
@@ -3224,12 +3830,16 @@ export function solveSingleVariant(
 
       for (const w of finalRecWires) {
         sig.wires.push(w);
-        allCommittedWiresByLayer.get(w.layer)?.push({ sigId, w });
+        const e = { sigId, w };
+        allCommittedWiresByLayer.get(w.layer)?.push(e);
+        insertWireHash(e);
         totalLengthMm += Math.hypot(w.x2 - w.x1, w.y2 - w.y1);
       }
       for (const v of rec.vias) {
         sig.vias.push(v);
-        allCommittedVias.push({ sigId, v });
+        const e = { sigId, v };
+        allCommittedVias.push(e);
+        insertViaHash(e);
         viaCount++;
       }
       activeRecords.set(rec.id, rec);
@@ -3963,27 +4573,45 @@ export function solveSingleVariant(
   const minDrcWidth = Math.max(0.1, finalProject.board.drc?.minTraceWidthMm || 0.15);
   const minDrcDrill = Math.max(0.15, finalProject.board.drc?.minDrillMm || 0.25);
   const minDrcAnnular = Math.max(0.12, finalProject.board.drc?.annularRingMm || 0.15);
-  const minDrcViaDia = Math.max(0.45, minDrcDrill + 2 * minDrcAnnular);
   const DRC_TOL = 0.014; // 14 µm margin inside runDrc's 15 µm tolerance
+
+  // Per-signal legal DRC floors (strictly matches runDrc so explicit NetClasses like 'power' are NEVER violated!)
+  const getMinLegalWidth = (sigName: string): number => {
+    const r = rulesBySigName.get(sigName);
+    const hasExplicit = Boolean(r && (r.hasOverride || r.netClassId !== 0 || r.diffPair));
+    return hasExplicit ? Math.max(minDrcWidth, r!.widthMm) : minDrcWidth;
+  };
+  const getMinLegalDrill = (sigName: string): number => {
+    const r = rulesBySigName.get(sigName);
+    const hasExplicit = Boolean(r && (r.hasOverride || r.netClassId !== 0 || r.diffPair));
+    return hasExplicit ? Math.max(minDrcDrill, r!.viaDrillMm) : minDrcDrill;
+  };
+  const getMinLegalViaDia = (sigName: string): number => {
+    const d = getMinLegalDrill(sigName);
+    return Math.max(0.45, Number((d + 2 * minDrcAnnular).toFixed(4)));
+  };
 
   let drcSanitizedCount = 0;
   let drcNeckdownCount = 0;
 
-  // 6A. Enforce minimum DRC width and drill/annular ring on all AutoRouter-generated wires and vias
+  // 6A. Enforce minimum DRC & NetClass width and drill/annular ring on all AutoRouter-generated wires and vias
   for (const sig of finalProject.board.signals) {
+    const sigMinW = getMinLegalWidth(sig.name);
+    const sigMinDrill = getMinLegalDrill(sig.name);
     for (const w of sig.wires) {
       if (preExistingWireIds.has(w.id)) continue;
-      if (w.width < minDrcWidth) {
-        w.width = minDrcWidth;
+      const reqW = w.id.startsWith('ar_grd_') ? minDrcWidth : sigMinW;
+      if (w.width < reqW) {
+        w.width = reqW;
       }
     }
     for (const v of sig.vias) {
       if (preExistingViaIds.has(v.id)) continue;
-      if (v.drill < minDrcDrill) {
-        v.drill = minDrcDrill;
+      if (v.drill < sigMinDrill) {
+        v.drill = sigMinDrill;
       }
       if (v.diameter < v.drill + 2 * minDrcAnnular) {
-        v.diameter = Number((v.drill + 2 * minDrcAnnular).toFixed(3));
+        v.diameter = Number((v.drill + 2 * minDrcAnnular).toFixed(4));
       }
     }
   }
@@ -4033,68 +4661,109 @@ export function solveSingleVariant(
     const classIdA = rA?.netClassId ?? 0;
 
     for (const seg of subSegs) {
-      // Check restrict zones on layer 1 / 16 / 46
+      // Check restrict zones on layer 1 / 16 / 46 (exempt plated slots belonging to this signal)
       if ((w.layer === 1 || w.layer === 16) && restrictZones.length > 0) {
         for (const z of restrictZones) {
           const blocks = w.layer === 1 ? z.blocksTop : z.blocksBottom;
-          if (blocks && segmentTouchesRestrictZone(seg.x1, seg.y1, seg.x2, seg.y2, hw, z)) {
+          if (!blocks) continue;
+          if (z.layer === 46 && z.platedSlotSignal && z.platedSlotSignal === sigName) continue;
+          if (segmentTouchesRestrictZone(seg.x1, seg.y1, seg.x2, seg.y2, hw, z)) {
             return 10; // Hard restrict zone hit
           }
         }
       }
 
-      // Check pads & holes
-      for (let i = 0; i < padObstacles.length; i++) {
-        const p = padObstacles[i];
-        const pSigName = p.sigId > 0 ? workingSignals[p.sigId - 1]?.name || '' : '';
-        if (pSigName && pSigName === sigName) continue;
-        if (layerBit !== 0 && !(p.layerMask & layerBit)) continue;
-        const baseObjClr =
-          p.kind === 'hole'
-            ? drcClr.drillClearanceMm
-            : p.kind === 'smd'
-              ? drcClr.smdWireMm
-              : drcClr.wirePadMm;
-        const pClassId = pSigName ? (rulesBySigName.get(pSigName)?.netClassId ?? 0) : 0;
-        const pairKey = `${Math.min(classIdA, pClassId)}:${Math.max(classIdA, pClassId)}`;
-        const effReq =
-          p.kind === 'hole' || finalProject.classClearanceMatrix?.[pairKey] === undefined
-            ? baseObjClr
-            : Math.max(baseObjClr, finalProject.classClearanceMatrix[pairKey]);
-        if (
-          Math.max(seg.x1, seg.x2) + hw + effReq < p.x - p.rx ||
-          Math.min(seg.x1, seg.x2) - hw - effReq > p.x + p.rx ||
-          Math.max(seg.y1, seg.y2) + hw + effReq < p.y - p.ry ||
-          Math.min(seg.y1, seg.y2) - hw - effReq > p.y + p.ry
-        ) {
-          continue;
-        }
-        const distFromPad = p.isRound
-          ? Math.max(0, pointToSegmentDist(p.x, p.y, seg.x1, seg.y1, seg.x2, seg.y2) - p.rx)
-          : segmentToBoxDist(seg.x1, seg.y1, seg.x2, seg.y2, p.x, p.y, p.rx, p.ry);
-        const edgeClr = distFromPad - hw;
-        const deficit = effReq - (edgeClr + DRC_TOL);
-        if (deficit > maxDeficit) maxDeficit = deficit;
-      }
+      const qMargin = hw + Math.max(drcClr.wirePadMm, drcClr.wireViaMm, drcClr.drillClearanceMm, 1.0);
+      const qBx0 = Math.floor((Math.min(seg.x1, seg.x2) - qMargin) / SH_CELL);
+      const qBx1 = Math.floor((Math.max(seg.x1, seg.x2) + qMargin) / SH_CELL);
+      const qBy0 = Math.floor((Math.min(seg.y1, seg.y2) - qMargin) / SH_CELL);
+      const qBy1 = Math.floor((Math.max(seg.y1, seg.y2) + qMargin) / SH_CELL);
 
-      // Check foreign vias across all signals
-      for (const otherSig of finalProject.board.signals) {
-        if (otherSig.name === sigName) continue;
-        const reqVia = getPairReqMm(drcClr.wireViaMm, sigName, otherSig.name);
-        for (const v of otherSig.vias) {
-          const vr = Math.max(v.diameter || 0.6, v.drill || 0.3) / 2;
-          if (
-            Math.max(seg.x1, seg.x2) + hw + reqVia < v.x - vr ||
-            Math.min(seg.x1, seg.x2) - hw - reqVia > v.x + vr ||
-            Math.max(seg.y1, seg.y2) + hw + effViaLimit(reqVia) < v.y - vr ||
-            Math.min(seg.y1, seg.y2) - hw - effViaLimit(reqVia) > v.y + vr
-          ) {
-            continue;
+      // Check pads & holes + foreign vias via spatial hash
+      for (let by = qBy0; by <= qBy1; by++) {
+        for (let bx = qBx0; bx <= qBx1; bx++) {
+          const pBucket = padHash.get(shKey(bx, by));
+          if (pBucket) {
+            for (let i = 0; i < pBucket.length; i++) {
+              const p = pBucket[i];
+              const pSigName = p.sigId > 0 ? workingSignals[p.sigId - 1]?.name || '' : '';
+              if (pSigName && pSigName === sigName) continue;
+              if (layerBit !== 0 && !(p.layerMask & layerBit)) continue;
+              const baseObjClr =
+                p.kind === 'hole'
+                  ? drcClr.drillClearanceMm
+                  : p.kind === 'smd'
+                    ? drcClr.smdWireMm
+                    : drcClr.wirePadMm;
+              const pClassId = pSigName ? (rulesBySigName.get(pSigName)?.netClassId ?? 0) : 0;
+              const pairKey = `${Math.min(classIdA, pClassId)}:${Math.max(classIdA, pClassId)}`;
+              const effReq =
+                p.kind === 'hole' || finalProject.classClearanceMatrix?.[pairKey] === undefined
+                  ? baseObjClr
+                  : Math.max(baseObjClr, finalProject.classClearanceMatrix[pairKey]);
+              if (
+                Math.max(seg.x1, seg.x2) + hw + effReq < p.x - p.rx ||
+                Math.min(seg.x1, seg.x2) - hw - effReq > p.x + p.rx ||
+                Math.max(seg.y1, seg.y2) + hw + effReq < p.y - p.ry ||
+                Math.min(seg.y1, seg.y2) - hw - effReq > p.y + p.ry
+              ) {
+                continue;
+              }
+              const distFromPad = p.isRound
+                ? Math.max(0, pointToSegmentDist(p.x, p.y, seg.x1, seg.y1, seg.x2, seg.y2) - p.rx)
+                : segmentToBoxDist(seg.x1, seg.y1, seg.x2, seg.y2, p.x, p.y, p.rx, p.ry);
+              const edgeClr = distFromPad - hw;
+              const deficit = effReq - (edgeClr + DRC_TOL);
+              if (deficit > maxDeficit) maxDeficit = deficit;
+            }
           }
-          const d = pointToSegmentDist(v.x, v.y, seg.x1, seg.y1, seg.x2, seg.y2);
-          const edgeClr = d - hw - vr;
-          const deficit = reqVia - (edgeClr + DRC_TOL);
-          if (deficit > maxDeficit) maxDeficit = deficit;
+          const vBucket = viaHash.get(shKey(bx, by));
+          if (vBucket) {
+            for (let i = 0; i < vBucket.length; i++) {
+              const fv = vBucket[i];
+              const otherName = workingSignals[fv.sigId - 1]?.name || '';
+              if (!otherName || otherName === sigName) continue;
+              const v = fv.v;
+              const reqVia = getPairReqMm(drcClr.wireViaMm, sigName, otherName);
+              const vr = Math.max(v.diameter || 0.6, v.drill || 0.3) / 2;
+              if (
+                Math.max(seg.x1, seg.x2) + hw + reqVia < v.x - vr ||
+                Math.min(seg.x1, seg.x2) - hw - reqVia > v.x + vr ||
+                Math.max(seg.y1, seg.y2) + hw + effViaLimit(reqVia) < v.y - vr ||
+                Math.min(seg.y1, seg.y2) - hw - effViaLimit(reqVia) > v.y + vr
+              ) {
+                continue;
+              }
+              const d = pointToSegmentDist(v.x, v.y, seg.x1, seg.y1, seg.x2, seg.y2);
+              const edgeClr = d - hw - vr;
+              const deficit = reqVia - (edgeClr + DRC_TOL);
+              if (deficit > maxDeficit) maxDeficit = deficit;
+            }
+          }
+          const wBucket = wireHashByLayer.get(w.layer)?.get(shKey(bx, by));
+          if (wBucket) {
+            for (let i = 0; i < wBucket.length; i++) {
+              const fw = wBucket[i];
+              const otherName = workingSignals[fw.sigId - 1]?.name || '';
+              if (!otherName || otherName === sigName) continue;
+              const ow = fw.w;
+              if (ow.id === w.id || ow.id.startsWith('ar_grd_')) continue;
+              const reqWW = getPairReqMm(drcClr.wireWireMm, sigName, otherName);
+              const ohw = (ow.width || signalTraceWidth) / 2;
+              if (
+                Math.max(seg.x1, seg.x2) + hw + reqWW < Math.min(ow.x1, ow.x2) - ohw ||
+                Math.min(seg.x1, seg.x2) - hw - reqWW > Math.max(ow.x1, ow.x2) + ohw ||
+                Math.max(seg.y1, seg.y2) + hw + reqWW < Math.min(ow.y1, ow.y2) - ohw ||
+                Math.min(seg.y1, seg.y2) - hw - reqWW > Math.max(ow.y1, ow.y2) + ohw
+              ) {
+                continue;
+              }
+              const d = segmentToSegmentDist(seg.x1, seg.y1, seg.x2, seg.y2, ow.x1, ow.y1, ow.x2, ow.y2);
+              const edgeClr = d - hw - ohw;
+              const deficit = reqWW - (edgeClr + DRC_TOL);
+              if (deficit > maxDeficit) maxDeficit = deficit;
+            }
+          }
         }
       }
     }
@@ -4118,7 +4787,7 @@ export function solveSingleVariant(
   // Helper: try micro-nudging non-pad endpoints of wire `w` (and connected neighbor wires) to eliminate DRC deficit in place
   const tryNudgeWireVertices = (sig: EagleSignal, w: EagleWire): boolean => {
     const curDef = computeWireDrcDeficit(w, sig.name, w.width, w.curve);
-    if (curDef <= 0) return true;
+    if (curDef <= 0) return false;
     const nudgeSteps = [-0.16, -0.1, -0.05, 0, 0.05, 0.1, 0.16];
 
     for (const endIdx of [1, 2] as const) {
@@ -4211,9 +4880,10 @@ export function solveSingleVariant(
         }
       }
 
-      // Step 2: If still has deficit and width > minDrcWidth, neck down width to satisfy DRC
-      if (deficit > 0 && w.width > minDrcWidth) {
-        const neededWidth = Math.max(minDrcWidth, Number((w.width - deficit * 2 - 0.008).toFixed(3)));
+      // Step 2: If still has deficit and width > sigMinWidth, neck down width legally to satisfy DRC + NetClass
+      const sigMinW = w.id.startsWith('ar_grd_') ? minDrcWidth : getMinLegalWidth(sig.name);
+      if (deficit > 0 && w.width > sigMinW + 0.002) {
+        const neededWidth = Math.max(sigMinW, Number((w.width - deficit * 2 - 0.008).toFixed(3)));
         const neckedDeficit = computeWireDrcDeficit(w, sig.name, neededWidth, w.curve);
         if (neckedDeficit <= 0 || neckedDeficit < deficit) {
           w.width = neededWidth;
@@ -4231,47 +4901,67 @@ export function solveSingleVariant(
     }
   }
 
-  // 6C. Check Wire-to-Wire clearance on each layer and neck down both adjacent AutoRouter segments if needed
+  // 6C. Check Wire-to-Wire clearance on each layer (X-sorted sweep for O(W log W) speed) and neck down if needed
   for (let pass = 0; pass < 2; pass++) {
-    for (let i = 0; i < finalProject.board.signals.length; i++) {
-      const sigA = finalProject.board.signals[i];
-      for (const wA of sigA.wires) {
-        if (wA.layer < 1 || wA.layer > 16 || wA.id.startsWith('ar_grd_')) continue;
-        for (let j = i + 1; j < finalProject.board.signals.length; j++) {
-          const sigB = finalProject.board.signals[j];
-          const reqWW = getPairReqMm(drcClr.wireWireMm, sigA.name, sigB.name);
-          for (const wB of sigB.wires) {
-            if (wB.layer !== wA.layer || wB.id.startsWith('ar_grd_')) continue;
-            if (preExistingWireIds.has(wA.id) && preExistingWireIds.has(wB.id)) continue;
-            const limit = (wA.width + wB.width) / 2 + reqWW + 0.5;
-            if (
-              Math.max(wA.x1, wA.x2) + limit < Math.min(wB.x1, wB.x2) ||
-              Math.max(wB.x1, wB.x2) + limit < Math.min(wA.x1, wA.x2) ||
-              Math.max(wA.y1, wA.y2) + limit < Math.min(wB.y1, wB.y2) ||
-              Math.max(wB.y1, wB.y2) + limit < Math.min(wA.y1, wA.y2)
-            ) {
-              continue;
+    const wiresByLayer6C = new Map<number, Array<{ sigName: string; w: EagleWire; minX: number; maxX: number }>>();
+    for (const sig of finalProject.board.signals) {
+      for (const w of sig.wires) {
+        if (w.layer < 1 || w.layer > 16 || w.id.startsWith('ar_grd_')) continue;
+        let list = wiresByLayer6C.get(w.layer);
+        if (!list) {
+          list = [];
+          wiresByLayer6C.set(w.layer, list);
+        }
+        list.push({
+          sigName: sig.name,
+          w,
+          minX: Math.min(w.x1, w.x2) - w.width / 2,
+          maxX: Math.max(w.x1, w.x2) + w.width / 2,
+        });
+      }
+    }
+    for (const list of wiresByLayer6C.values()) {
+      list.sort((a, b) => a.minX - b.minX);
+      for (let i = 0; i < list.length; i++) {
+        const a = list[i];
+        const sweepLimitX = a.maxX + Math.max(drcClr.wireWireMm, 0.8) + 0.5;
+        for (let j = i + 1; j < list.length; j++) {
+          const b = list[j];
+          if (b.minX > sweepLimitX) break;
+          if (a.sigName === b.sigName) continue;
+          const wA = a.w;
+          const wB = b.w;
+          if (preExistingWireIds.has(wA.id) && preExistingWireIds.has(wB.id)) continue;
+          const reqWW = getPairReqMm(drcClr.wireWireMm, a.sigName, b.sigName);
+          const limit = (wA.width + wB.width) / 2 + reqWW + 0.5;
+          if (
+            Math.max(wA.x1, wA.x2) + limit < Math.min(wB.x1, wB.x2) ||
+            Math.max(wB.x1, wB.x2) + limit < Math.min(wA.x1, wA.x2) ||
+            Math.max(wA.y1, wA.y2) + limit < Math.min(wB.y1, wB.y2) ||
+            Math.max(wB.y1, wB.y2) + limit < Math.min(wA.y1, wA.y2)
+          ) {
+            continue;
+          }
+          const centerDist = segmentToSegmentDist(wA.x1, wA.y1, wA.x2, wA.y2, wB.x1, wB.y1, wB.x2, wB.y2);
+          const edgeClr = centerDist - wA.width / 2 - wB.width / 2;
+          if (edgeClr + DRC_TOL < reqWW) {
+            if (!preExistingWireIds.has(wA.id) && wA.curve) {
+              wA.curve = undefined;
+              drcSanitizedCount++;
             }
-            const centerDist = segmentToSegmentDist(wA.x1, wA.y1, wA.x2, wA.y2, wB.x1, wB.y1, wB.x2, wB.y2);
-            let edgeClr = centerDist - wA.width / 2 - wB.width / 2;
-            if (edgeClr + DRC_TOL < reqWW) {
-              if (!preExistingWireIds.has(wA.id) && wA.curve) {
-                wA.curve = undefined;
-                drcSanitizedCount++;
-              }
-              if (!preExistingWireIds.has(wB.id) && wB.curve) {
-                wB.curve = undefined;
-                drcSanitizedCount++;
-              }
-              if (!preExistingWireIds.has(wA.id) && wA.width > minDrcWidth) {
-                wA.width = minDrcWidth;
-                drcNeckdownCount++;
-              }
-              if (!preExistingWireIds.has(wB.id) && wB.width > minDrcWidth) {
-                wB.width = minDrcWidth;
-                drcNeckdownCount++;
-              }
-              edgeClr = centerDist - wA.width / 2 - wB.width / 2;
+            if (!preExistingWireIds.has(wB.id) && wB.curve) {
+              wB.curve = undefined;
+              drcSanitizedCount++;
+            }
+            const minWA = getMinLegalWidth(a.sigName);
+            const minWB = getMinLegalWidth(b.sigName);
+            if (!preExistingWireIds.has(wA.id) && wA.width > minWA + 0.002) {
+              wA.width = minWA;
+              drcNeckdownCount++;
+            }
+            if (!preExistingWireIds.has(wB.id) && wB.width > minWB + 0.002) {
+              wB.width = minWB;
+              drcNeckdownCount++;
             }
           }
         }
@@ -4290,48 +4980,73 @@ export function solveSingleVariant(
         const vr = vDia / 2;
         if (restrictZones.length > 0) {
           for (const z of restrictZones) {
+            if (z.layer === 46 && z.platedSlotSignal && z.platedSlotSignal === sig.name) continue;
             if ((z.blocksVias || z.blocksTop || z.blocksBottom) && pointTouchesRestrictZone(vx, vy, vr, z)) {
               return 10;
             }
           }
         }
         let maxDef = 0;
-        for (const p of padObstacles) {
-          const pSigName = p.sigId > 0 ? workingSignals[p.sigId - 1]?.name || '' : '';
-          if (pSigName && pSigName === sig.name) continue;
-          const baseObjClr =
-            p.kind === 'hole'
-              ? drcClr.drillClearanceMm
-              : p.kind === 'smd'
-                ? drcClr.smdViaMm
-                : drcClr.padViaMm;
-          const req = p.kind === 'hole' ? baseObjClr : getPairReqMm(baseObjClr, sig.name, pSigName);
-          if (Math.abs(vx - p.x) > vr + p.rx + req || Math.abs(vy - p.y) > vr + p.ry + req) continue;
-          const distFromPad = p.isRound
-            ? Math.max(0, Math.hypot(vx - p.x, vy - p.y) - p.rx)
-            : Math.hypot(Math.max(0, Math.abs(vx - p.x) - p.rx), Math.max(0, Math.abs(vy - p.y) - p.ry));
-          const def = req - (distFromPad - vr + DRC_TOL);
-          if (def > maxDef) maxDef = def;
-        }
-        for (const otherSig of finalProject.board.signals) {
-          const sameSig = otherSig.name === sig.name;
-          for (const ov of otherSig.vias) {
-            if (ov.id === v.id) continue;
-            const ovr = Math.max(ov.diameter || 0.6, ov.drill || 0.3) / 2;
-            const req = sameSig
-              ? drcClr.sameSignalViaViaMm
-              : getPairReqMm(drcClr.viaViaMm, sig.name, otherSig.name);
-            const d = Math.hypot(vx - ov.x, vy - ov.y) - vr - ovr;
-            const def = req - (d + DRC_TOL);
-            if (def > maxDef) maxDef = def;
-          }
-          if (!sameSig) {
-            const reqWV = getPairReqMm(drcClr.wireViaMm, sig.name, otherSig.name);
-            for (const ow of otherSig.wires) {
-              if (ow.layer < 1 || ow.layer > 16 || ow.id.startsWith('ar_grd_')) continue;
-              const d = pointToSegmentDist(vx, vy, ow.x1, ow.y1, ow.x2, ow.y2) - vr - ow.width / 2;
-              const def = reqWV - (d + DRC_TOL);
-              if (def > maxDef) maxDef = def;
+        const qRad = vr + Math.max(drcClr.padViaMm, drcClr.viaViaMm, drcClr.wireViaMm, drcClr.drillClearanceMm, 1.0);
+        const bx0 = Math.floor((vx - qRad) / SH_CELL);
+        const bx1 = Math.floor((vx + qRad) / SH_CELL);
+        const by0 = Math.floor((vy - qRad) / SH_CELL);
+        const by1 = Math.floor((vy + qRad) / SH_CELL);
+
+        for (let by = by0; by <= by1; by++) {
+          for (let bx = bx0; bx <= bx1; bx++) {
+            const k = shKey(bx, by);
+            const pBucket = padHash.get(k);
+            if (pBucket) {
+              for (let pi = 0; pi < pBucket.length; pi++) {
+                const p = pBucket[pi];
+                const pSigName = p.sigId > 0 ? workingSignals[p.sigId - 1]?.name || '' : '';
+                if (pSigName && pSigName === sig.name) continue;
+                const baseObjClr =
+                  p.kind === 'hole'
+                    ? drcClr.drillClearanceMm
+                    : p.kind === 'smd'
+                      ? drcClr.smdViaMm
+                      : drcClr.padViaMm;
+                const req = p.kind === 'hole' ? baseObjClr : getPairReqMm(baseObjClr, sig.name, pSigName);
+                if (Math.abs(vx - p.x) > vr + p.rx + req || Math.abs(vy - p.y) > vr + p.ry + req) continue;
+                const distFromPad = p.isRound
+                  ? Math.max(0, Math.hypot(vx - p.x, vy - p.y) - p.rx)
+                  : Math.hypot(Math.max(0, Math.abs(vx - p.x) - p.rx), Math.max(0, Math.abs(vy - p.y) - p.ry));
+                const def = req - (distFromPad - vr + DRC_TOL);
+                if (def > maxDef) maxDef = def;
+              }
+            }
+            const vBucket = viaHash.get(k);
+            if (vBucket) {
+              for (let ovi = 0; ovi < vBucket.length; ovi++) {
+                const ov = vBucket[ovi].v;
+                if (ov.id === v.id) continue;
+                const otherName = workingSignals[vBucket[ovi].sigId - 1]?.name || '';
+                const sameSig = otherName === sig.name;
+                const ovr = Math.max(ov.diameter || 0.6, ov.drill || 0.3) / 2;
+                const req = sameSig
+                  ? drcClr.sameSignalViaViaMm
+                  : getPairReqMm(drcClr.viaViaMm, sig.name, otherName);
+                const d = Math.hypot(vx - ov.x, vy - ov.y) - vr - ovr;
+                const def = req - (d + DRC_TOL);
+                if (def > maxDef) maxDef = def;
+              }
+            }
+            for (const lIdx of activeLayers) {
+              const wBucket = wireHashByLayer.get(lIdx)?.get(k);
+              if (!wBucket) continue;
+              for (let wi = 0; wi < wBucket.length; wi++) {
+                const fw = wBucket[wi];
+                const otherName = workingSignals[fw.sigId - 1]?.name || '';
+                if (!otherName || otherName === sig.name) continue;
+                const ow = fw.w;
+                if (ow.id.startsWith('ar_grd_')) continue;
+                const reqWV = getPairReqMm(drcClr.wireViaMm, sig.name, otherName);
+                const d = pointToSegmentDist(vx, vy, ow.x1, ow.y1, ow.x2, ow.y2) - vr - ow.width / 2;
+                const def = reqWV - (d + DRC_TOL);
+                if (def > maxDef) maxDef = def;
+              }
             }
           }
         }
@@ -4347,12 +5062,14 @@ export function solveSingleVariant(
         continue;
       }
 
-      // Try shrinking via diameter to minDrcViaDia
-      if (v.diameter > minDrcViaDia) {
-        const shrunkDef = checkViaDeficit(v.x, v.y, minDrcViaDia);
+      // Try shrinking via diameter to sigMinViaDia (strictly respecting NetClass via drill!)
+      const sigMinDrill = getMinLegalDrill(sig.name);
+      const sigMinViaDia = getMinLegalViaDia(sig.name);
+      if (v.diameter > sigMinViaDia + 0.002) {
+        const shrunkDef = checkViaDeficit(v.x, v.y, sigMinViaDia);
         if (shrunkDef <= 0 || shrunkDef < vDef) {
-          v.drill = minDrcDrill;
-          v.diameter = minDrcViaDia;
+          v.drill = sigMinDrill;
+          v.diameter = sigMinViaDia;
           vDef = shrunkDef;
           drcNeckdownCount++;
         }
@@ -4396,7 +5113,8 @@ export function solveSingleVariant(
   }
 
   // 6E. Final Exact runDrc Verification Loop: strip any remaining newly-routed wire or via that still triggers a DRC error
-  for (let sanitizePass = 0; sanitizePass < 4; sanitizePass++) {
+  let strippedBranchIn6E = false;
+  for (let sanitizePass = 0; sanitizePass < 6; sanitizePass++) {
     const currentDrc = runDrc(finalProject, libraries).filter(
       (v) =>
         v.code !== 'DRC-AIRWIRE' &&
@@ -4448,46 +5166,1063 @@ export function solveSingleVariant(
         removedAny = true;
       } else if (bestWire && (!bestVia || bestWire.dist <= bestVia.dist + 0.15)) {
         const w = bestWire.sig.wires[bestWire.idx];
-        // One last try: remove curve, neck down width, or micro-nudge vertex in place before ripping up the branch
+        const sigMinW = w.id.startsWith('ar_grd_') ? minDrcWidth : getMinLegalWidth(bestWire.sig.name);
+        // One last try: remove curve, neck down legally, or micro-nudge vertex in place before ripping up the branch
         if (w.curve) {
           w.curve = undefined;
           drcSanitizedCount++;
           removedAny = true;
-        } else if (w.width > minDrcWidth) {
-          w.width = minDrcWidth;
+        } else if (viol.code === 'DRC-WIDTH' && w.width < sigMinW) {
+          w.width = sigMinW;
+          drcSanitizedCount++;
+          removedAny = true;
+        } else if (viol.code !== 'DRC-WIDTH' && w.width > sigMinW + 0.002) {
+          w.width = sigMinW;
           drcNeckdownCount++;
           removedAny = true;
         } else if (tryNudgeWireVertices(bestWire.sig, w)) {
           drcSanitizedCount++;
           removedAny = true;
         } else {
-          // Never chop off a single segment leaving a 95% dangling antenna trace on the board!
-          // Extract the prefix of this routed task (e.g. `ar_opt_<stamp>_<taskId>_` or `ar_rc_<stamp>_<ri>_`)
-          // and remove the entire un-legalizable routed branch cleanly so it shows as a clean airwire instead of a broken trace stub.
-          const mPrefix = w.id.match(/^(ar_(?:opt|rc)_[^_]+_[^_]+_|ar_[^_]+_task_\d+_[^_]+_)/);
-          if (mPrefix) {
-            const branchPrefix = mPrefix[1];
-            const viaPrefix = branchPrefix.replace(/^ar_opt_/, 'ar_vopt_').replace(/^ar_/, 'ar_via_');
+          // Never chop off a single segment leaving a dangling antenna trace, AND never over-match
+          // `ar_opt_<stamp>_task_` across all branches of a signal! Strip only the final segment index `_\d+$`.
+          const isBranchWire = /^ar_(?:opt|rc|\d+)_/.test(w.id) && /_\d+$/.test(w.id);
+          if (isBranchWire) {
+            const branchPrefix = w.id.replace(/_\d+$/, '_');
+            const viaPrefix = branchPrefix.startsWith('ar_opt_')
+              ? branchPrefix.replace(/^ar_opt_/, 'ar_vopt_')
+              : branchPrefix.startsWith('ar_rc_')
+                ? ''
+                : branchPrefix.replace(/^ar_/, 'ar_via_');
             bestWire.sig.wires = bestWire.sig.wires.filter(
               (sw) => preExistingWireIds.has(sw.id) || !sw.id.startsWith(branchPrefix)
             );
-            bestWire.sig.vias = bestWire.sig.vias.filter(
-              (sv) => preExistingViaIds.has(sv.id) || !sv.id.startsWith(viaPrefix)
-            );
+            if (viaPrefix) {
+              bestWire.sig.vias = bestWire.sig.vias.filter(
+                (sv) => preExistingViaIds.has(sv.id) || !sv.id.startsWith(viaPrefix)
+              );
+            }
           } else {
             bestWire.sig.wires.splice(bestWire.idx, 1);
           }
           drcSanitizedCount++;
           removedAny = true;
+          strippedBranchIn6E = true;
         }
       } else if (bestVia) {
         bestVia.sig.vias.splice(bestVia.idx, 1);
         drcSanitizedCount++;
         removedAny = true;
+        strippedBranchIn6E = true;
       }
     }
 
     if (!removedAny) break;
+  }
+
+  // 6F. Fast Post-Sanitize Recovery: if 6E stripped any branches, try strict DRC-verified re-routing of the opened airwires!
+  if (strippedBranchIn6E) {
+    const post6eAirwires = computeAirwires(finalProject.board, libraries).filter(
+      (aw) => !skippedPolygonSignals.has(aw.signal)
+    );
+    if (post6eAirwires.length > 0 && post6eAirwires.length <= 64) {
+      // Rebuild spatial hashes & occupancy cleanly from finalProject.board
+      for (let l = 1; l <= 16; l++) wireHashByLayer.get(l)?.clear();
+      viaHash.clear();
+      dynCoreSigA.fill(0);
+      dynCoreCntA.fill(0);
+      dynCoreSigB.fill(0);
+      dynCoreCntB.fill(0);
+      dynCoreOverflow.fill(0);
+      dynHaloSigA.fill(0);
+      dynHaloCntA.fill(0);
+      dynHaloSigB.fill(0);
+      dynHaloCntB.fill(0);
+      dynHaloOverflow.fill(0);
+      activeRecords.clear();
+      recordsBySigId.clear();
+
+      for (const sig of finalProject.board.signals) {
+        const sId = sigNameToId.get(sig.name) || -1;
+        if (sId <= 0) continue;
+        const rSig = rulesBySigId.get(sId);
+        const maxClr = rSig ? getRasterClearanceForClass(rSig.netClassId) : wireWireClr;
+        for (const w of sig.wires) {
+          if (w.layer < 1 || w.layer > 16) continue;
+          insertWireHash({ sigId: sId, w });
+        }
+        for (const v of sig.vias) {
+          insertViaHash({ sigId: sId, v });
+        }
+        if (sig.wires.length > 0 || sig.vias.length > 0) {
+          const maxW = sig.wires.reduce((m, w) => Math.max(m, w.width || signalTraceWidth), signalTraceWidth);
+          const { cellsCore, cellsHalo } = rasterizeTrackCells(
+            sig.wires,
+            sig.vias,
+            maxW,
+            Math.max(rSig?.effectiveClearanceMm || wireWireClr, maxClr)
+          );
+          const firstW = sig.wires[0];
+          const lastW = sig.wires[sig.wires.length - 1];
+          const firstV = sig.vias[0];
+          const sRec: RoutedTrackRecord = {
+            id: `p6e_${sId}`,
+            sigId: sId,
+            sigName: sig.name,
+            width: maxW,
+            cellsCore,
+            cellsHalo,
+            wires: sig.wires,
+            vias: sig.vias,
+            startPt: firstW ? { x: firstW.x1, y: firstW.y1 } : firstV ? { x: firstV.x, y: firstV.y } : { x: 0, y: 0 },
+            endPt: lastW ? { x: lastW.x2, y: lastW.y2 } : firstV ? { x: firstV.x, y: firstV.y } : { x: 0, y: 0 },
+            startMask: allLayersMask,
+            endMask: allLayersMask,
+            isPower: isPowerSignalName(sig.name),
+          };
+          activeRecords.set(sRec.id, sRec);
+          stampTrackDynamic(sRec);
+        }
+      }
+
+      post6eAirwires.sort(
+        (a, b) => Math.hypot(a.x2 - a.x1, a.y2 - a.y1) - Math.hypot(b.x2 - b.x1, b.y2 - b.y1)
+      );
+      for (let ri = 0; ri < post6eAirwires.length; ri++) {
+        const aw = post6eAirwires[ri];
+        const sigId = sigNameToId.get(aw.signal) || -1;
+        const sig = finalProject.board.signals.find((s) => s.name === aw.signal);
+        if (!sig || sigId <= 0) continue;
+        const sigRules = rulesBySigName.get(aw.signal) || resolveSignalRules(baseProject, aw.signal, cfg);
+        const rTask: ConnectionTask = {
+          id: `p6rec_${ri}`,
+          sigId,
+          sigName: aw.signal,
+          x1: aw.x1,
+          y1: aw.y1,
+          x2: aw.x2,
+          y2: aw.y2,
+          startMask: getEndpointLayerMask(aw.x1, aw.y1, sigId),
+          endMask: getEndpointLayerMask(aw.x2, aw.y2, sigId),
+          isPower: isPowerSignalName(aw.signal),
+          length: Math.hypot(aw.x2 - aw.x1, aw.y2 - aw.y1),
+          congestionScore: 0,
+          bothInsideBoard:
+            mainOutline !== null
+              ? pointInPolygon(aw.x1, aw.y1, mainOutline) && pointInPolygon(aw.x2, aw.y2, mainOutline)
+              : false,
+          rules: sigRules,
+        };
+        const desiredW = getDesiredTraceWidth(aw.signal, rTask.isPower);
+        const hasExplicitW = Boolean(sigRules.hasOverride || sigRules.netClassId !== 0 || sigRules.diffPair);
+        const rec =
+          routeTaskAStar(rTask, false, 1, desiredW, `p6r${ri}`) ||
+          (!hasExplicitW && desiredW > signalTraceWidth
+            ? routeTaskAStar(rTask, false, 1, signalTraceWidth, `p6r${ri}f`)
+            : null);
+        if (!rec) continue;
+        const sigClr = Math.max(clearance, sigRules.clearanceMm || 0, getRasterClearanceForClass(sigRules.netClassId));
+        let clean = true;
+        for (const w of rec.wires) {
+          if (!isSegmentClean(w.x1, w.y1, w.x2, w.y2, w.layer, rec.width, sigId, sigClr)) {
+            clean = false;
+            break;
+          }
+          if (computeWireDrcDeficit(w, sig.name, rec.width, undefined) > 0) {
+            clean = false;
+            break;
+          }
+        }
+        if (clean && rec.vias.length > 0) {
+          for (const v of rec.vias) {
+            const vr = (v.diameter || cfg.viaDiameterMm) / 2;
+            const qRad = vr + Math.max(drcClr.padViaMm, drcClr.viaViaMm, drcClr.wireViaMm, sigClr, 1.0);
+            const bx0 = Math.floor((v.x - qRad) / SH_CELL);
+            const bx1 = Math.floor((v.x + qRad) / SH_CELL);
+            const by0 = Math.floor((v.y - qRad) / SH_CELL);
+            const by1 = Math.floor((v.y + qRad) / SH_CELL);
+            for (let by = by0; by <= by1 && clean; by++) {
+              for (let bx = bx0; bx <= bx1 && clean; bx++) {
+                const k = shKey(bx, by);
+                const pB = padHash.get(k);
+                if (pB) {
+                  for (const p of pB) {
+                    if (p.sigId === sigId) continue;
+                    const pName = p.sigId > 0 ? workingSignals[p.sigId - 1]?.name || '' : '';
+                    const baseClr = p.kind === 'hole' ? drcClr.drillClearanceMm : p.kind === 'smd' ? drcClr.smdViaMm : drcClr.padViaMm;
+                    const req = p.kind === 'hole' ? baseClr : getPairReqMm(baseClr, sig.name, pName);
+                    const d = p.isRound
+                      ? Math.max(0, Math.hypot(v.x - p.x, v.y - p.y) - p.rx)
+                      : Math.hypot(Math.max(0, Math.abs(v.x - p.x) - p.rx), Math.max(0, Math.abs(v.y - p.y) - p.ry));
+                    if (d - vr < req + 0.004) {
+                      clean = false;
+                      break;
+                    }
+                  }
+                }
+                const vB = viaHash.get(k);
+                if (vB && clean) {
+                  for (const ov of vB) {
+                    const otherName = workingSignals[ov.sigId - 1]?.name || '';
+                    const ovr = Math.max(ov.v.diameter || 0.6, ov.v.drill || 0.3) / 2;
+                    const req = otherName === sig.name ? drcClr.sameSignalViaViaMm : getPairReqMm(drcClr.viaViaMm, sig.name, otherName);
+                    if (Math.hypot(v.x - ov.v.x, v.y - ov.v.y) - vr - ovr < req + 0.004) {
+                      clean = false;
+                      break;
+                    }
+                  }
+                }
+                if (clean) {
+                  for (const lIdx of activeLayers) {
+                    const wB = wireHashByLayer.get(lIdx)?.get(k);
+                    if (!wB) continue;
+                    for (const fw of wB) {
+                      if (fw.sigId === sigId || fw.w.id.startsWith('ar_grd_')) continue;
+                      const otherName = workingSignals[fw.sigId - 1]?.name || '';
+                      const reqWV = getPairReqMm(drcClr.wireViaMm, sig.name, otherName);
+                      if (pointToSegmentDist(v.x, v.y, fw.w.x1, fw.w.y1, fw.w.x2, fw.w.y2) - vr - fw.w.width / 2 < reqWV + 0.004) {
+                        clean = false;
+                        break;
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+        if (!clean) continue;
+        for (const w of rec.wires) {
+          sig.wires.push(w);
+          insertWireHash({ sigId, w });
+        }
+        for (const v of rec.vias) {
+          sig.vias.push(v);
+          insertViaHash({ sigId, v });
+        }
+        activeRecords.set(rec.id, rec);
+        stampTrackDynamic(rec);
+      }
+    }
+  }
+
+  // 6G. Local High-Resolution Sub-Grid Corridor Patch Router (0.09–0.18 mm):
+  // Routes the final stubborn airwires (fine-pitch 0.5mm USB-C/SOIC pads like J4/U$1, tight DIP pin gaps,
+  // or branches stripped in 6E) on a dedicated local fine grid aligned directly to the pad center,
+  // with full Steiner island tapping and 100% exact DRC verification!
+  {
+    const verifyLocalViaClean = (
+      vx: number,
+      vy: number,
+      vDia: number,
+      sigId: number,
+      sigName: string
+    ): boolean => {
+      const vr = vDia / 2;
+      if (restrictZones.length > 0) {
+        for (const z of restrictZones) {
+          if (z.layer === 46 && z.platedSlotSignal && z.platedSlotSignal === sigName) continue;
+          if ((z.blocksVias || z.blocksTop || z.blocksBottom) && pointTouchesRestrictZone(vx, vy, vr, z)) {
+            return false;
+          }
+        }
+      }
+      if (mainOutline && !pointInPolygon(vx, vy, mainOutline)) return false;
+      const qRad = vr + Math.max(drcClr.padViaMm, drcClr.viaViaMm, drcClr.wireViaMm, drcClr.drillClearanceMm, 1.0);
+      const bx0 = Math.floor((vx - qRad) / SH_CELL);
+      const bx1 = Math.floor((vx + qRad) / SH_CELL);
+      const by0 = Math.floor((vy - qRad) / SH_CELL);
+      const by1 = Math.floor((vy + qRad) / SH_CELL);
+      for (let by = by0; by <= by1; by++) {
+        for (let bx = bx0; bx <= bx1; bx++) {
+          const k = shKey(bx, by);
+          const pB = padHash.get(k);
+          if (pB) {
+            for (const p of pB) {
+              if (p.sigId === sigId) continue;
+              const pName = p.sigId > 0 ? workingSignals[p.sigId - 1]?.name || '' : '';
+              const baseClr =
+                p.kind === 'hole' ? drcClr.drillClearanceMm : p.kind === 'smd' ? drcClr.smdViaMm : drcClr.padViaMm;
+              const req = p.kind === 'hole' ? baseClr : getPairReqMm(baseClr, sigName, pName);
+              const d = p.isRound
+                ? Math.max(0, Math.hypot(vx - p.x, vy - p.y) - p.rx)
+                : Math.hypot(Math.max(0, Math.abs(vx - p.x) - p.rx), Math.max(0, Math.abs(vy - p.y) - p.ry));
+              if (d - vr < req + 0.004) return false;
+            }
+          }
+          const vB = viaHash.get(k);
+          if (vB) {
+            for (const ov of vB) {
+              const otherName = workingSignals[ov.sigId - 1]?.name || '';
+              const ovr = Math.max(ov.v.diameter || 0.6, ov.v.drill || 0.3) / 2;
+              const req =
+                otherName === sigName
+                  ? drcClr.sameSignalViaViaMm
+                  : getPairReqMm(drcClr.viaViaMm, sigName, otherName);
+              if (Math.hypot(vx - ov.v.x, vy - ov.v.y) - vr - ovr < req + 0.004) return false;
+            }
+          }
+          for (const lNum of activeLayers) {
+            const wB = wireHashByLayer.get(lNum)?.get(k);
+            if (!wB) continue;
+            for (const fw of wB) {
+              if (fw.sigId === sigId || fw.w.id.startsWith('ar_grd_')) continue;
+              const otherName = workingSignals[fw.sigId - 1]?.name || '';
+              const reqWV = getPairReqMm(drcClr.wireViaMm, sigName, otherName);
+              if (pointToSegmentDist(vx, vy, fw.w.x1, fw.w.y1, fw.w.x2, fw.w.y2) - vr - fw.w.width / 2 < reqWV + 0.004) {
+                return false;
+              }
+            }
+          }
+        }
+      }
+      return true;
+    };
+
+    let patchAirwires = computeAirwires(finalProject.board, libraries).filter(
+      (aw) => !skippedPolygonSignals.has(aw.signal)
+    );
+
+    if (patchAirwires.length > 0 && patchAirwires.length <= 36) {
+      // Ensure spatial hashes reflect exact finalProject.board state
+      for (let l = 1; l <= 16; l++) wireHashByLayer.get(l)?.clear();
+      viaHash.clear();
+      for (const sig of finalProject.board.signals) {
+        const sId = sigNameToId.get(sig.name) || -1;
+        if (sId <= 0) continue;
+        for (const w of sig.wires) {
+          if (w.layer >= 1 && w.layer <= 16) insertWireHash({ sigId: sId, w });
+        }
+        for (const v of sig.vias) insertViaHash({ sigId: sId, v });
+      }
+
+      let patchIdCounter = 0;
+      let anyCommittedIn6G = false;
+
+      for (let pRound = 0; pRound < 2 && patchAirwires.length > 0; pRound++) {
+        let roundCommitted = 0;
+        patchAirwires.sort(
+          (a, b) => Math.hypot(a.x2 - a.x1, a.y2 - a.y1) - Math.hypot(b.x2 - b.x1, b.y2 - b.y1)
+        );
+
+        for (let ai = 0; ai < patchAirwires.length; ai++) {
+          const aw = patchAirwires[ai];
+          const sigId = sigNameToId.get(aw.signal) || -1;
+          const sig = finalProject.board.signals.find((s) => s.name === aw.signal);
+          if (!sig || sigId <= 0) continue;
+
+          const sigRules = rulesBySigName.get(aw.signal) || resolveSignalRules(baseProject, aw.signal, cfg);
+          const isPower = isPowerSignalName(aw.signal);
+          const desiredW = getDesiredTraceWidth(aw.signal, isPower);
+          const minLegalW = getMinLegalWidth(aw.signal);
+          const widthCandidates =
+            desiredW > minLegalW + 0.005 ? [desiredW, minLegalW] : [Math.max(desiredW, minLegalW)];
+          const sigViaDrill = Math.max(getMinLegalDrill(aw.signal), sigRules.viaDrillMm ?? cfg.viaDrillMm);
+          const sigViaDia = Math.max(getMinLegalViaDia(aw.signal), sigRules.viaDiameterMm ?? cfg.viaDiameterMm);
+          const vr = sigViaDia / 2;
+
+          let allowedMask = allLayersMask;
+          if (sigRules.routingLayers && sigRules.routingLayers.length > 0) {
+            let m = 0;
+            for (const lNum of sigRules.routingLayers) {
+              const li = layerNumToIdx.get(lNum);
+              if (li !== undefined) m |= 1 << li;
+            }
+            if (m !== 0) allowedMask = m;
+          }
+
+          const awLen = Math.hypot(aw.x2 - aw.x1, aw.y2 - aw.y1);
+          const margin =
+            pRound === 0
+              ? awLen <= 16
+                ? 6.5
+                : awLen <= 55
+                ? 10
+                : 12
+              : awLen <= 20
+              ? 12
+              : 28;
+          const rawMinX = Math.max(minX, Math.min(aw.x1, aw.x2) - margin);
+          const rawMaxX = Math.min(maxX, Math.max(aw.x1, aw.x2) + margin);
+          const rawMinY = Math.max(minY, Math.min(aw.y1, aw.y2) - margin);
+          const rawMaxY = Math.min(maxY, Math.max(aw.y1, aw.y2) + margin);
+          const boxW = Math.max(4, rawMaxX - rawMinX);
+          const boxH = Math.max(4, rawMaxY - rawMinY);
+          const maxLocCells =
+            pRound === 0
+              ? numLayers <= 2
+                ? 105000
+                : 72000
+              : numLayers <= 2
+              ? 135000
+              : 88000;
+          const baseLocStep = awLen <= 16 ? 0.095 : awLen <= 55 ? 0.127 : 0.165;
+          const locStep = Math.min(0.28, Math.max(baseLocStep, Math.sqrt((boxW * boxH) / maxLocCells)));
+
+          // Phase-align local grid directly to aw.x1, aw.y1 so fine-pitch SMD pads have 0.000mm snap error!
+          const bMinX = aw.x1 - Math.ceil((aw.x1 - rawMinX) / locStep) * locStep;
+          const bMinY = aw.y1 - Math.ceil((aw.y1 - rawMinY) / locStep) * locStep;
+          const locCols = Math.ceil((rawMaxX - bMinX) / locStep) + 1;
+          const locRows = Math.ceil((rawMaxY - bMinY) / locStep) + 1;
+          const locLayerSize = locCols * locRows;
+          const locTotalCells = locLayerSize * numLayers;
+          if (locTotalCells > 420000 || locCols < 4 || locRows < 4) continue;
+
+          const lToGx = (x: number) => Math.max(0, Math.min(locCols - 1, Math.round((x - bMinX) / locStep)));
+          const lToGy = (y: number) => Math.max(0, Math.min(locRows - 1, Math.round((y - bMinY) / locStep)));
+          const lToWx = (gx: number) => bMinX + gx * locStep;
+          const lToWy = (gy: number) => bMinY + gy * locStep;
+
+          // Collect local obstacles once from spatial hashes
+          const qPadMargin = Math.max(desiredW / 2, vr) + Math.max(drcClr.wireWireMm, drcClr.padViaMm, drcClr.wirePadMm, 0.5) + 0.8;
+          const sBx0 = Math.floor((bMinX - qPadMargin) / SH_CELL);
+          const sBx1 = Math.floor((bMinX + locCols * locStep + qPadMargin) / SH_CELL);
+          const sBy0 = Math.floor((bMinY - qPadMargin) / SH_CELL);
+          const sBy1 = Math.floor((bMinY + locRows * locStep + qPadMargin) / SH_CELL);
+
+          const localPads = new Set<PadObstacle>();
+          const localVias = new Set<{ sigId: number; v: EagleVia }>();
+          const localWiresByLIdx: Array<Set<{ sigId: number; w: EagleWire }>> = Array.from(
+            { length: numLayers },
+            () => new Set()
+          );
+          for (let by = sBy0; by <= sBy1; by++) {
+            for (let bx = sBx0; bx <= sBx1; bx++) {
+              const k = shKey(bx, by);
+              const pB = padHash.get(k);
+              if (pB) for (let i = 0; i < pB.length; i++) localPads.add(pB[i]);
+              const vB = viaHash.get(k);
+              if (vB) for (let i = 0; i < vB.length; i++) localVias.add(vB[i]);
+              for (let lIdx = 0; lIdx < numLayers; lIdx++) {
+                const wB = wireHashByLayer.get(activeLayers[lIdx])?.get(k);
+                if (wB) for (let i = 0; i < wB.length; i++) localWiresByLIdx[lIdx].add(wB[i]);
+              }
+            }
+          }
+
+          // Identify start & end pad objects (for clean centerline pad escape)
+          const ownEndPads: PadObstacle[] = [];
+          for (const p of localPads) {
+            if (p.sigId !== sigId) continue;
+            if (
+              Math.hypot(p.x - aw.x1, p.y - aw.y1) <= Math.max(p.rx, p.ry, 0.35) + 0.15 ||
+              Math.hypot(p.x - aw.x2, p.y - aw.y2) <= Math.max(p.rx, p.ry, 0.35) + 0.15
+            ) {
+              ownEndPads.push(p);
+            }
+          }
+
+          // Discover connected Steiner copper islands of `sig` inside the local box
+          const bMaxX = bMinX + (locCols - 1) * locStep;
+          const bMaxY = bMinY + (locRows - 1) * locStep;
+          const sigBoxWires = sig.wires.filter(
+            (w) =>
+              w.layer >= 1 &&
+              w.layer <= 16 &&
+              Math.max(w.x1, w.x2) >= bMinX - 0.5 &&
+              Math.min(w.x1, w.x2) <= bMaxX + 0.5 &&
+              Math.max(w.y1, w.y2) >= bMinY - 0.5 &&
+              Math.min(w.y1, w.y2) <= bMaxY + 0.5
+          );
+          const collectConnectedNodes = (seedX: number, seedY: number): Array<{ x: number; y: number; mask: number }> => {
+            const out: Array<{ x: number; y: number; mask: number }> = [
+              { x: seedX, y: seedY, mask: getEndpointLayerMask(seedX, seedY, sigId) || allLayersMask },
+            ];
+            const visitedW = new Uint8Array(sigBoxWires.length);
+            const q: Array<{ x: number; y: number }> = [{ x: seedX, y: seedY }];
+            let qi = 0;
+            while (qi < q.length && out.length < 240) {
+              const cur = q[qi++];
+              for (let wi = 0; wi < sigBoxWires.length; wi++) {
+                if (visitedW[wi]) continue;
+                const w = sigBoxWires[wi];
+                if (pointToSegmentDist(cur.x, cur.y, w.x1, w.y1, w.x2, w.y2) <= 0.12) {
+                  visitedW[wi] = 1;
+                  const li = layerNumToIdx.get(w.layer);
+                  if (li === undefined) continue;
+                  const m = 1 << li;
+                  q.push({ x: w.x1, y: w.y1 }, { x: w.x2, y: w.y2 });
+                  const segL = Math.hypot(w.x2 - w.x1, w.y2 - w.y1);
+                  const steps = Math.max(1, Math.min(24, Math.ceil(segL / Math.max(locStep * 2, 0.35))));
+                  for (let s = 0; s <= steps; s++) {
+                    const t = s / steps;
+                    const px = w.x1 + (w.x2 - w.x1) * t;
+                    const py = w.y1 + (w.y2 - w.y1) * t;
+                    if (px >= bMinX && px <= bMaxX && py >= bMinY && py <= bMaxY) {
+                      out.push({ x: px, y: py, mask: m });
+                    }
+                  }
+                }
+              }
+            }
+            return out;
+          };
+
+          const startAnchors = collectConnectedNodes(aw.x1, aw.y1);
+          const endAnchors = collectConnectedNodes(aw.x2, aw.y2);
+
+          let routedPatch = false;
+          for (const tryW of widthCandidates) {
+            if (routedPatch) break;
+            const hw = tryW / 2;
+            const locObs = new Uint8Array(locTotalCells);
+            const locViaBlk = new Uint8Array(locLayerSize);
+
+            // Board outline mask inside local box
+            if (mainOutline) {
+              const insideBoth =
+                pointInPolygon(aw.x1, aw.y1, mainOutline) && pointInPolygon(aw.x2, aw.y2, mainOutline);
+              if (insideBoth) {
+                for (let gy = 0; gy < locRows; gy++) {
+                  const wy = lToWy(gy);
+                  const rowOff = gy * locCols;
+                  for (let gx = 0; gx < locCols; gx++) {
+                    const wx = lToWx(gx);
+                    if (!pointInPolygon(wx, wy, mainOutline)) {
+                      locViaBlk[rowOff + gx] = 1;
+                      for (let lIdx = 0; lIdx < numLayers; lIdx++) locObs[lIdx * locLayerSize + rowOff + gx] = 1;
+                    }
+                  }
+                }
+              }
+            }
+
+            // Stamp foreign pads & holes
+            for (const p of localPads) {
+              if (p.sigId === sigId) continue;
+              const pName = p.sigId > 0 ? workingSignals[p.sigId - 1]?.name || '' : '';
+              const baseClr =
+                p.kind === 'hole' ? drcClr.drillClearanceMm : p.kind === 'smd' ? drcClr.smdWireMm : drcClr.wirePadMm;
+              const reqWClr = (p.kind === 'hole' ? baseClr : getPairReqMm(baseClr, sig.name, pName)) + hw + 0.008;
+              const gx0 = lToGx(p.x - p.rx - reqWClr);
+              const gx1 = lToGx(p.x + p.rx + reqWClr);
+              const gy0 = lToGy(p.y - p.ry - reqWClr);
+              const gy1 = lToGy(p.y + p.ry + reqWClr);
+              for (let gy = gy0; gy <= gy1; gy++) {
+                const wy = lToWy(gy);
+                const dyA = Math.abs(wy - p.y);
+                const rowOff = gy * locCols;
+                for (let gx = gx0; gx <= gx1; gx++) {
+                  const wx = lToWx(gx);
+                  const dxA = Math.abs(wx - p.x);
+                  const dist = p.isRound
+                    ? Math.max(0, Math.hypot(dxA, dyA) - p.rx)
+                    : Math.hypot(Math.max(0, dxA - p.rx), Math.max(0, dyA - p.ry));
+                  if (dist < reqWClr) {
+                    for (let lIdx = 0; lIdx < numLayers; lIdx++) {
+                      if (p.layerMask & (1 << lIdx)) locObs[lIdx * locLayerSize + rowOff + gx] = 1;
+                    }
+                  }
+                }
+              }
+              const baseVClr =
+                p.kind === 'hole' ? drcClr.drillClearanceMm : p.kind === 'smd' ? drcClr.smdViaMm : drcClr.padViaMm;
+              const reqVClr = (p.kind === 'hole' ? baseVClr : getPairReqMm(baseVClr, sig.name, pName)) + vr + 0.01;
+              const vgx0 = lToGx(p.x - p.rx - reqVClr);
+              const vgx1 = lToGx(p.x + p.rx + reqVClr);
+              const vgy0 = lToGy(p.y - p.ry - reqVClr);
+              const vgy1 = lToGy(p.y + p.ry + reqVClr);
+              for (let gy = vgy0; gy <= vgy1; gy++) {
+                const wy = lToWy(gy);
+                const dyA = Math.abs(wy - p.y);
+                const rowOff = gy * locCols;
+                for (let gx = vgx0; gx <= vgx1; gx++) {
+                  const wx = lToWx(gx);
+                  const dxA = Math.abs(wx - p.x);
+                  const dist = p.isRound
+                    ? Math.max(0, Math.hypot(dxA, dyA) - p.rx)
+                    : Math.hypot(Math.max(0, dxA - p.rx), Math.max(0, dyA - p.ry));
+                  if (dist < reqVClr) locViaBlk[rowOff + gx] = 1;
+                }
+              }
+            }
+
+            // Stamp vias (foreign + same-signal via-via)
+            for (const fv of localVias) {
+              const otherName = workingSignals[fv.sigId - 1]?.name || '';
+              const ovr = Math.max(fv.v.diameter || 0.6, fv.v.drill || 0.3) / 2;
+              const reqVV =
+                (fv.sigId === sigId
+                  ? drcClr.sameSignalViaViaMm
+                  : getPairReqMm(drcClr.viaViaMm, sig.name, otherName)) +
+                vr +
+                ovr +
+                0.01;
+              const vgx0 = lToGx(fv.v.x - reqVV);
+              const vgx1 = lToGx(fv.v.x + reqVV);
+              const vgy0 = lToGy(fv.v.y - reqVV);
+              const vgy1 = lToGy(fv.v.y + reqVV);
+              for (let gy = vgy0; gy <= vgy1; gy++) {
+                const wy = lToWy(gy);
+                const rowOff = gy * locCols;
+                for (let gx = vgx0; gx <= vgx1; gx++) {
+                  if (Math.hypot(lToWx(gx) - fv.v.x, wy - fv.v.y) < reqVV) locViaBlk[rowOff + gx] = 1;
+                }
+              }
+              if (fv.sigId !== sigId) {
+                const reqWV = getPairReqMm(drcClr.wireViaMm, sig.name, otherName) + hw + ovr + 0.008;
+                const gx0 = lToGx(fv.v.x - reqWV);
+                const gx1 = lToGx(fv.v.x + reqWV);
+                const gy0 = lToGy(fv.v.y - reqWV);
+                const gy1 = lToGy(fv.v.y + reqWV);
+                for (let gy = gy0; gy <= gy1; gy++) {
+                  const wy = lToWy(gy);
+                  const rowOff = gy * locCols;
+                  for (let gx = gx0; gx <= gx1; gx++) {
+                    if (Math.hypot(lToWx(gx) - fv.v.x, wy - fv.v.y) < reqWV) {
+                      for (let lIdx = 0; lIdx < numLayers; lIdx++) locObs[lIdx * locLayerSize + rowOff + gx] = 1;
+                    }
+                  }
+                }
+              }
+            }
+
+            // Stamp foreign wires on each layer + into locViaBlk
+            for (let lIdx = 0; lIdx < numLayers; lIdx++) {
+              const lOff = lIdx * locLayerSize;
+              for (const fw of localWiresByLIdx[lIdx]) {
+                if (fw.sigId === sigId || fw.w.id.startsWith('ar_grd_')) continue;
+                const otherName = workingSignals[fw.sigId - 1]?.name || '';
+                const ohw = (fw.w.width || signalTraceWidth) / 2;
+                const reqWW = getPairReqMm(drcClr.wireWireMm, sig.name, otherName) + hw + ohw + 0.008;
+                const gx0 = lToGx(Math.min(fw.w.x1, fw.w.x2) - reqWW);
+                const gx1 = lToGx(Math.max(fw.w.x1, fw.w.x2) + reqWW);
+                const gy0 = lToGy(Math.min(fw.w.y1, fw.w.y2) - reqWW);
+                const gy1 = lToGy(Math.max(fw.w.y1, fw.w.y2) + reqWW);
+                for (let gy = gy0; gy <= gy1; gy++) {
+                  const wy = lToWy(gy);
+                  const rowOff = gy * locCols;
+                  for (let gx = gx0; gx <= gx1; gx++) {
+                    if (pointToSegmentDist(lToWx(gx), wy, fw.w.x1, fw.w.y1, fw.w.x2, fw.w.y2) < reqWW) {
+                      locObs[lOff + rowOff + gx] = 1;
+                    }
+                  }
+                }
+                const reqWV = getPairReqMm(drcClr.wireViaMm, sig.name, otherName) + vr + ohw + 0.01;
+                const vgx0 = lToGx(Math.min(fw.w.x1, fw.w.x2) - reqWV);
+                const vgx1 = lToGx(Math.max(fw.w.x1, fw.w.x2) + reqWV);
+                const vgy0 = lToGy(Math.min(fw.w.y1, fw.w.y2) - reqWV);
+                const vgy1 = lToGy(Math.max(fw.w.y1, fw.w.y2) + reqWV);
+                for (let gy = vgy0; gy <= vgy1; gy++) {
+                  const wy = lToWy(gy);
+                  const rowOff = gy * locCols;
+                  for (let gx = vgx0; gx <= vgx1; gx++) {
+                    if (pointToSegmentDist(lToWx(gx), wy, fw.w.x1, fw.w.y1, fw.w.x2, fw.w.y2) < reqWV) {
+                      locViaBlk[rowOff + gx] = 1;
+                    }
+                  }
+                }
+              }
+            }
+
+            // Stamp restrict zones inside local box
+            if (restrictZones.length > 0) {
+              for (const z of restrictZones) {
+                if (z.layer === 46 && z.platedSlotSignal && z.platedSlotSignal === sig.name) continue;
+                let zMinX = Infinity;
+                let zMaxX = -Infinity;
+                let zMinY = Infinity;
+                let zMaxY = -Infinity;
+                if (z.kind === 'rect') {
+                  zMinX = z.minX ?? 0;
+                  zMaxX = z.maxX ?? 0;
+                  zMinY = z.minY ?? 0;
+                  zMaxY = z.maxY ?? 0;
+                } else if (z.kind === 'circle') {
+                  const cr = z.radius ?? 0;
+                  zMinX = (z.cx ?? 0) - cr;
+                  zMaxX = (z.cx ?? 0) + cr;
+                  zMinY = (z.cy ?? 0) - cr;
+                  zMaxY = (z.cy ?? 0) + cr;
+                } else if (z.kind === 'wire') {
+                  const wh = (z.width ?? 0.2) / 2;
+                  zMinX = Math.min(z.x1 ?? 0, z.x2 ?? 0) - wh;
+                  zMaxX = Math.max(z.x1 ?? 0, z.x2 ?? 0) + wh;
+                  zMinY = Math.min(z.y1 ?? 0, z.y2 ?? 0) - wh;
+                  zMaxY = Math.max(z.y1 ?? 0, z.y2 ?? 0) + wh;
+                } else if (z.kind === 'polygon' && z.vertices && z.vertices.length >= 3) {
+                  for (const v of z.vertices) {
+                    if (v.x < zMinX) zMinX = v.x;
+                    if (v.x > zMaxX) zMaxX = v.x;
+                    if (v.y < zMinY) zMinY = v.y;
+                    if (v.y > zMaxY) zMaxY = v.y;
+                  }
+                } else {
+                  continue;
+                }
+                const zRad = Math.max(hw, vr) + 0.05;
+                if (
+                  zMaxX + zRad < bMinX ||
+                  zMinX - zRad > bMaxX ||
+                  zMaxY + zRad < bMinY ||
+                  zMinY - zRad > bMaxY
+                ) {
+                  continue;
+                }
+                const gx0 = lToGx(zMinX - zRad);
+                const gx1 = lToGx(zMaxX + zRad);
+                const gy0 = lToGy(zMinY - zRad);
+                const gy1 = lToGy(zMaxY + zRad);
+                for (let gy = gy0; gy <= gy1; gy++) {
+                  const wy = lToWy(gy);
+                  const rowOff = gy * locCols;
+                  for (let gx = gx0; gx <= gx1; gx++) {
+                    const wx = lToWx(gx);
+                    if ((z.blocksVias || z.blocksTop || z.blocksBottom || z.layer === 46) && pointTouchesRestrictZone(wx, wy, vr, z)) {
+                      locViaBlk[rowOff + gx] = 1;
+                    }
+                    if (pointTouchesRestrictZone(wx, wy, hw, z)) {
+                      for (let lIdx = 0; lIdx < numLayers; lIdx++) {
+                        const lNum = activeLayers[lIdx];
+                        if (z.layer === 46 || (lNum === 1 && z.blocksTop) || (lNum === 16 && z.blocksBottom)) {
+                          locObs[lIdx * locLayerSize + rowOff + gx] = 1;
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+
+            // Clean pad-centerline escape carve-out for start/end own pads (enables 0.5mm USB-C & VBUS straight exit!)
+            for (const p of ownEndPads) {
+              const gx0 = lToGx(p.x - p.rx * 0.5);
+              const gx1 = lToGx(p.x + p.rx * 0.5);
+              const gy0 = lToGy(p.y - p.ry * 0.5);
+              const gy1 = lToGy(p.y + p.ry * 0.5);
+              for (let gy = gy0; gy <= gy1; gy++) {
+                const rowOff = gy * locCols;
+                for (let gx = gx0; gx <= gx1; gx++) {
+                  for (let lIdx = 0; lIdx < numLayers; lIdx++) {
+                    if (p.layerMask & (1 << lIdx)) locObs[lIdx * locLayerSize + rowOff + gx] = 0;
+                  }
+                }
+              }
+            }
+
+            // Seed A* start & goal sets from Steiner anchors
+            const locGoal = new Uint8Array(locTotalCells);
+            const locG = new Float32Array(locTotalCells);
+            locG.fill(Infinity);
+            const locParent = new Int32Array(locTotalCells);
+            locParent.fill(-1);
+            const locClosed = new Uint8Array(locTotalCells);
+
+            const heapNodes = new Int32Array(Math.min(locTotalCells * 2 + 64, 520000));
+            const heapF = new Float32Array(heapNodes.length);
+            let hSize = 0;
+            const lPush = (node: number, fVal: number) => {
+              if (hSize >= heapNodes.length) return;
+              let idx = hSize++;
+              heapNodes[idx] = node;
+              heapF[idx] = fVal;
+              while (idx > 0) {
+                const par = (idx - 1) >> 1;
+                if (heapF[par] <= heapF[idx]) break;
+                const tn = heapNodes[par];
+                const tf = heapF[par];
+                heapNodes[par] = heapNodes[idx];
+                heapF[par] = heapF[idx];
+                heapNodes[idx] = tn;
+                heapF[idx] = tf;
+                idx = par;
+              }
+            };
+            const lPop = (): number => {
+              const top = heapNodes[0];
+              hSize--;
+              if (hSize > 0) {
+                heapNodes[0] = heapNodes[hSize];
+                heapF[0] = heapF[hSize];
+                let idx = 0;
+                while (true) {
+                  const l = (idx << 1) + 1;
+                  const r = l + 1;
+                  let sm = idx;
+                  if (l < hSize && heapF[l] < heapF[sm]) sm = l;
+                  if (r < hSize && heapF[r] < heapF[sm]) sm = r;
+                  if (sm === idx) break;
+                  const tn = heapNodes[sm];
+                  const tf = heapF[sm];
+                  heapNodes[sm] = heapNodes[idx];
+                  heapF[sm] = heapF[idx];
+                  heapNodes[idx] = tn;
+                  heapF[idx] = tf;
+                  idx = sm;
+                }
+              }
+              return top;
+            };
+
+            const endGx0 = lToGx(aw.x2);
+            const endGy0 = lToGy(aw.y2);
+            const endGridPts: Array<{ gx: number; gy: number }> = [];
+            for (const ea of endAnchors) {
+              const egx = lToGx(ea.x);
+              const egy = lToGy(ea.y);
+              endGridPts.push({ gx: egx, gy: egy });
+              for (let lIdx = 0; lIdx < numLayers; lIdx++) {
+                if (!(ea.mask & (1 << lIdx))) continue;
+                const idx = lIdx * locLayerSize + egy * locCols + egx;
+                locObs[idx] = 0;
+                locGoal[idx] = 1;
+              }
+            }
+
+            const lHeur = (gx: number, gy: number): number => {
+              const dx = Math.abs(gx - endGx0);
+              const dy = Math.abs(gy - endGy0);
+              let best = Math.max(dx, dy) + 0.4142 * Math.min(dx, dy);
+              if (endGridPts.length > 1 && endGridPts.length <= 24) {
+                for (let i = 1; i < endGridPts.length; i++) {
+                  const ddx = Math.abs(gx - endGridPts[i].gx);
+                  const ddy = Math.abs(gy - endGridPts[i].gy);
+                  const d = Math.max(ddx, ddy) + 0.4142 * Math.min(ddx, ddy);
+                  if (d < best) best = d;
+                }
+              }
+              return best;
+            };
+
+            for (const sa of startAnchors) {
+              const sgx = lToGx(sa.x);
+              const sgy = lToGy(sa.y);
+              for (let lIdx = 0; lIdx < numLayers; lIdx++) {
+                if (!(sa.mask & (1 << lIdx))) continue;
+                const idx = lIdx * locLayerSize + sgy * locCols + sgx;
+                locObs[idx] = 0;
+                if (locG[idx] > 0) {
+                  locG[idx] = 0;
+                  lPush(idx, lHeur(sgx, sgy) * 1.28);
+                }
+              }
+            }
+
+            const locViaCost = Math.max(6, Math.round(1.6 / locStep));
+            const maxLocExp = Math.min(locTotalCells, 110000);
+            let locExp = 0;
+            let foundGoal = -1;
+
+            while (hSize > 0 && locExp < maxLocExp) {
+              const curr = lPop();
+              if (locClosed[curr]) continue;
+              locClosed[curr] = 1;
+              locExp++;
+              if (locGoal[curr]) {
+                foundGoal = curr;
+                break;
+              }
+              const cL = (curr / locLayerSize) | 0;
+              const rem = curr - cL * locLayerSize;
+              const cy = (rem / locCols) | 0;
+              const cx = rem - cy * locCols;
+              const cG = locG[curr];
+              const lOff = cL * locLayerSize;
+
+              for (let d = 0; d < 8; d++) {
+                const nx = cx + DIRS[d].dx;
+                const ny = cy + DIRS[d].dy;
+                if (nx < 0 || nx >= locCols || ny < 0 || ny >= locRows) continue;
+                const nIdx = lOff + ny * locCols + nx;
+                if (locClosed[nIdx] || locObs[nIdx] === 1) continue;
+                if (d >= 4) {
+                  // Prevent diagonal corner cutting through blocked orthogonal neighbors
+                  if (
+                    locObs[lOff + cy * locCols + nx] === 1 ||
+                    locObs[lOff + ny * locCols + cx] === 1
+                  ) {
+                    continue;
+                  }
+                }
+                const nG = cG + DIRS[d].baseCost;
+                if (nG < locG[nIdx]) {
+                  locG[nIdx] = nG;
+                  locParent[nIdx] = curr;
+                  lPush(nIdx, nG + lHeur(nx, ny) * 1.28);
+                }
+              }
+
+              if (numLayers >= 2 && locViaBlk[cy * locCols + cx] === 0) {
+                for (let oL = 0; oL < numLayers; oL++) {
+                  if (oL === cL) continue;
+                  if (!(allowedMask & (1 << oL))) continue;
+                  const vIdx = oL * locLayerSize + cy * locCols + cx;
+                  if (locClosed[vIdx] || locObs[vIdx] === 1) continue;
+                  const nG = cG + locViaCost;
+                  if (nG < locG[vIdx]) {
+                    locG[vIdx] = nG;
+                    locParent[vIdx] = curr;
+                    lPush(vIdx, nG + lHeur(cx, cy) * 1.28);
+                  }
+                }
+              }
+            }
+
+            if (foundGoal < 0) continue;
+
+            // Reconstruct path & snap start/end cleanly to exact anchor points
+            const rawNodes: Array<{ lIdx: number; x: number; y: number }> = [];
+            let tn = foundGoal;
+            while (tn >= 0) {
+              const lIdx = (tn / locLayerSize) | 0;
+              const rem = tn - lIdx * locLayerSize;
+              const gy = (rem / locCols) | 0;
+              const gx = rem - gy * locCols;
+              rawNodes.push({ lIdx, x: lToWx(gx), y: lToWy(gy) });
+              tn = locParent[tn];
+            }
+            rawNodes.reverse();
+            if (rawNodes.length < 2) continue;
+
+            // Snap endpoints to nearest exact start/end anchor so computeAirwires sees a 0.000mm connection
+            const snapAnchor = (pt: { x: number; y: number }, anchors: Array<{ x: number; y: number }>) => {
+              let best = anchors[0];
+              let bestD = Infinity;
+              for (const anc of anchors) {
+                const d = Math.hypot(anc.x - pt.x, anc.y - pt.y);
+                if (d < bestD) {
+                  bestD = d;
+                  best = anc;
+                }
+              }
+              return bestD <= locStep * 1.6 ? best : pt;
+            };
+            const exactStart = snapAnchor(rawNodes[0], startAnchors);
+            const exactEnd = snapAnchor(rawNodes[rawNodes.length - 1], endAnchors);
+            rawNodes[0] = { lIdx: rawNodes[0].lIdx, x: exactStart.x, y: exactStart.y };
+            rawNodes[rawNodes.length - 1] = {
+              lIdx: rawNodes[rawNodes.length - 1].lIdx,
+              x: exactEnd.x,
+              y: exactEnd.y,
+            };
+
+            // Merge collinear segments on same layer and emit vias
+            const pTag = ++patchIdCounter;
+            const newWires: EagleWire[] = [];
+            const newVias: EagleVia[] = [];
+            let segStart = rawNodes[0];
+            let prevNd = rawNodes[1];
+            let wCnt = 0;
+            let vCnt = 0;
+            const emitWire = (a: { lIdx: number; x: number; y: number }, b: { lIdx: number; x: number; y: number }) => {
+              if (Math.hypot(b.x - a.x, b.y - a.y) < 0.005) return;
+              newWires.push({
+                id: `ar_p6g_${runStamp}_${pTag}_${wCnt++}`,
+                x1: Number(a.x.toFixed(4)),
+                y1: Number(a.y.toFixed(4)),
+                x2: Number(b.x.toFixed(4)),
+                y2: Number(b.y.toFixed(4)),
+                width: tryW,
+                layer: activeLayers[a.lIdx],
+              });
+            };
+            for (let k = 2; k < rawNodes.length; k++) {
+              const cur = rawNodes[k];
+              if (cur.lIdx !== prevNd.lIdx) {
+                emitWire(segStart, prevNd);
+                newVias.push({
+                  id: `ar_vp6g_${runStamp}_${pTag}_${vCnt++}`,
+                  x: Number(prevNd.x.toFixed(4)),
+                  y: Number(prevNd.y.toFixed(4)),
+                  drill: sigViaDrill,
+                  diameter: sigViaDia,
+                  extent: '1-16',
+                  shape: cfg.viaShape,
+                });
+                segStart = cur;
+                prevNd = cur;
+                continue;
+              }
+              const dx1 = prevNd.x - segStart.x;
+              const dy1 = prevNd.y - segStart.y;
+              const dx2 = cur.x - prevNd.x;
+              const dy2 = cur.y - prevNd.y;
+              const cross = Math.abs(dx1 * dy2 - dy1 * dx2);
+              const dot = dx1 * dx2 + dy1 * dy2;
+              if (cross > 1e-4 || dot < 0) {
+                emitWire(segStart, prevNd);
+                segStart = prevNd;
+              }
+              prevNd = cur;
+            }
+            if (prevNd.lIdx === segStart.lIdx) emitWire(segStart, prevNd);
+
+            if (newWires.length === 0) continue;
+
+            // Exact DRC verification of every wire and via before committing!
+            let allClean = true;
+            for (const w of newWires) {
+              if (computeWireDrcDeficit(w, sig.name, w.width, undefined) > 0) {
+                allClean = false;
+                break;
+              }
+            }
+            if (allClean) {
+              for (const v of newVias) {
+                if (!verifyLocalViaClean(v.x, v.y, v.diameter, sigId, sig.name)) {
+                  allClean = false;
+                  break;
+                }
+              }
+            }
+            if (!allClean) continue;
+
+            for (const w of newWires) {
+              sig.wires.push(w);
+              insertWireHash({ sigId, w });
+            }
+            for (const v of newVias) {
+              sig.vias.push(v);
+              insertViaHash({ sigId, v });
+            }
+            routedPatch = true;
+            roundCommitted++;
+            anyCommittedIn6G = true;
+          }
+        }
+
+        if (roundCommitted === 0) break;
+        patchAirwires = computeAirwires(finalProject.board, libraries).filter(
+          (aw) => !skippedPolygonSignals.has(aw.signal)
+        );
+      }
+
+      // Final exact runDrc guarantee after 6G: strip only any offending 6G branch if a corner case triggered DRC
+      if (anyCommittedIn6G) {
+        const check6gDrc = runDrc(finalProject, libraries).filter(
+          (v) =>
+            v.code !== 'DRC-AIRWIRE' &&
+            !preFlightViolationIds.has(v.id) &&
+            !preFlightViolationMessages.has(v.message)
+        );
+        if (check6gDrc.length > 0) {
+          for (const viol of check6gDrc) {
+            const vx = viol.x ?? 0;
+            const vy = viol.y ?? 0;
+            for (const sig of finalProject.board.signals) {
+              const badW = sig.wires.find(
+                (w) => w.id.startsWith('ar_p6g_') && pointToSegmentDist(vx, vy, w.x1, w.y1, w.x2, w.y2) <= 1.5
+              );
+              if (badW) {
+                const pref = badW.id.replace(/_\d+$/, '_');
+                const vPref = pref.replace(/^ar_p6g_/, 'ar_vp6g_');
+                sig.wires = sig.wires.filter((w) => !w.id.startsWith(pref));
+                sig.vias = sig.vias.filter((v) => !v.id.startsWith(vPref));
+              }
+              const badV = sig.vias.find(
+                (v) => v.id.startsWith('ar_vp6g_') && Math.hypot(vx - v.x, vy - v.y) <= 1.5
+              );
+              if (badV) {
+                const vPref = badV.id.replace(/_\d+$/, '_');
+                const wPref = vPref.replace(/^ar_vp6g_/, 'ar_p6g_');
+                sig.wires = sig.wires.filter((w) => !w.id.startsWith(wPref));
+                sig.vias = sig.vias.filter((v) => !v.id.startsWith(vPref));
+              }
+            }
+          }
+        }
+      }
+    }
   }
 
   // Recompute exact final stats after DRC sanitization
@@ -4575,6 +6310,7 @@ export function solveSingleVariant(
       restrictZones.length > 0 &&
       restrictZones.some(
         (z) =>
+          !(z.layer === 46 && z.platedSlotSignal && z.platedSlotSignal === aw.signal) &&
           (z.blocksTop || z.blocksBottom || z.layer === 46) &&
           (pointTouchesRestrictZone(aw.x1, aw.y1, 0.35, z) || pointTouchesRestrictZone(aw.x2, aw.y2, 0.35, z))
       );

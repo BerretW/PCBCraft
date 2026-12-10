@@ -17,6 +17,7 @@ import type {
   GridUnit,
 } from '../types/eagle';
 import { getProjectNetClasses } from './netRules';
+import { parseDruLengthToMm, parseLayerSetupLayers } from './eagleDru';
 
 function esc(str: string): string {
   return str
@@ -861,7 +862,7 @@ export function serializeBoardToXml(project: EagleProject, libraries: EagleLibra
         .join('\n');
       const overrideClass = project.netRuleOverrides?.[sig.name]?.netClassId;
       const schClass = project.schematic.nets.find((n) => n.name === sig.name)?.netClass;
-      const sigClassId = overrideClass ?? schClass ?? 0;
+      const sigClassId = overrideClass ?? schClass ?? sig.netClass ?? 0;
       const classAttr = sigClassId > 0 ? ` class="${sigClassId}"` : '';
       return `        <signal name="${esc(sig.name)}"${classAttr}>\n${[refs, wires, vias, polys].filter(Boolean).join('\n')}\n        </signal>`;
     })
@@ -933,7 +934,110 @@ Description="${project.description}"
 `;
 }
 
-function parseEagleClasses(container: Element): {
+function calcEagleRestringViaDia(
+  drillMm: number,
+  rvViaOuter = 0.25,
+  rlMinViaOuterMm = 0.2032,
+  rlMaxViaOuterMm = 0.508
+): number {
+  const annular = Math.min(rlMaxViaOuterMm, Math.max(rlMinViaOuterMm, drillMm * rvViaOuter));
+  return Number((drillMm + 2 * annular).toFixed(4));
+}
+
+function parseEagleBoardDesignRules(brdEl: Element): {
+  drc: NonNullable<EagleBoard['drc']>;
+  rvViaOuter: number;
+  rlMinViaOuterMm: number;
+  rlMaxViaOuterMm: number;
+} {
+  const drEl = brdEl.querySelector('designrules');
+  const rawParams: Record<string, string> = {};
+  if (drEl) {
+    drEl.querySelectorAll('param').forEach((p) => {
+      const k = p.getAttribute('name');
+      const v = p.getAttribute('value');
+      if (k && v !== null) rawParams[k] = v;
+    });
+  }
+
+  const hasDr = Object.keys(rawParams).length > 0;
+  const fallbackClr = hasDr ? 0.1524 : 0.2;
+  const mdWireWire = parseDruLengthToMm(rawParams['mdWireWire'], fallbackClr);
+  const mdWirePad = parseDruLengthToMm(rawParams['mdWirePad'], mdWireWire);
+  const mdWireVia = parseDruLengthToMm(rawParams['mdWireVia'], mdWireWire);
+  const mdPadPad = parseDruLengthToMm(rawParams['mdPadPad'], mdWirePad);
+  const mdPadVia = parseDruLengthToMm(rawParams['mdPadVia'], mdWireVia);
+  const mdViaVia = parseDruLengthToMm(rawParams['mdViaVia'], mdWireVia);
+  const mdSmdPad = parseDruLengthToMm(rawParams['mdSmdPad'], mdWirePad);
+  const mdSmdVia = parseDruLengthToMm(rawParams['mdSmdVia'], mdWireVia);
+  const mdSmdSmd = parseDruLengthToMm(rawParams['mdSmdSmd'], mdWireWire);
+  const mdDrill = parseDruLengthToMm(rawParams['mdDrill'], Math.max(0.2, mdWirePad));
+  const mdViaViaSameLayer = parseDruLengthToMm(rawParams['mdViaViaSameLayer'], mdViaVia);
+
+  const clrValues = [
+    mdWireWire,
+    mdWirePad,
+    mdWireVia,
+    mdPadPad,
+    mdPadVia,
+    mdViaVia,
+    mdSmdPad,
+    mdSmdVia,
+    mdSmdSmd,
+  ].filter((v) => v > 0);
+  const minClearanceMm = clrValues.length > 0 ? Number(Math.min(...clrValues).toFixed(4)) : fallbackClr;
+  const minTraceWidthMm = parseDruLengthToMm(rawParams['msWidth'], 0.15);
+  const minDrillMm = parseDruLengthToMm(rawParams['msDrill'], 0.3);
+  const boardEdgeClearanceMm = parseDruLengthToMm(rawParams['mdCopperDimension'], 0.5);
+  const rvViaOuterRaw = parseFloat(rawParams['rvViaOuter'] || '0.25');
+  const rvViaOuter = Number.isFinite(rvViaOuterRaw) && rvViaOuterRaw > 0 ? rvViaOuterRaw : 0.25;
+  const rlMinViaOuterMm = parseDruLengthToMm(rawParams['rlMinViaOuter'], 0.2032);
+  const rlMaxViaOuterMm = parseDruLengthToMm(rawParams['rlMaxViaOuter'], 0.508);
+  const annularRingMm = parseDruLengthToMm(rawParams['rlMinViaOuter'] || rawParams['rlMinPadTop'], 0.2);
+  const layerSetup = rawParams['layerSetup'] || '(1*16)';
+  // Validate layerSetup parses cleanly
+  parseLayerSetupLayers(layerSetup);
+
+  const druName = drEl?.getAttribute('name') || undefined;
+
+  return {
+    drc: {
+      minClearanceMm,
+      minTraceWidthMm,
+      minDrillMm,
+      boardEdgeClearanceMm,
+      annularRingMm,
+      layerSetup,
+      ...(druName ? { druName } : {}),
+      ...(hasDr
+        ? {
+            clearanceMatrix: {
+              wireWireMm: mdWireWire,
+              wirePadMm: mdWirePad,
+              wireViaMm: mdWireVia,
+              padPadMm: mdPadPad,
+              padViaMm: mdPadVia,
+              viaViaMm: mdViaVia,
+              smdWireMm: mdWirePad,
+              smdPadMm: mdSmdPad,
+              smdViaMm: mdSmdVia,
+              smdSmdMm: mdSmdSmd,
+              drillClearanceMm: mdDrill,
+              sameSignalViaViaMm: mdViaViaSameLayer,
+            },
+          }
+        : {}),
+    },
+    rvViaOuter,
+    rlMinViaOuterMm,
+    rlMaxViaOuterMm,
+  };
+}
+
+function parseEagleClasses(
+  container: Element,
+  restring?: { rvViaOuter: number; rlMinViaOuterMm: number; rlMaxViaOuterMm: number }
+): {
   netClasses: EagleNetClass[];
   classClearanceMatrix: Record<string, number>;
 } {
@@ -959,13 +1063,19 @@ function parseEagleClasses(container: Element): {
       }
     });
     const clearanceMm = selfClearanceMm > 0 ? selfClearanceMm : 0.2;
+    const viaDiameterMm = calcEagleRestringViaDia(
+      viaDrillMm,
+      restring?.rvViaOuter ?? 0.25,
+      restring?.rlMinViaOuterMm ?? 0.2032,
+      restring?.rlMaxViaOuterMm ?? 0.508
+    );
     out.push({
       id,
       name,
       widthMm,
       clearanceMm,
       viaDrillMm,
-      viaDiameterMm: Number(Math.max(viaDrillMm * 1.85, viaDrillMm + 0.3).toFixed(2)),
+      viaDiameterMm,
       allowedLayers: 'both',
       noRightAngles: false,
       highSpeed: false,
@@ -1318,69 +1428,86 @@ export function parseBoardXml(xml: string): {
     };
   });
 
-  const signals: EagleSignal[] = Array.from(brdEl.querySelectorAll('signals > signal')).map((sigEl, sIdx) => ({
-    name: sigEl.getAttribute('name') || `N$${sIdx + 1}`,
-    contactrefs: Array.from(sigEl.querySelectorAll('contactref')).map((c) => ({
-      element: c.getAttribute('element') || '',
-      pad: c.getAttribute('pad') || '',
-    })),
-    // Filter out EAGLE layer 19 (Unrouted airwire stubs) — only real copper traces belong in sig.wires!
-    wires: Array.from(sigEl.querySelectorAll('wire'))
-      .map((w, wIdx) => {
-        const curveAttr = w.getAttribute('curve');
-        const curve = curveAttr ? parseFloat(curveAttr) : undefined;
+  const { drc: parsedDrc, rvViaOuter, rlMinViaOuterMm, rlMaxViaOuterMm } = parseEagleBoardDesignRules(brdEl);
+
+  const signals: EagleSignal[] = Array.from(brdEl.querySelectorAll('signals > signal')).map((sigEl, sIdx) => {
+    const rawClassAttr = sigEl.getAttribute('class');
+    const parsedClass = rawClassAttr !== null ? parseInt(rawClassAttr, 10) : NaN;
+    return {
+      name: sigEl.getAttribute('name') || `N$${sIdx + 1}`,
+      ...(Number.isFinite(parsedClass) && parsedClass > 0 ? { netClass: parsedClass } : {}),
+      contactrefs: Array.from(sigEl.querySelectorAll('contactref')).map((c) => ({
+        element: c.getAttribute('element') || '',
+        pad: c.getAttribute('pad') || '',
+      })),
+      // Filter out EAGLE layer 19 (Unrouted airwire stubs) — only real copper traces belong in sig.wires!
+      wires: Array.from(sigEl.querySelectorAll('wire'))
+        .map((w, wIdx) => {
+          const curveAttr = w.getAttribute('curve');
+          const curve = curveAttr ? parseFloat(curveAttr) : undefined;
+          return {
+            id: `sw_${sIdx}_${wIdx}`,
+            x1: parseFloat(w.getAttribute('x1') || '0'),
+            y1: parseFloat(w.getAttribute('y1') || '0'),
+            x2: parseFloat(w.getAttribute('x2') || '0'),
+            y2: parseFloat(w.getAttribute('y2') || '0'),
+            width: parseFloat(w.getAttribute('width') || '0.3048'),
+            layer: parseInt(w.getAttribute('layer') || '1', 10),
+            curve: curve && Number.isFinite(curve) ? curve : undefined,
+          };
+        })
+        .filter((w) => w.layer !== 19),
+      vias: Array.from(sigEl.querySelectorAll('via')).map((v, vIdx) => {
+        const rawShape = v.getAttribute('shape');
+        const shape = rawShape === 'octagon' || rawShape === 'square' ? rawShape : 'round';
+        const drill = parseFloat(v.getAttribute('drill') || '0.35');
+        const diamAttr = v.getAttribute('diameter');
+        const diameter =
+          diamAttr && diamAttr !== 'auto'
+            ? parseFloat(diamAttr)
+            : calcEagleRestringViaDia(drill, rvViaOuter, rlMinViaOuterMm, rlMaxViaOuterMm);
         return {
-          id: `sw_${sIdx}_${wIdx}`,
-          x1: parseFloat(w.getAttribute('x1') || '0'),
-          y1: parseFloat(w.getAttribute('y1') || '0'),
-          x2: parseFloat(w.getAttribute('x2') || '0'),
-          y2: parseFloat(w.getAttribute('y2') || '0'),
-          width: parseFloat(w.getAttribute('width') || '0.3048'),
-          layer: parseInt(w.getAttribute('layer') || '1', 10),
-          curve: curve && Number.isFinite(curve) ? curve : undefined,
-        };
-      })
-      .filter((w) => w.layer !== 19),
-    vias: Array.from(sigEl.querySelectorAll('via')).map((v, vIdx) => {
-      const rawShape = v.getAttribute('shape');
-      const shape = rawShape === 'octagon' || rawShape === 'square' ? rawShape : 'round';
-      const drill = parseFloat(v.getAttribute('drill') || '0.35');
-      const diamAttr = v.getAttribute('diameter');
-      const diameter = diamAttr && diamAttr !== 'auto' ? parseFloat(diamAttr) : Math.max(drill * 1.8, drill + 0.35);
-      return {
-        id: `via_${sIdx}_${vIdx}`,
-        x: parseFloat(v.getAttribute('x') || '0'),
-        y: parseFloat(v.getAttribute('y') || '0'),
-        drill,
-        diameter: Number.isFinite(diameter) && diameter > 0 ? diameter : drill + 0.35,
-        extent: v.getAttribute('extent') || '1-16',
-        shape,
-      };
-    }),
-    polygons: Array.from(sigEl.querySelectorAll('polygon')).map((p, pIdx) => {
-      const pourAttr = p.getAttribute('pour');
-      const pour = pourAttr === 'hatch' || pourAttr === 'cutout' ? pourAttr : 'solid';
-      const spacingAttr = p.getAttribute('spacing');
-      const rankAttr = p.getAttribute('rank');
-      return {
-        id: `poly_${sIdx}_${pIdx}`,
-        layer: parseInt(p.getAttribute('layer') || '16', 10),
-        width: parseFloat(p.getAttribute('width') || '0.254'),
-        isolate: parseFloat(p.getAttribute('isolate') || '0.3048'),
-        pour,
-        thermals: p.getAttribute('thermals') !== 'no',
-        orphans: p.getAttribute('orphans') === 'yes',
-        spacing: spacingAttr ? parseFloat(spacingAttr) : undefined,
-        rank: rankAttr ? parseInt(rankAttr, 10) : 1,
-        vertices: Array.from(p.querySelectorAll('vertex')).map((v) => ({
+          id: `via_${sIdx}_${vIdx}`,
           x: parseFloat(v.getAttribute('x') || '0'),
           y: parseFloat(v.getAttribute('y') || '0'),
-        })),
-      };
-    }),
-  }));
+          drill,
+          diameter:
+            Number.isFinite(diameter) && diameter > 0
+              ? diameter
+              : calcEagleRestringViaDia(drill, rvViaOuter, rlMinViaOuterMm, rlMaxViaOuterMm),
+          extent: v.getAttribute('extent') || '1-16',
+          shape,
+        };
+      }),
+      polygons: Array.from(sigEl.querySelectorAll('polygon')).map((p, pIdx) => {
+        const pourAttr = p.getAttribute('pour');
+        const pour = pourAttr === 'hatch' || pourAttr === 'cutout' ? pourAttr : 'solid';
+        const spacingAttr = p.getAttribute('spacing');
+        const rankAttr = p.getAttribute('rank');
+        return {
+          id: `poly_${sIdx}_${pIdx}`,
+          layer: parseInt(p.getAttribute('layer') || '16', 10),
+          width: parseFloat(p.getAttribute('width') || '0.254'),
+          isolate: parseFloat(p.getAttribute('isolate') || '0.3048'),
+          pour,
+          thermals: p.getAttribute('thermals') !== 'no',
+          orphans: p.getAttribute('orphans') === 'yes',
+          spacing: spacingAttr ? parseFloat(spacingAttr) : undefined,
+          rank: rankAttr ? parseInt(rankAttr, 10) : 1,
+          vertices: Array.from(p.querySelectorAll('vertex')).map((v) => ({
+            x: parseFloat(v.getAttribute('x') || '0'),
+            y: parseFloat(v.getAttribute('y') || '0'),
+          })),
+        };
+      }),
+    };
+  });
 
-  const { netClasses: parsedClasses, classClearanceMatrix } = parseEagleClasses(brdEl);
+  const { netClasses: parsedClasses, classClearanceMatrix } = parseEagleClasses(brdEl, {
+    rvViaOuter,
+    rlMinViaOuterMm,
+    rlMaxViaOuterMm,
+  });
 
   return {
     board: {
@@ -1395,12 +1522,7 @@ export function parseBoardXml(xml: string): {
       holes,
       elements,
       signals,
-      drc: {
-        minClearanceMm: 0.2,
-        minTraceWidthMm: 0.15,
-        minDrillMm: 0.3,
-        boardEdgeClearanceMm: 0.5,
-      },
+      drc: parsedDrc,
     },
     embeddedLibraries,
     netClasses: parsedClasses.length > 0 ? parsedClasses : undefined,

@@ -770,14 +770,22 @@ export const AutorouterModal: React.FC<AutorouterModalProps> = ({
                     <div>
                       <label className="block text-[11px] text-[#9AA5B4] mb-1">Izolační mezera (Clearance)</label>
                       <select
-                        value={routeConfig.clearanceMm}
+                        value={Number(routeConfig.clearanceMm.toFixed(4))}
                         onChange={(e) => onChangeRouteConfig({ clearanceMm: parseFloat(e.target.value) })}
                         className="w-full bg-[#1C212A] border border-[#343C4A] rounded px-2 py-1.5 text-white font-mono-cad text-xs"
                       >
+                        {![0.08, 0.1, 0.127, 0.15, 0.1524, 0.2, 0.254, 0.3, 0.4].includes(
+                          Number(routeConfig.clearanceMm.toFixed(4))
+                        ) && (
+                          <option value={Number(routeConfig.clearanceMm.toFixed(4))}>
+                            {routeConfig.clearanceMm.toFixed(4)} mm ({(routeConfig.clearanceMm / 0.0254).toFixed(1)} mil — z DRC/třídy)
+                          </option>
+                        )}
                         <option value={0.08}>0.08 mm (3.15 mil — HDI / USB-C)</option>
                         <option value={0.1}>0.10 mm (4 mil — USB-C 0.5mm pitch)</option>
                         <option value={0.127}>0.127 mm (5 mil — Fine-Pitch SMD)</option>
-                        <option value={0.15}>0.15 mm (6 mil — jemné IC)</option>
+                        <option value={0.15}>0.15 mm (5.9 mil — jemné IC)</option>
+                        <option value={0.1524}>0.1524 mm (6 mil — EAGLE standard)</option>
                         <option value={0.2}>0.20 mm (8 mil — standard)</option>
                         <option value={0.254}>0.254 mm (10 mil)</option>
                         <option value={0.3}>0.30 mm (12 mil)</option>

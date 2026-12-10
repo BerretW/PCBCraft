@@ -560,6 +560,7 @@ export function resolveSignalRules(
   const classes = getProjectNetClasses(project);
   const override = project.netRuleOverrides?.[signalName];
   const schNet = project.schematic.nets.find((n) => n.name === signalName);
+  const brdSig = project.board.signals.find((s) => s.name === signalName);
   const diffPair = getProjectDiffPairs(project).find(
     (dp) => dp.posSignal === signalName || dp.negSignal === signalName
   );
@@ -569,7 +570,7 @@ export function resolveSignalRules(
       : 'neg'
     : undefined;
 
-  const netClassId = override?.netClassId ?? schNet?.netClass ?? 0;
+  const netClassId = override?.netClassId ?? schNet?.netClass ?? brdSig?.netClass ?? 0;
   const cls = classes.find((c) => c.id === netClassId) || classes[0] || DEFAULT_NET_CLASSES[0];
   const classType = override?.classType ?? inferNetClassType(cls);
   const isRfClass = classType === 'rf-microstrip' || classType === 'rf-cpwg';

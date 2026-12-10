@@ -635,6 +635,9 @@ export function runDrc(project: EagleProject, libraries: EagleLibrary[]): RuleVi
     );
   };
 
+  const elementByName = new Map<string, EagleBoard['elements'][number]>();
+  for (const el of board.elements) elementByName.set(el.name, el);
+
   for (const sig of board.signals) {
     const rules = resolveSignalRules(project, sig.name);
     const hasExplicitClassWidth = Boolean(rules.hasOverride || rules.netClassId !== 0 || rules.diffPair);
@@ -653,7 +656,7 @@ export function runDrc(project: EagleProject, libraries: EagleLibrary[]): RuleVi
     // Collect all board pad coordinates for pad-fanout neckdown checks
     const sigPadPts: { x: number; y: number }[] = [];
     for (const ref of sig.contactrefs) {
-      const el = board.elements.find((e) => e.name === ref.element);
+      const el = elementByName.get(ref.element);
       if (!el) continue;
       const pt = getElementPadWorldCoords(el, ref.pad, libraries);
       if (pt) sigPadPts.push(pt);
@@ -1280,16 +1283,26 @@ export function runDrc(project: EagleProject, libraries: EagleLibrary[]): RuleVi
     return { req: effective, fromClassMatrix: effective > baseObjClr + 0.005 };
   };
 
-  // 1) Wire ↔ Wire clearance (same layer, different signals)
+  // 1) Wire ↔ Wire clearance (same layer, different signals) — X-sorted sweep for fast O(W log W) on large boards
+  const maxClassClr = Math.max(
+    clrMatrix.wireWireMm,
+    ...Object.values(project.classClearanceMatrix || {}),
+    ...(project.netClasses || []).map((c) => c.clearanceMm || 0),
+    0.5
+  );
   for (const [layerNum, layerWires] of wiresByLayer.entries()) {
     if (clrViolationCount >= MAX_CLR_VIOLATIONS) break;
+    layerWires.sort((u, v) => u.minX - v.minX);
     for (let i = 0; i < layerWires.length && clrViolationCount < MAX_CLR_VIOLATIONS; i++) {
       const a = layerWires[i];
+      if (a.isGuard) continue;
+      const sweepMaxX = a.maxX + maxClassClr + 0.05;
       for (let j = i + 1; j < layerWires.length && clrViolationCount < MAX_CLR_VIOLATIONS; j++) {
         const b = layerWires[j];
+        if (b.minX > sweepMaxX) break;
         if (a.sigName === b.sigName) continue;
         // Guard traces intentionally run closely alongside the protected net
-        if (a.isGuard || b.isGuard) continue;
+        if (b.isGuard) continue;
         const { req, fromClassMatrix } = getPairReq(
           clrMatrix.wireWireMm,
           a.sigName,
@@ -1328,235 +1341,360 @@ export function runDrc(project: EagleProject, libraries: EagleLibrary[]): RuleVi
     }
   }
 
-  // 2) Wire ↔ Via clearance (different signals)
+  // Build 4mm spatial hashes for pads/holes and vias for O(W + V + P) clearance checks on large boards
+  const DRC_CELL = 4.0;
+  const drcCellKey = (bx: number, by: number) => ((bx + 4096) << 14) | (by + 4096);
+  const drcViaHash = new Map<number, typeof allDrcVias>();
+  for (let i = 0; i < allDrcVias.length; i++) {
+    const vb = allDrcVias[i];
+    const bx0 = Math.floor((vb.v.x - vb.r) / DRC_CELL);
+    const bx1 = Math.floor((vb.v.x + vb.r) / DRC_CELL);
+    const by0 = Math.floor((vb.v.y - vb.r) / DRC_CELL);
+    const by1 = Math.floor((vb.v.y + vb.r) / DRC_CELL);
+    for (let by = by0; by <= by1; by++) {
+      for (let bx = bx0; bx <= bx1; bx++) {
+        const k = drcCellKey(bx, by);
+        let b = drcViaHash.get(k);
+        if (!b) {
+          b = [];
+          drcViaHash.set(k, b);
+        }
+        b.push(vb);
+      }
+    }
+  }
+
+  const drcPadHash = new Map<number, Array<{ idx: number; p: DrcPadObj; elName: string }>>();
+  for (let i = 0; i < drcPads.length; i++) {
+    const p = drcPads[i];
+    const item = { idx: i, p, elName: p.label.split('.')[0] };
+    const bx0 = Math.floor((p.x - p.rx) / DRC_CELL);
+    const bx1 = Math.floor((p.x + p.rx) / DRC_CELL);
+    const by0 = Math.floor((p.y - p.ry) / DRC_CELL);
+    const by1 = Math.floor((p.y + p.ry) / DRC_CELL);
+    for (let by = by0; by <= by1; by++) {
+      for (let bx = bx0; bx <= bx1; bx++) {
+        const k = drcCellKey(bx, by);
+        let b = drcPadHash.get(k);
+        if (!b) {
+          b = [];
+          drcPadHash.set(k, b);
+        }
+        b.push(item);
+      }
+    }
+  }
+
+  // 2) Wire ↔ Via clearance (different signals) — spatial-hash accelerated
+  const maxViaSearchPad = maxClassClr + 1.5;
   for (const [layerNum, layerWires] of wiresByLayer.entries()) {
     if (clrViolationCount >= MAX_CLR_VIOLATIONS) break;
     for (let i = 0; i < layerWires.length && clrViolationCount < MAX_CLR_VIOLATIONS; i++) {
       const a = layerWires[i];
       if (a.isGuard) continue;
-      for (let j = 0; j < allDrcVias.length && clrViolationCount < MAX_CLR_VIOLATIONS; j++) {
-        const vb = allDrcVias[j];
-        if (vb.sigName === a.sigName) continue;
-        const { req, fromClassMatrix } = getPairReq(
-          clrMatrix.wireViaMm,
-          a.sigName,
-          a.classId,
-          vb.sigName,
-          vb.classId
-        );
-        if (
-          vb.v.x + vb.r + req < a.minX ||
-          vb.v.x - vb.r - req > a.maxX ||
-          vb.v.y + vb.r + req < a.minY ||
-          vb.v.y - vb.r - req > a.maxY
-        ) {
-          continue;
-        }
-        const d = ptToSegDist(vb.v.x, vb.v.y, a.w.x1, a.w.y1, a.w.x2, a.w.y2);
-        const edgeClr = d - a.w.width / 2 - vb.r;
-        if (edgeClr + CLR_TOL < req) {
-          const pairKey = `wv:${layerNum}:${a.sigName}:${vb.sigName}:${vb.v.id}`;
-          if (reportedClrPairs.has(pairKey)) continue;
-          reportedClrPairs.add(pairKey);
-          clrViolationCount++;
-          violations.push({
-            id: `drc_clr_wv_${clrViolationCount}`,
-            severity: 'error',
-            code: fromClassMatrix ? 'DRC-CLASS-CLR' : 'DRC-CLR-WV',
-            message: `Malý rozestup Wire–Via: vodič '${a.sigName}' (L${layerNum}) ↔ prokov '${vb.sigName}' má mezeru ${Math.max(0, edgeClr).toFixed(3)} mm (vyžadováno ≥ ${req.toFixed(3)} mm).`,
-            x: vb.v.x,
-            y: vb.v.y,
-            targetName: a.sigName,
-          });
+      const bx0 = Math.floor((a.minX - maxViaSearchPad) / DRC_CELL);
+      const bx1 = Math.floor((a.maxX + maxViaSearchPad) / DRC_CELL);
+      const by0 = Math.floor((a.minY - maxViaSearchPad) / DRC_CELL);
+      const by1 = Math.floor((a.maxY + maxViaSearchPad) / DRC_CELL);
+      for (let by = by0; by <= by1 && clrViolationCount < MAX_CLR_VIOLATIONS; by++) {
+        for (let bx = bx0; bx <= bx1 && clrViolationCount < MAX_CLR_VIOLATIONS; bx++) {
+          const bucket = drcViaHash.get(drcCellKey(bx, by));
+          if (!bucket) continue;
+          for (let j = 0; j < bucket.length && clrViolationCount < MAX_CLR_VIOLATIONS; j++) {
+            const vb = bucket[j];
+            if (vb.sigName === a.sigName) continue;
+            if (
+              vb.v.x + vb.r + maxClassClr < a.minX ||
+              vb.v.x - vb.r - maxClassClr > a.maxX ||
+              vb.v.y + vb.r + maxClassClr < a.minY ||
+              vb.v.y - vb.r - maxClassClr > a.maxY
+            ) {
+              continue;
+            }
+            const { req, fromClassMatrix } = getPairReq(
+              clrMatrix.wireViaMm,
+              a.sigName,
+              a.classId,
+              vb.sigName,
+              vb.classId
+            );
+            if (
+              vb.v.x + vb.r + req < a.minX ||
+              vb.v.x - vb.r - req > a.maxX ||
+              vb.v.y + vb.r + req < a.minY ||
+              vb.v.y - vb.r - req > a.maxY
+            ) {
+              continue;
+            }
+            const d = ptToSegDist(vb.v.x, vb.v.y, a.w.x1, a.w.y1, a.w.x2, a.w.y2);
+            const edgeClr = d - a.w.width / 2 - vb.r;
+            if (edgeClr + CLR_TOL < req) {
+              const pairKey = `wv:${layerNum}:${a.sigName}:${vb.sigName}:${vb.v.id}`;
+              if (reportedClrPairs.has(pairKey)) continue;
+              reportedClrPairs.add(pairKey);
+              clrViolationCount++;
+              violations.push({
+                id: `drc_clr_wv_${clrViolationCount}`,
+                severity: 'error',
+                code: fromClassMatrix ? 'DRC-CLASS-CLR' : 'DRC-CLR-WV',
+                message: `Malý rozestup Wire–Via: vodič '${a.sigName}' (L${layerNum}) ↔ prokov '${vb.sigName}' má mezeru ${Math.max(0, edgeClr).toFixed(3)} mm (vyžadováno ≥ ${req.toFixed(3)} mm).`,
+                x: vb.v.x,
+                y: vb.v.y,
+                targetName: a.sigName,
+              });
+            }
+          }
         }
       }
     }
   }
 
-  // 3) Wire ↔ Pad / SMD / Hole clearance
+  // 3) Wire ↔ Pad / SMD / Hole clearance — spatial-hash accelerated
+  const maxPadSearchMargin = Math.max(maxClassClr, clrMatrix.drillClearanceMm, clrMatrix.wirePadMm, clrMatrix.smdWireMm) + 0.5;
   for (const [layerNum, layerWires] of wiresByLayer.entries()) {
     if (clrViolationCount >= MAX_CLR_VIOLATIONS) break;
     for (let i = 0; i < layerWires.length && clrViolationCount < MAX_CLR_VIOLATIONS; i++) {
       const a = layerWires[i];
       if (a.isGuard) continue;
-      for (let j = 0; j < drcPads.length && clrViolationCount < MAX_CLR_VIOLATIONS; j++) {
-        const p = drcPads[j];
-        if (p.sigName && p.sigName === a.sigName) continue;
-        if (p.layer !== 0 && p.layer !== layerNum) continue;
-        const baseObjClr =
-          p.kind === 'hole'
-            ? clrMatrix.drillClearanceMm
-            : p.kind === 'smd'
-              ? clrMatrix.smdWireMm
-              : clrMatrix.wirePadMm;
-        const pClassId = p.sigName ? (rulesBySigName.get(p.sigName)?.netClassId ?? 0) : 0;
-        const { req, fromClassMatrix } =
-          p.kind === 'hole'
-            ? { req: baseObjClr, fromClassMatrix: false }
-            : getPairReq(baseObjClr, a.sigName, a.classId, p.sigName, pClassId);
-        // For fine-pitch footprints where pad-to-pad spacing is tighter than an elevated inter-class clearance,
-        // still strictly enforce the DRC object clearance (wirePadMm / smdWireMm).
-        const effReq = fromClassMatrix && !project.classClearanceMatrix?.[`${Math.min(a.classId, pClassId)}:${Math.max(a.classId, pClassId)}`]
-          ? baseObjClr
-          : req;
-        if (
-          p.x + p.rx + effReq < a.minX ||
-          p.x - p.rx - effReq > a.maxX ||
-          p.y + p.ry + effReq < a.minY ||
-          p.y - p.ry - effReq > a.maxY
-        ) {
-          continue;
-        }
-        const distFromPad = p.isRound
-          ? Math.max(0, ptToSegDist(p.x, p.y, a.w.x1, a.w.y1, a.w.x2, a.w.y2) - p.rx)
-          : segToBoxDistDrc(a.w.x1, a.w.y1, a.w.x2, a.w.y2, p.x, p.y, p.rx, p.ry);
-        const edgeClr = distFromPad - a.w.width / 2;
-        if (edgeClr + CLR_TOL < effReq) {
-          const pairKey = `wp:${layerNum}:${a.sigName}:${p.label}`;
-          if (reportedClrPairs.has(pairKey)) continue;
-          reportedClrPairs.add(pairKey);
-          clrViolationCount++;
-          violations.push({
-            id: `drc_clr_wp_${clrViolationCount}`,
-            severity: 'error',
-            code:
+      const bx0 = Math.floor((a.minX - maxPadSearchMargin) / DRC_CELL);
+      const bx1 = Math.floor((a.maxX + maxPadSearchMargin) / DRC_CELL);
+      const by0 = Math.floor((a.minY - maxPadSearchMargin) / DRC_CELL);
+      const by1 = Math.floor((a.maxY + maxPadSearchMargin) / DRC_CELL);
+      for (let by = by0; by <= by1 && clrViolationCount < MAX_CLR_VIOLATIONS; by++) {
+        for (let bx = bx0; bx <= bx1 && clrViolationCount < MAX_CLR_VIOLATIONS; bx++) {
+          const bucket = drcPadHash.get(drcCellKey(bx, by));
+          if (!bucket) continue;
+          for (let j = 0; j < bucket.length && clrViolationCount < MAX_CLR_VIOLATIONS; j++) {
+            const p = bucket[j].p;
+            if (p.sigName && p.sigName === a.sigName) continue;
+            if (p.layer !== 0 && p.layer !== layerNum) continue;
+            if (
+              p.x + p.rx + maxPadSearchMargin < a.minX ||
+              p.x - p.rx - maxPadSearchMargin > a.maxX ||
+              p.y + p.ry + maxPadSearchMargin < a.minY ||
+              p.y - p.ry - maxPadSearchMargin > a.maxY
+            ) {
+              continue;
+            }
+            const baseObjClr =
               p.kind === 'hole'
-                ? 'DRC-CLR-DRILL'
+                ? clrMatrix.drillClearanceMm
                 : p.kind === 'smd'
-                  ? 'DRC-CLR-WS'
-                  : 'DRC-CLR-WP',
-            message:
+                  ? clrMatrix.smdWireMm
+                  : clrMatrix.wirePadMm;
+            const pClassId = p.sigName ? (rulesBySigName.get(p.sigName)?.netClassId ?? 0) : 0;
+            const { req, fromClassMatrix } =
               p.kind === 'hole'
-                ? `Malý odstup od vrtání (mdDrill): vodič '${a.sigName}' ↔ ${p.label} má mezeru ${Math.max(0, edgeClr).toFixed(3)} mm (DRC ≥ ${effReq.toFixed(3)} mm).`
-                : `Malý rozestup Wire–${p.kind === 'smd' ? 'SMD' : 'Pad'}: vodič '${a.sigName}' ↔ ${p.label}${p.sigName ? ` (${p.sigName})` : ''} má mezeru ${Math.max(0, edgeClr).toFixed(3)} mm (vyžadováno ≥ ${effReq.toFixed(3)} mm).`,
-            x: p.x,
-            y: p.y,
-            targetName: a.sigName,
-          });
+                ? { req: baseObjClr, fromClassMatrix: false }
+                : getPairReq(baseObjClr, a.sigName, a.classId, p.sigName, pClassId);
+            const effReq =
+              fromClassMatrix &&
+              !project.classClearanceMatrix?.[`${Math.min(a.classId, pClassId)}:${Math.max(a.classId, pClassId)}`]
+                ? baseObjClr
+                : req;
+            if (
+              p.x + p.rx + effReq < a.minX ||
+              p.x - p.rx - effReq > a.maxX ||
+              p.y + p.ry + effReq < a.minY ||
+              p.y - p.ry - effReq > a.maxY
+            ) {
+              continue;
+            }
+            const distFromPad = p.isRound
+              ? Math.max(0, ptToSegDist(p.x, p.y, a.w.x1, a.w.y1, a.w.x2, a.w.y2) - p.rx)
+              : segToBoxDistDrc(a.w.x1, a.w.y1, a.w.x2, a.w.y2, p.x, p.y, p.rx, p.ry);
+            const edgeClr = distFromPad - a.w.width / 2;
+            if (edgeClr + CLR_TOL < effReq) {
+              const pairKey = `wp:${layerNum}:${a.sigName}:${p.label}`;
+              if (reportedClrPairs.has(pairKey)) continue;
+              reportedClrPairs.add(pairKey);
+              clrViolationCount++;
+              violations.push({
+                id: `drc_clr_wp_${clrViolationCount}`,
+                severity: 'error',
+                code:
+                  p.kind === 'hole'
+                    ? 'DRC-CLR-DRILL'
+                    : p.kind === 'smd'
+                      ? 'DRC-CLR-WS'
+                      : 'DRC-CLR-WP',
+                message:
+                  p.kind === 'hole'
+                    ? `Malý odstup od vrtání (mdDrill): vodič '${a.sigName}' ↔ ${p.label} má mezeru ${Math.max(0, edgeClr).toFixed(3)} mm (DRC ≥ ${effReq.toFixed(3)} mm).`
+                    : `Malý rozestup Wire–${p.kind === 'smd' ? 'SMD' : 'Pad'}: vodič '${a.sigName}' ↔ ${p.label}${p.sigName ? ` (${p.sigName})` : ''} má mezeru ${Math.max(0, edgeClr).toFixed(3)} mm (vyžadováno ≥ ${effReq.toFixed(3)} mm).`,
+                x: p.x,
+                y: p.y,
+                targetName: a.sigName,
+              });
+            }
+          }
         }
       }
     }
   }
 
-  // 4) Via ↔ Via clearance (different signals + same-signal mdViaViaSameLayer)
+  // 4) Via ↔ Via clearance (different signals + same-signal mdViaViaSameLayer) — spatial-hash accelerated
   for (let i = 0; i < allDrcVias.length && clrViolationCount < MAX_CLR_VIOLATIONS; i++) {
     const a = allDrcVias[i];
-    for (let j = i + 1; j < allDrcVias.length && clrViolationCount < MAX_CLR_VIOLATIONS; j++) {
-      const b = allDrcVias[j];
-      const sameSig = a.sigName === b.sigName;
-      const { req } = sameSig
-        ? { req: clrMatrix.sameSignalViaViaMm }
-        : getPairReq(clrMatrix.viaViaMm, a.sigName, a.classId, b.sigName, b.classId);
-      const dx = Math.abs(a.v.x - b.v.x);
-      const dy = Math.abs(a.v.y - b.v.y);
-      const limit = a.r + b.r + req;
-      if (dx > limit || dy > limit) continue;
-      const edgeClr = Math.hypot(dx, dy) - a.r - b.r;
-      if (edgeClr + CLR_TOL < req) {
-        const pairKey = `vv:${a.v.id}:${b.v.id}`;
-        if (reportedClrPairs.has(pairKey)) continue;
-        reportedClrPairs.add(pairKey);
-        clrViolationCount++;
-        violations.push({
-          id: `drc_clr_vv_${clrViolationCount}`,
-          severity: sameSig ? 'warning' : 'error',
-          code: sameSig ? 'DRC-CLR-VV-SAME' : 'DRC-CLR-VV',
-          message: sameSig
-            ? `Blízké prokovy stejného signálu '${a.sigName}': mezera ${Math.max(0, edgeClr).toFixed(3)} mm (mdViaViaSameLayer ≥ ${req.toFixed(3)} mm).`
-            : `Malý rozestup Via–Via: '${a.sigName}' ↔ '${b.sigName}' má mezeru ${Math.max(0, edgeClr).toFixed(3)} mm (vyžadováno ≥ ${req.toFixed(3)} mm).`,
-          x: (a.v.x + b.v.x) / 2,
-          y: (a.v.y + b.v.y) / 2,
-          targetName: a.sigName,
-        });
+    const vRad = a.r + maxClassClr + 1.5;
+    const bx0 = Math.floor((a.v.x - vRad) / DRC_CELL);
+    const bx1 = Math.floor((a.v.x + vRad) / DRC_CELL);
+    const by0 = Math.floor((a.v.y - vRad) / DRC_CELL);
+    const by1 = Math.floor((a.v.y + vRad) / DRC_CELL);
+    for (let by = by0; by <= by1 && clrViolationCount < MAX_CLR_VIOLATIONS; by++) {
+      for (let bx = bx0; bx <= bx1 && clrViolationCount < MAX_CLR_VIOLATIONS; bx++) {
+        const bucket = drcViaHash.get(drcCellKey(bx, by));
+        if (!bucket) continue;
+        for (let j = 0; j < bucket.length && clrViolationCount < MAX_CLR_VIOLATIONS; j++) {
+          const b = bucket[j];
+          if (a.v.id >= b.v.id) continue;
+          const dx = Math.abs(a.v.x - b.v.x);
+          const dy = Math.abs(a.v.y - b.v.y);
+          if (dx > a.r + b.r + maxClassClr || dy > a.r + b.r + maxClassClr) continue;
+          const sameSig = a.sigName === b.sigName;
+          const { req } = sameSig
+            ? { req: clrMatrix.sameSignalViaViaMm }
+            : getPairReq(clrMatrix.viaViaMm, a.sigName, a.classId, b.sigName, b.classId);
+          const limit = a.r + b.r + req;
+          if (dx > limit || dy > limit) continue;
+          const edgeClr = Math.hypot(dx, dy) - a.r - b.r;
+          if (edgeClr + CLR_TOL < req) {
+            const pairKey = `vv:${a.v.id}:${b.v.id}`;
+            if (reportedClrPairs.has(pairKey)) continue;
+            reportedClrPairs.add(pairKey);
+            clrViolationCount++;
+            violations.push({
+              id: `drc_clr_vv_${clrViolationCount}`,
+              severity: sameSig ? 'warning' : 'error',
+              code: sameSig ? 'DRC-CLR-VV-SAME' : 'DRC-CLR-VV',
+              message: sameSig
+                ? `Blízké prokovy stejného signálu '${a.sigName}': mezera ${Math.max(0, edgeClr).toFixed(3)} mm (mdViaViaSameLayer ≥ ${req.toFixed(3)} mm).`
+                : `Malý rozestup Via–Via: '${a.sigName}' ↔ '${b.sigName}' má mezeru ${Math.max(0, edgeClr).toFixed(3)} mm (vyžadováno ≥ ${req.toFixed(3)} mm).`,
+              x: (a.v.x + b.v.x) / 2,
+              y: (a.v.y + b.v.y) / 2,
+              targetName: a.sigName,
+            });
+          }
+        }
       }
     }
   }
 
-  // 5) Via ↔ Pad / SMD / Hole clearance
+  // 5) Via ↔ Pad / SMD / Hole clearance — spatial-hash accelerated
   for (let i = 0; i < allDrcVias.length && clrViolationCount < MAX_CLR_VIOLATIONS; i++) {
     const a = allDrcVias[i];
-    for (let j = 0; j < drcPads.length && clrViolationCount < MAX_CLR_VIOLATIONS; j++) {
-      const p = drcPads[j];
-      if (p.sigName && p.sigName === a.sigName) continue;
-      const baseObjClr =
-        p.kind === 'hole'
-          ? clrMatrix.drillClearanceMm
-          : p.kind === 'smd'
-            ? clrMatrix.smdViaMm
-            : clrMatrix.padViaMm;
-      const pClassId = p.sigName ? (rulesBySigName.get(p.sigName)?.netClassId ?? 0) : 0;
-      const { req } =
-        p.kind === 'hole'
-          ? { req: baseObjClr }
-          : getPairReq(baseObjClr, a.sigName, a.classId, p.sigName, pClassId);
-      if (Math.abs(a.v.x - p.x) > a.r + p.rx + req || Math.abs(a.v.y - p.y) > a.r + p.ry + req) {
-        continue;
-      }
-      const distFromPad = p.isRound
-        ? Math.max(0, Math.hypot(a.v.x - p.x, a.v.y - p.y) - p.rx)
-        : ptToBoxDist(a.v.x, a.v.y, p.x, p.y, p.rx, p.ry);
-      const edgeClr = distFromPad - a.r;
-      if (edgeClr + CLR_TOL < req) {
-        const pairKey = `vp:${a.v.id}:${p.label}`;
-        if (reportedClrPairs.has(pairKey)) continue;
-        reportedClrPairs.add(pairKey);
-        clrViolationCount++;
-        violations.push({
-          id: `drc_clr_vp_${clrViolationCount}`,
-          severity: 'error',
-          code: p.kind === 'hole' ? 'DRC-CLR-DRILL' : 'DRC-CLR-VP',
-          message: `Malý rozestup Via–${p.kind === 'hole' ? 'Hole' : p.kind === 'smd' ? 'SMD' : 'Pad'}: prokov '${a.sigName}' ↔ ${p.label} má mezeru ${Math.max(0, edgeClr).toFixed(3)} mm (vyžadováno ≥ ${req.toFixed(3)} mm).`,
-          x: a.v.x,
-          y: a.v.y,
-          targetName: a.sigName,
-        });
+    const vpRad = a.r + maxPadSearchMargin;
+    const bx0 = Math.floor((a.v.x - vpRad) / DRC_CELL);
+    const bx1 = Math.floor((a.v.x + vpRad) / DRC_CELL);
+    const by0 = Math.floor((a.v.y - vpRad) / DRC_CELL);
+    const by1 = Math.floor((a.v.y + vpRad) / DRC_CELL);
+    for (let by = by0; by <= by1 && clrViolationCount < MAX_CLR_VIOLATIONS; by++) {
+      for (let bx = bx0; bx <= bx1 && clrViolationCount < MAX_CLR_VIOLATIONS; bx++) {
+        const bucket = drcPadHash.get(drcCellKey(bx, by));
+        if (!bucket) continue;
+        for (let j = 0; j < bucket.length && clrViolationCount < MAX_CLR_VIOLATIONS; j++) {
+          const p = bucket[j].p;
+          if (p.sigName && p.sigName === a.sigName) continue;
+          if (
+            Math.abs(a.v.x - p.x) > a.r + p.rx + maxPadSearchMargin ||
+            Math.abs(a.v.y - p.y) > a.r + p.ry + maxPadSearchMargin
+          ) {
+            continue;
+          }
+          const baseObjClr =
+            p.kind === 'hole'
+              ? clrMatrix.drillClearanceMm
+              : p.kind === 'smd'
+                ? clrMatrix.smdViaMm
+                : clrMatrix.padViaMm;
+          const pClassId = p.sigName ? (rulesBySigName.get(p.sigName)?.netClassId ?? 0) : 0;
+          const { req } =
+            p.kind === 'hole'
+              ? { req: baseObjClr }
+              : getPairReq(baseObjClr, a.sigName, a.classId, p.sigName, pClassId);
+          if (Math.abs(a.v.x - p.x) > a.r + p.rx + req || Math.abs(a.v.y - p.y) > a.r + p.ry + req) {
+            continue;
+          }
+          const distFromPad = p.isRound
+            ? Math.max(0, Math.hypot(a.v.x - p.x, a.v.y - p.y) - p.rx)
+            : ptToBoxDist(a.v.x, a.v.y, p.x, p.y, p.rx, p.ry);
+          const edgeClr = distFromPad - a.r;
+          if (edgeClr + CLR_TOL < req) {
+            const pairKey = `vp:${a.v.id}:${p.label}`;
+            if (reportedClrPairs.has(pairKey)) continue;
+            reportedClrPairs.add(pairKey);
+            clrViolationCount++;
+            violations.push({
+              id: `drc_clr_vp_${clrViolationCount}`,
+              severity: 'error',
+              code: p.kind === 'hole' ? 'DRC-CLR-DRILL' : 'DRC-CLR-VP',
+              message: `Malý rozestup Via–${p.kind === 'hole' ? 'Hole' : p.kind === 'smd' ? 'SMD' : 'Pad'}: prokov '${a.sigName}' ↔ ${p.label} má mezeru ${Math.max(0, edgeClr).toFixed(3)} mm (vyžadováno ≥ ${req.toFixed(3)} mm).`,
+              x: a.v.x,
+              y: a.v.y,
+              targetName: a.sigName,
+            });
+          }
+        }
       }
     }
   }
 
-  // 6) Inter-component Pad/SMD ↔ Pad/SMD clearance (detects overlapping or colliding footprints before routing)
+  // 6) Inter-component Pad/SMD ↔ Pad/SMD clearance — spatial-hash accelerated
+  const maxBasePadClr = Math.max(clrMatrix.smdSmdMm, clrMatrix.padPadMm, clrMatrix.smdPadMm);
   for (let i = 0; i < drcPads.length && clrViolationCount < MAX_CLR_VIOLATIONS; i++) {
     const a = drcPads[i];
     if (a.kind === 'hole') continue;
     const elA = a.label.split('.')[0];
-    for (let j = i + 1; j < drcPads.length && clrViolationCount < MAX_CLR_VIOLATIONS; j++) {
-      const b = drcPads[j];
-      if (b.kind === 'hole') continue;
-      const elB = b.label.split('.')[0];
-      if (elA === elB) continue; // Internal footprint pin pitch is governed by package library
-      if (a.sigName && b.sigName && a.sigName === b.sigName) continue;
-      if (a.layer !== 0 && b.layer !== 0 && a.layer !== b.layer) continue;
-      const basePadClr =
-        a.kind === 'smd' && b.kind === 'smd'
-          ? clrMatrix.smdSmdMm
-          : a.kind === 'pad' && b.kind === 'pad'
-            ? clrMatrix.padPadMm
-            : clrMatrix.smdPadMm;
-      if (
-        Math.abs(a.x - b.x) > a.rx + b.rx + basePadClr ||
-        Math.abs(a.y - b.y) > a.ry + b.ry + basePadClr
-      ) {
-        continue;
-      }
-      const dx = Math.max(0, Math.abs(a.x - b.x) - a.rx - b.rx);
-      const dy = Math.max(0, Math.abs(a.y - b.y) - a.ry - b.ry);
-      const edgeClr = a.isRound && b.isRound
-        ? Math.hypot(a.x - b.x, a.y - b.y) - a.rx - b.rx
-        : Math.hypot(dx, dy);
-      if (edgeClr + CLR_TOL < basePadClr) {
-        const pairKey = `pp:${a.label}:${b.label}`;
-        if (reportedClrPairs.has(pairKey)) continue;
-        reportedClrPairs.add(pairKey);
-        clrViolationCount++;
-        violations.push({
-          id: `drc_clr_pp_${clrViolationCount}`,
-          severity: 'error',
-          code: a.kind === 'smd' && b.kind === 'smd' ? 'DRC-CLR-SS' : 'DRC-CLR-PP',
-          message: `Kolize plošek součástek (${a.label} ↔ ${b.label}): mezera ${Math.max(0, edgeClr).toFixed(3)} mm (DRC vyžaduje ≥ ${basePadClr.toFixed(3)} mm).`,
-          x: (a.x + b.x) / 2,
-          y: (a.y + b.y) / 2,
-          targetName: elA,
-        });
+    const bx0 = Math.floor((a.x - a.rx - maxBasePadClr) / DRC_CELL);
+    const bx1 = Math.floor((a.x + a.rx + maxBasePadClr) / DRC_CELL);
+    const by0 = Math.floor((a.y - a.ry - maxBasePadClr) / DRC_CELL);
+    const by1 = Math.floor((a.y + a.ry + maxBasePadClr) / DRC_CELL);
+    for (let by = by0; by <= by1 && clrViolationCount < MAX_CLR_VIOLATIONS; by++) {
+      for (let bx = bx0; bx <= bx1 && clrViolationCount < MAX_CLR_VIOLATIONS; bx++) {
+        const bucket = drcPadHash.get(drcCellKey(bx, by));
+        if (!bucket) continue;
+        for (let j = 0; j < bucket.length && clrViolationCount < MAX_CLR_VIOLATIONS; j++) {
+          const itemB = bucket[j];
+          if (itemB.idx <= i) continue;
+          const b = itemB.p;
+          if (b.kind === 'hole') continue;
+          if (elA === itemB.elName) continue;
+          if (a.sigName && b.sigName && a.sigName === b.sigName) continue;
+          if (a.layer !== 0 && b.layer !== 0 && a.layer !== b.layer) continue;
+          const basePadClr =
+            a.kind === 'smd' && b.kind === 'smd'
+              ? clrMatrix.smdSmdMm
+              : a.kind === 'pad' && b.kind === 'pad'
+                ? clrMatrix.padPadMm
+                : clrMatrix.smdPadMm;
+          if (
+            Math.abs(a.x - b.x) > a.rx + b.rx + basePadClr ||
+            Math.abs(a.y - b.y) > a.ry + b.ry + basePadClr
+          ) {
+            continue;
+          }
+          const dx = Math.max(0, Math.abs(a.x - b.x) - a.rx - b.rx);
+          const dy = Math.max(0, Math.abs(a.y - b.y) - a.ry - b.ry);
+          const edgeClr =
+            a.isRound && b.isRound
+              ? Math.hypot(a.x - b.x, a.y - b.y) - a.rx - b.rx
+              : Math.hypot(dx, dy);
+          if (edgeClr + CLR_TOL < basePadClr) {
+            const pairKey = `pp:${a.label}:${b.label}`;
+            if (reportedClrPairs.has(pairKey)) continue;
+            reportedClrPairs.add(pairKey);
+            clrViolationCount++;
+            violations.push({
+              id: `drc_clr_pp_${clrViolationCount}`,
+              severity: 'error',
+              code: a.kind === 'smd' && b.kind === 'smd' ? 'DRC-CLR-SS' : 'DRC-CLR-PP',
+              message: `Kolize plošek součástek (${a.label} ↔ ${b.label}): mezera ${Math.max(0, edgeClr).toFixed(3)} mm (DRC vyžaduje ≥ ${basePadClr.toFixed(3)} mm).`,
+              x: (a.x + b.x) / 2,
+              y: (a.y + b.y) / 2,
+              targetName: elA,
+            });
+          }
+        }
       }
     }
   }
@@ -1571,6 +1709,9 @@ export function runDrc(project: EagleProject, libraries: EagleLibrary[]): RuleVi
         const hitZone = restrictZones.find((z) => {
           const blocks = w.layer === 1 ? z.blocksTop : z.blocksBottom;
           if (!blocks) return false;
+          // Plated slotted holes (Layer 46 Milling inside a component's own pad, e.g. USB-C shield / DC jack)
+          // belong to that pad's copper and MUST NOT trigger DRC-RESTRICT for the pad's own signal.
+          if (z.layer === 46 && z.platedSlotSignal && z.platedSlotSignal === sig.name) return false;
           return segmentTouchesRestrictZone(w.x1, w.y1, w.x2, w.y2, margin, z);
         });
         if (hitZone) {
@@ -1589,6 +1730,7 @@ export function runDrc(project: EagleProject, libraries: EagleLibrary[]): RuleVi
         const margin = (v.diameter || 0.7) / 2;
         const hitZone = restrictZones.find((z) => {
           if (!z.blocksVias && !z.blocksTop && !z.blocksBottom) return false;
+          if (z.layer === 46 && z.platedSlotSignal && z.platedSlotSignal === sig.name) return false;
           return pointTouchesRestrictZone(v.x, v.y, margin, z);
         });
         if (hitZone) {
@@ -1637,6 +1779,8 @@ export interface BoardRestrictZone {
   blocksBottom: boolean;
   blocksVias: boolean;
   fromPackage?: boolean;
+  /** If this is a Layer 46 plated slotted hole inside a component pad, stores the owning pad's signal name */
+  platedSlotSignal?: string;
   // Rect
   minX?: number;
   maxX?: number;
@@ -1810,9 +1954,37 @@ export function collectBoardRestrictZones(board: EagleBoard, libraries: EagleLib
     if (l === 42) return 41;
     return l;
   };
+  // Build (element::pad) -> signalName lookup to recognize plated slotted holes (Layer 46 Milling inside component pads)
+  const padToSig = new Map<string, string>();
+  for (const sig of board.signals) {
+    for (const ref of sig.contactrefs) {
+      padToSig.set(`${ref.element}::${ref.pad}`, sig.name);
+    }
+  }
+
   for (const el of board.elements) {
     const pkg = findPackage(libraries, el.library, el.packageName);
     if (!pkg) continue;
+
+    // Helper: detect if a package-local point (mx, my) falls inside/on any pad or SMD of the same package
+    // (standard Autodesk EAGLE convention for plated slotted holes like USB-C shield tabs & DC power jacks)
+    const findPlatedSlotOwnerSignal = (mx: number, my: number, padTol = 0.45): string | undefined => {
+      for (const pad of pkg.pads) {
+        const r = Math.max(pad.diameter || pad.drill * 1.5, pad.drill) * (pad.shape === 'long' ? 0.9 : 0.55) + padTol;
+        if (Math.hypot(mx - pad.x, my - pad.y) <= r) {
+          return padToSig.get(`${el.name}::${pad.name}`) || '__UNCONNECTED_PLATED_SLOT__';
+        }
+      }
+      for (const smd of pkg.smds) {
+        const halfX = smd.dx / 2 + padTol;
+        const halfY = smd.dy / 2 + padTol;
+        if (Math.abs(mx - smd.x) <= halfX && Math.abs(my - smd.y) <= halfY) {
+          return padToSig.get(`${el.name}::${smd.name}`) || '__UNCONNECTED_PLATED_SLOT__';
+        }
+      }
+      return undefined;
+    };
+
     for (const r of pkg.rects || []) {
       const effLayer = flipPkgLayer(r.layer, el.mirrored);
       if (!RESTRICT_LAYERS.has(effLayer)) continue;
@@ -1820,9 +1992,11 @@ export function collectBoardRestrictZones(board: EagleBoard, libraries: EagleLib
       const c2 = transformPoint(r.x2, r.y1, el.x, el.y, el.rot, el.mirrored);
       const c3 = transformPoint(r.x2, r.y2, el.x, el.y, el.rot, el.mirrored);
       const c4 = transformPoint(r.x1, r.y2, el.x, el.y, el.rot, el.mirrored);
+      const slotSig = effLayer === 46 ? findPlatedSlotOwnerSignal((r.x1 + r.x2) / 2, (r.y1 + r.y2) / 2) : undefined;
       zones.push({
         kind: 'polygon',
         ...pushMeta(effLayer, true),
+        ...(slotSig ? { platedSlotSignal: slotSig } : {}),
         vertices: [c1, c2, c3, c4],
       });
     }
@@ -1830,9 +2004,11 @@ export function collectBoardRestrictZones(board: EagleBoard, libraries: EagleLib
       const effLayer = flipPkgLayer(c.layer, el.mirrored);
       if (!RESTRICT_LAYERS.has(effLayer)) continue;
       const pt = transformPoint(c.x, c.y, el.x, el.y, el.rot, el.mirrored);
+      const slotSig = effLayer === 46 ? findPlatedSlotOwnerSignal(c.x, c.y) : undefined;
       zones.push({
         kind: 'circle',
         ...pushMeta(effLayer, true),
+        ...(slotSig ? { platedSlotSignal: slotSig } : {}),
         cx: pt.x,
         cy: pt.y,
         radius: Math.max(0.1, c.radius + (c.width || 0) / 2),
@@ -1843,9 +2019,11 @@ export function collectBoardRestrictZones(board: EagleBoard, libraries: EagleLib
       if (!RESTRICT_LAYERS.has(effLayer)) continue;
       const p1 = transformPoint(w.x1, w.y1, el.x, el.y, el.rot, el.mirrored);
       const p2 = transformPoint(w.x2, w.y2, el.x, el.y, el.rot, el.mirrored);
+      const slotSig = effLayer === 46 ? findPlatedSlotOwnerSignal((w.x1 + w.x2) / 2, (w.y1 + w.y2) / 2) : undefined;
       zones.push({
         kind: 'wire',
         ...pushMeta(effLayer, true),
+        ...(slotSig ? { platedSlotSignal: slotSig } : {}),
         x1: p1.x,
         y1: p1.y,
         x2: p2.x,

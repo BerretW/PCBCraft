@@ -3530,6 +3530,22 @@ export default function App() {
       lastSavedRevisionRef.current = nextProj.revision;
       setProjectEmbeddedLibraries(loaded.embeddedLibraries);
       setProject(nextProj);
+      if (nextProj.board.drc) {
+        const defCls = nextProj.netClasses?.find((c) => c.id === 0);
+        const brdDrc = nextProj.board.drc;
+        const syncedClr =
+          !brdDrc.druName && defCls?.clearanceMm && defCls.clearanceMm > 0
+            ? Math.min(brdDrc.minClearanceMm ?? 0.2, defCls.clearanceMm)
+            : brdDrc.minClearanceMm ?? defCls?.clearanceMm ?? 0.2;
+        handleUpdateRouteConfig({
+          clearanceMm: syncedClr,
+          traceWidthMm: defCls?.widthMm ?? Math.max(0.2, brdDrc.minTraceWidthMm ?? 0.254),
+          viaDrillMm: defCls?.viaDrillMm ?? Math.max(0.3, brdDrc.minDrillMm ?? 0.4),
+          viaDiameterMm:
+            defCls?.viaDiameterMm ??
+            Math.max(0.7, (defCls?.viaDrillMm ?? brdDrc.minDrillMm ?? 0.4) + 2 * (brdDrc.annularRingMm ?? 0.2)),
+        });
+      }
       setHistoryPast([]);
       setHistoryFuture([]);
       setSelectedPartName(null);
@@ -3896,6 +3912,16 @@ export default function App() {
 
       lastSavedRevisionRef.current = 0;
       setProject(importedProject);
+      if (parsedBrd) {
+        const defCls = importedClasses?.find((c) => c.id === 0);
+        const brdDrc = parsedBrd.board.drc;
+        handleUpdateRouteConfig({
+          clearanceMm: brdDrc?.minClearanceMm ?? defCls?.clearanceMm ?? 0.2,
+          traceWidthMm: defCls?.widthMm ?? Math.max(0.2, brdDrc?.minTraceWidthMm ?? 0.254),
+          viaDrillMm: defCls?.viaDrillMm ?? Math.max(0.3, brdDrc?.minDrillMm ?? 0.4),
+          viaDiameterMm: defCls?.viaDiameterMm ?? Math.max(0.7, (defCls?.viaDrillMm ?? brdDrc?.minDrillMm ?? 0.4) + 2 * (brdDrc?.annularRingMm ?? 0.2)),
+        });
+      }
       setHistoryPast([]);
       setHistoryFuture([]);
       setSelectedPartName(null);
@@ -3989,6 +4015,16 @@ export default function App() {
         pulledProject = syncSchematicToBoard(pulledProject, mergedLibs);
       }
       setProject(pulledProject);
+      if (parsedBrd) {
+        const defCls = importedClasses?.find((c) => c.id === 0);
+        const brdDrc = parsedBrd.board.drc;
+        handleUpdateRouteConfig({
+          clearanceMm: brdDrc?.minClearanceMm ?? defCls?.clearanceMm ?? 0.2,
+          traceWidthMm: defCls?.widthMm ?? Math.max(0.2, brdDrc?.minTraceWidthMm ?? 0.254),
+          viaDrillMm: defCls?.viaDrillMm ?? Math.max(0.3, brdDrc?.minDrillMm ?? 0.4),
+          viaDiameterMm: defCls?.viaDiameterMm ?? Math.max(0.7, (defCls?.viaDrillMm ?? brdDrc?.minDrillMm ?? 0.4) + 2 * (brdDrc?.annularRingMm ?? 0.2)),
+        });
+      }
       setHistoryPast([]);
       setHistoryFuture([]);
       setSelectedPartName(null);

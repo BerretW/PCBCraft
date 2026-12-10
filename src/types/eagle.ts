@@ -519,6 +519,7 @@ export interface EaglePolygonConfig {
 
 export interface EagleSignal {
   name: string;
+  netClass?: number;
   contactrefs: { element: string; pad: string }[];
   wires: EagleWire[]; // routed copper traces (layer 1 or 16)
   vias: EagleVia[];
