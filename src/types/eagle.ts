@@ -2,7 +2,8 @@ export type GridUnit = 'mm' | 'inch' | 'mil';
 
 export type EditorMode = 'control-panel' | 'schematic' | 'board' | 'library';
 
-export type WireBendStyle = 0 | 1 | 2 | 3 | 4;
+export type WireBendStyle = 0 | 1 | 2 | 3 | 4 | 5 | 6;
+export type AutorouterTraceStyle = 'standard' | 'rounded' | 'hand_drawn';
 // 0: 90° H-then-V, 1: 45° Diag-then-Ortho, 2: Free straight, 3: 45° Ortho-then-Diag, 4: 90° V-then-H
 
 export interface SelectedBoardTrace {
@@ -47,6 +48,8 @@ export type BoardTool =
   | 'zoom'
   | 'show'
   | 'group'
+  | 'add'
+  | 'signal'
   | 'move'
   | 'rotate'
   | 'mirror'
@@ -260,12 +263,34 @@ export interface EagleLibrary {
 }
 
 // Schematic Entities
+export type PartAttachmentKind = 'rom_bin' | 'gal_jed' | 'pld_logic' | 'firmware_hex' | 'datasheet' | 'other';
+
+export interface EaglePartAttachment {
+  id: string;
+  fileName: string;
+  kind: PartAttachmentKind;
+  mimeType: string;
+  sizeBytes: number;
+  /** Base64 or UTF-8 text payload (up to 48 KB stored inline in project XML) */
+  encoding: 'base64' | 'utf8';
+  data: string;
+  /** 16-bit programmer checksum (SUM16, e.g. "0x4A9C") */
+  checksum16: string;
+  /** 32-bit CRC32 hex string (e.g. "0x8F12A304") */
+  crc32: string;
+  /** Optional target device or memory address note (e.g. "27C256 @ 0x8000-0xFFFF" or "GAL16V8D") */
+  targetNote?: string;
+  updatedAt: string;
+}
+
 export interface EaglePart {
   name: string; // e.g. R1, U1, C3
   library: string;
   deviceset: string;
   device: string; // package name
   value: string;
+  /** Attached binary ROM images (.bin/.hex), GAL/PLD definitions (.jed/.pld), or notes */
+  attachments?: EaglePartAttachment[];
 }
 
 export interface EagleInstance {
@@ -388,6 +413,75 @@ export interface EagleRouteConfig {
   skipPolygonNets?: boolean;
   respectBoardOutline?: boolean;
   optimizeTraces?: boolean;
+  traceStyle?: AutorouterTraceStyle;
+  handDrawnCurvature?: number; // 0.2..1.0 organic rounding / bowing intensity
+}
+
+export type UnroutedRootCause =
+  | 'pin_pitch_clearance'
+  | 'layer_locked'
+  | 'max_vias_zero'
+  | 'restrict_keepout'
+  | 'dense_pin_escape'
+  | 'routing_grid_coarse'
+  | 'board_outline_oob'
+  | 'congested_channel';
+
+export interface AutorouterUnroutedDiagnostic {
+  signal: string;
+  netClassId: number;
+  netClassName: string;
+  fromPin: string;
+  toPin: string;
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  lengthMm: number;
+  causeCode: UnroutedRootCause;
+  causeTitle: string;
+  causeDetail: string;
+  suggestedFix: string;
+  blockerSignals: string[];
+}
+
+export type AutorouterQuickFixAction =
+  | 'reduce_grid'
+  | 'reduce_clearance'
+  | 'reduce_trace_width'
+  | 'enable_ultra_effort'
+  | 'unlock_signal_layers'
+  | 'add_inner_layers'
+  | 'enable_ripup_all';
+
+export interface AutorouterRecommendation {
+  id: string;
+  priority: 'high' | 'medium' | 'low';
+  title: string;
+  description: string;
+  impactLabel: string;
+  action?: AutorouterQuickFixAction;
+  actionPayload?: {
+    routingGridMm?: number;
+    clearanceMm?: number;
+    traceWidthMm?: number;
+    viaDrillMm?: number;
+    viaDiameterMm?: number;
+    effort?: AutorouterEffort;
+    activeCopperLayers?: number[];
+    ripupExisting?: boolean;
+  };
+}
+
+export interface AutorouterDiagnosticReport {
+  generatedAt: string;
+  preFlightConflicts: RuleViolation[];
+  postRouteCopperViolations: RuleViolation[];
+  drcSanitizedCount: number;
+  drcNeckdownCount: number;
+  unroutedDiagnostics: AutorouterUnroutedDiagnostic[];
+  recommendations: AutorouterRecommendation[];
+  summaryText: string;
 }
 
 export interface AutorouterVariantResult {
@@ -405,7 +499,10 @@ export interface AutorouterVariantResult {
   ripupIterations: number;
   elapsedMs: number;
   status: 'queued' | 'running' | 'done' | 'stopped';
+  phaseLabel?: string;
   project?: EagleProject;
+  drcCopperViolations?: number;
+  report?: AutorouterDiagnosticReport;
 }
 
 export interface EaglePolygonConfig {
@@ -436,19 +533,49 @@ export interface EagleAirwire {
   y2: number;
 }
 
+export interface EagleClearanceMatrix {
+  wireWireMm: number;       // mdWireWire — vodič ↔ vodič
+  wirePadMm: number;        // mdWirePad — vodič ↔ THT pad
+  wireViaMm: number;        // mdWireVia — vodič ↔ prokov (via)
+  padPadMm: number;         // mdPadPad — THT pad ↔ THT pad
+  padViaMm: number;         // mdPadVia — THT pad ↔ prokov (via)
+  viaViaMm: number;         // mdViaVia — prokov ↔ prokov (různé signály)
+  smdWireMm: number;        // SMD pad ↔ vodič (v EAGLE mdWirePad / SMD)
+  smdPadMm: number;         // mdSmdPad — SMD pad ↔ THT pad
+  smdViaMm: number;         // mdSmdVia — SMD pad ↔ prokov (via)
+  smdSmdMm: number;         // mdSmdSmd — SMD pad ↔ SMD pad
+  drillClearanceMm: number; // mdDrill — měď ↔ vrtaný otvor (hole)
+  sameSignalViaViaMm: number; // mdViaViaSameLayer — stejný signál via ↔ via
+}
+
 export interface EagleDrcSettings {
   minClearanceMm: number;
   minTraceWidthMm: number;
   minDrillMm: number;
   boardEdgeClearanceMm: number;
+  annularRingMm?: number;
+  layerSetup?: string;
+  druName?: string;
+  druDescription?: string;
+  clearanceMatrix?: Partial<EagleClearanceMatrix>;
 }
 
 export type AllowedRoutingLayer = 'both' | 'top' | 'bottom';
 
+export type NetClassType =
+  | 'standard'
+  | 'power'
+  | 'high-speed'
+  | 'rf-microstrip'
+  | 'rf-cpwg'
+  | 'analog-sensitive'
+  | 'analog-power';
+
 export interface EagleNetClass {
   id: number; // 0 = default, 1 = power, 2 = highspeed, etc. (matches EAGLE <class number="...">)
   name: string;
-  widthMm: number; // Trace width in mm (e.g. 0.50 mm for VBUS_5V / Power)
+  classType?: NetClassType; // Semantic class specialization (RF Microstrip, CPWG, Analog Low-Noise, etc.)
+  widthMm: number; // Trace width in mm (e.g. 0.50 mm for VBUS_5V / Power, 0.36 mm for 50Ω RF)
   clearanceMm: number; // Copper clearance in mm
   viaDrillMm: number; // Minimum via drill diameter in mm
   viaDiameterMm: number; // Minimum via outer diameter in mm
@@ -457,11 +584,34 @@ export interface EagleNetClass {
   noRightAngles: boolean; // Forbid sharp 90° bends (enforce 45° / 135° chamfered corners)
   highSpeed?: boolean; // Prioritize short clean paths & length matching
   lengthToleranceMm?: number; // Allowed length mismatch in mm for high-speed group
+  // --- RF Controlled Impedance & Waveguide Parameters ---
+  targetImpedanceOhm?: number; // Target characteristic impedance Z0 (e.g. 50 Ω or 75 Ω)
+  substrateEr?: number; // Dielectric constant εr (FR4 ≈ 4.4, Rogers RO4350B ≈ 3.48, Isola ≈ 3.8)
+  substrateHeightMm?: number; // Dielectric height H to reference plane in mm (e.g. 0.20 mm 4L or 1.6 mm 2L)
+  copperThicknessMm?: number; // Copper foil thickness t in mm (1 oz = 0.035 mm, 2 oz = 0.070 mm)
+  coplanarGapMm?: number; // CPWG gap from RF signal edge to coplanar ground in mm
+  maxVias?: number; // Maximum allowed vias on signal (0 = strictly single-layer planar RF / Hi-Z)
+  rfKeepoutClearanceMm?: number; // Extra clearance from foreign non-GND signals (e.g. 3W rule)
+  referenceLayer?: number; // Expected continuous GND/AGND reference plane layer (1..16)
+  viaFenceEnabled?: boolean; // AutoRouter places flanking GND stitching vias along RF trace
+  viaFencePitchMm?: number; // Spacing between adjacent stitching vias along trace (mm)
+  viaFenceOffsetMm?: number; // Perpendicular distance from trace edge to via center (mm)
+  viaFenceNet?: string; // Net name assigned to RF stitching vias (default 'GND')
+  // --- Analog Low-Noise / Hi-Z / Audio & Star-Ground Parameters ---
+  guardTraceEnabled?: boolean; // AutoRouter wraps sensitive analog trace with flanking AGND/GND guard tracks
+  guardTraceNet?: string; // Net name for guard traces (e.g. 'AGND' or 'GND')
+  guardTraceGapMm?: number; // Edge-to-edge gap between sensitive trace and guard track (mm)
+  guardTraceWidthMm?: number; // Width of generated guard track (mm)
+  analogIsolationMm?: number; // Minimum isolation from noisy/digital/power signals (mm)
+  maxLengthMm?: number; // Maximum allowed total copper length (mm) for Hi-Z / feedback / XTAL nets
+  starGround?: boolean; // Prefer direct low-impedance star-point routing
+  currentCapacityA?: number; // Continuous current rating (A) for IPC-2221 trace width & DRC validation
 }
 
 export interface EagleNetRuleOverride {
   signalName: string;
   netClassId?: number; // Assigned class id (overrides schematic netClass)
+  classType?: NetClassType;
   widthMm?: number; // Exact trace width override (e.g. VBUS_5V = 0.50 mm)
   clearanceMm?: number;
   viaDrillMm?: number;
@@ -473,6 +623,16 @@ export interface EagleNetRuleOverride {
   lengthGroup?: string; // e.g. 'SPI_BUS', 'DATA_BUS', 'DDR' — match all nets in same group
   targetLengthMm?: number; // Optional explicit target length in mm
   lengthToleranceMm?: number; // Allowed ±tolerance in mm (default 0.5 mm)
+  targetImpedanceOhm?: number;
+  maxVias?: number;
+  rfKeepoutClearanceMm?: number;
+  referenceLayer?: number;
+  viaFenceEnabled?: boolean;
+  guardTraceEnabled?: boolean;
+  analogIsolationMm?: number;
+  maxLengthMm?: number;
+  starGround?: boolean;
+  currentCapacityA?: number;
 }
 
 export interface EagleDifferentialPair {
@@ -494,8 +654,10 @@ export interface ResolvedSignalRules {
   signalName: string;
   netClassId: number;
   netClassName: string;
+  classType: NetClassType;
   widthMm: number;
   clearanceMm: number;
+  effectiveClearanceMm: number; // max(clearanceMm, rfKeepoutClearanceMm, analogIsolationMm)
   viaDrillMm: number;
   viaDiameterMm: number;
   allowedLayers: AllowedRoutingLayer;
@@ -508,6 +670,27 @@ export interface ResolvedSignalRules {
   diffPair?: EagleDifferentialPair;
   diffPairRole?: 'pos' | 'neg';
   hasOverride: boolean;
+  // RF & Analog resolved parameters
+  targetImpedanceOhm?: number;
+  substrateEr?: number;
+  substrateHeightMm?: number;
+  copperThicknessMm?: number;
+  coplanarGapMm?: number;
+  maxVias?: number;
+  rfKeepoutClearanceMm?: number;
+  referenceLayer?: number;
+  viaFenceEnabled: boolean;
+  viaFencePitchMm: number;
+  viaFenceOffsetMm: number;
+  viaFenceNet: string;
+  guardTraceEnabled: boolean;
+  guardTraceNet: string;
+  guardTraceGapMm: number;
+  guardTraceWidthMm: number;
+  analogIsolationMm?: number;
+  maxLengthMm?: number;
+  starGround: boolean;
+  currentCapacityA?: number;
 }
 
 export interface EagleBoard {
@@ -530,9 +713,16 @@ export interface EagleProject {
   name: string;
   description: string;
   eagleVersion: string;
+  /**
+   * True (or undefined) = standard EAGLE paired project (.sch + .brd locked via Forward/Back Annotation).
+   * False = standalone Board-only project (.brd without .sch, allowing direct component/signal authoring on PCB).
+   */
+  hasSchematic?: boolean;
   schematic: EagleSchematic;
   board: EagleBoard;
   netClasses?: EagleNetClass[];
+  /** Symmetric CLASS × CLASS minimum clearance matrix in mm, keyed by `${minId}:${maxId}` */
+  classClearanceMatrix?: Record<string, number>;
   netRuleOverrides?: Record<string, EagleNetRuleOverride>;
   diffPairs?: EagleDifferentialPair[];
   gitRepo?: string;

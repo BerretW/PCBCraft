@@ -320,8 +320,13 @@ export const GitSyncModal: React.FC<GitSyncModalProps> = ({
 
     if (includeCurrentProject) {
       const slug = project.name.replace(/[^a-zA-Z0-9._\-]/g, '_') || 'project';
+      if (project.hasSchematic !== false) {
+        filesToPush.push({
+          path: joinPath(`projects/${slug}/${slug}.sch`),
+          content: serializeSchematicToXml(project, libraries),
+        });
+      }
       filesToPush.push(
-        { path: joinPath(`projects/${slug}/${slug}.sch`), content: serializeSchematicToXml(project, libraries) },
         { path: joinPath(`projects/${slug}/${slug}.brd`), content: serializeBoardToXml(project, libraries) },
         { path: joinPath(`projects/${slug}/eagle.epf`), content: serializeProjectEpf(project) }
       );

@@ -317,7 +317,12 @@ export const VariantBoardPreview: React.FC<VariantBoardPreviewProps> = ({
             const pt = transformPoint(pad.x, pad.y, el.x, el.y, el.rot, el.mirrored);
             const sx = toSx(pt.x);
             const sy = toSy(pt.y);
-            const rOuter = Math.max(2, (pad.diameter / 2) * camera.scale);
+            const restringDia = pad.drill + 2 * Math.max(0.254, Math.min(0.508, pad.drill * 0.25));
+            const effPadDia =
+              Math.abs(pad.diameter - pad.drill * 1.8) < 0.03 || pad.diameter > pad.drill + 0.62
+                ? restringDia
+                : pad.diameter;
+            const rOuter = Math.max(2, (effPadDia / 2) * camera.scale);
             const rInner = Math.max(0.8, (pad.drill / 2) * camera.scale);
             ctx.fillStyle = '#22C55E';
             ctx.beginPath();
@@ -353,37 +358,45 @@ export const VariantBoardPreview: React.FC<VariantBoardPreviewProps> = ({
 
         for (const wire of sig.wires) {
           if (wire.layer !== layerNum) continue;
-          const x1 = toSx(wire.x1);
-          const y1 = toSy(wire.y1);
-          const x2 = toSx(wire.x2);
-          const y2 = toSy(wire.y2);
           const strokeW = Math.max(1.2, (wire.width || 0.254) * camera.scale);
+          const hasArc = Boolean(wire.curve && Math.abs(wire.curve) > 0.1);
+          const arcPts = hasArc
+            ? computeEagleArcPoints(wire.x1, wire.y1, wire.x2, wire.y2, wire.curve, 14)
+            : null;
+
+          const strokeTracePath = () => {
+            ctx.beginPath();
+            if (arcPts && arcPts.length >= 2) {
+              ctx.moveTo(toSx(arcPts[0].x), toSy(arcPts[0].y));
+              for (let k = 1; k < arcPts.length; k++) {
+                ctx.lineTo(toSx(arcPts[k].x), toSy(arcPts[k].y));
+              }
+            } else {
+              ctx.moveTo(toSx(wire.x1), toSy(wire.y1));
+              ctx.lineTo(toSx(wire.x2), toSy(wire.y2));
+            }
+            ctx.stroke();
+          };
 
           if (isHoveredSig) {
             ctx.strokeStyle = 'rgba(255, 255, 255, 0.55)';
             ctx.lineWidth = strokeW + 3.5;
             ctx.lineCap = 'round';
-            ctx.beginPath();
-            ctx.moveTo(x1, y1);
-            ctx.lineTo(x2, y2);
-            ctx.stroke();
+            ctx.lineJoin = 'round';
+            strokeTracePath();
           } else if (highlightSpecial && isHs) {
             ctx.strokeStyle = isDiff ? 'rgba(56, 189, 248, 0.38)' : 'rgba(251, 191, 36, 0.28)';
             ctx.lineWidth = strokeW + 2.4;
             ctx.lineCap = 'round';
-            ctx.beginPath();
-            ctx.moveTo(x1, y1);
-            ctx.lineTo(x2, y2);
-            ctx.stroke();
+            ctx.lineJoin = 'round';
+            strokeTracePath();
           }
 
           ctx.strokeStyle = isHoveredSig ? '#FDE047' : traceColor;
           ctx.lineWidth = strokeW;
           ctx.lineCap = 'round';
-          ctx.beginPath();
-          ctx.moveTo(x1, y1);
-          ctx.lineTo(x2, y2);
-          ctx.stroke();
+          ctx.lineJoin = 'round';
+          strokeTracePath();
         }
       }
     };
@@ -625,7 +638,16 @@ export const VariantBoardPreview: React.FC<VariantBoardPreviewProps> = ({
       for (const wire of sig.wires) {
         if (wire.layer < 1 || wire.layer > 16) continue;
         if (layerFilter !== 'all' && wire.layer !== layerFilter) continue;
-        const d = pointToSegDist(wx, wy, wire.x1, wire.y1, wire.x2, wire.y2);
+        let d = Infinity;
+        if (wire.curve && Math.abs(wire.curve) > 0.1) {
+          const pts = computeEagleArcPoints(wire.x1, wire.y1, wire.x2, wire.y2, wire.curve, 10);
+          for (let k = 0; k < pts.length - 1; k++) {
+            const sd = pointToSegDist(wx, wy, pts[k].x, pts[k].y, pts[k + 1].x, pts[k + 1].y);
+            if (sd < d) d = sd;
+          }
+        } else {
+          d = pointToSegDist(wx, wy, wire.x1, wire.y1, wire.x2, wire.y2);
+        }
         if (d < bestDist) {
           bestDist = d;
           best = {
@@ -864,20 +886,26 @@ export const VariantBoardPreview: React.FC<VariantBoardPreviewProps> = ({
         </div>
 
         <div className="flex items-center gap-1.5">
-          {drcViolations.length === 0 ? (
-            <span className="inline-flex items-center gap-1 text-emerald-400">
-              <CheckCircle2 className="w-3.5 h-3.5" />
-              DRC OK (0 chyb)
-            </span>
-          ) : (
-            <span
-              className="inline-flex items-center gap-1 text-amber-300"
-              title={drcViolations.slice(0, 5).map((v) => v.message).join('\n')}
-            >
-              <AlertTriangle className="w-3.5 h-3.5" />
-              DRC: {drcViolations.length} nálezů
-            </span>
-          )}
+          {(() => {
+            const copperViolations = drcViolations.filter((v) => v.code !== 'DRC-AIRWIRE');
+            return copperViolations.length === 0 ? (
+              <span
+                className="inline-flex items-center gap-1 text-emerald-400"
+                title="100% shoda s DRC pravidly rozestupů, šířek, vrtání a zakázaných zón"
+              >
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                DRC mědi: 0 kolizí (100% OK)
+              </span>
+            ) : (
+              <span
+                className="inline-flex items-center gap-1 text-amber-300"
+                title={copperViolations.slice(0, 6).map((v) => v.message).join('\n')}
+              >
+                <AlertTriangle className="w-3.5 h-3.5" />
+                DRC mědi: {copperViolations.length} nálezů
+              </span>
+            );
+          })()}
         </div>
       </div>
     </div>

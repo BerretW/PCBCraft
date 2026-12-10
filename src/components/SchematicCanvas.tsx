@@ -61,6 +61,7 @@ import {
   segmentIntersectsRect,
   snapToGrid,
   transformPoint,
+  type SchematicExtraGroupMoves,
 } from '../engine/eagleCadOps';
 import { resolveSignalRules } from '../engine/netRules';
 import { estimateRichTextHitBoxMm, renderRichTextCanvas } from '../engine/richTextRender';
@@ -102,17 +103,27 @@ interface SchematicCanvasProps {
     value: string;
   } | null;
   onInvokePart?: (partName: string) => void;
+  onOpenPartAttachments?: (partName: string) => void;
   onPlaceInvokedGate?: (partName: string, gateName: string, x: number, y: number, rot: number) => void;
   onCancelInvokeGate?: () => void;
   onQuickAddSupply: (supplyName: '+3V3' | '+5V' | 'GND') => void;
   onMoveInstancesAndWiresGroup: (
     partMoves: { partName: string; gate?: string; dx: number; dy: number }[],
-    wireMoves: { netName: string; wireId: string; dx: number; dy: number }[]
+    wireMoves: { netName: string; wireId: string; dx: number; dy: number }[],
+    extraMoves?: SchematicExtraGroupMoves
   ) => void;
   onRotateInstance: (partName: string) => void;
   onMirrorInstance: (partName: string) => void;
   onDeletePart: (partName: string) => void;
-  onDeleteSelectionGroup: (partNames: string[], wires: SelectedSchematicWire[]) => void;
+  onDeleteSelectionGroup: (
+    partNames: string[],
+    wires: SelectedSchematicWire[],
+    extraDeletes?: {
+      plainTexts?: string[];
+      plainWires?: string[];
+      netLabels?: { netName: string; segIdx: number; labelIdx: number }[];
+    }
+  ) => void;
   onCopyPart: (partName: string) => void;
   onRenamePartPrompt: (partName: string) => void;
   onEditValuePrompt: (partName: string) => void;
@@ -218,6 +229,7 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
   onCancelPendingPart,
   pendingInvokeGate,
   onInvokePart,
+  onOpenPartAttachments,
   onPlaceInvokedGate,
   onCancelInvokeGate,
   onQuickAddSupply,
@@ -285,6 +297,8 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
   const [draggingWires, setDraggingWires] = useState<SelectedSchematicWire[]>([]);
   const [draggingPlainTextId, setDraggingPlainTextId] = useState<string | null>(null);
   const [draggingNetLabel, setDraggingNetLabel] = useState<{ netName: string; segIdx: number; labelIdx: number } | null>(null);
+  const [selectedPlainTextId, setSelectedPlainTextId] = useState<string | null>(null);
+  const [selectedNetLabel, setSelectedNetLabel] = useState<{ netName: string; segIdx: number; labelIdx: number } | null>(null);
   const [dragOriginWorld, setDragOriginWorld] = useState<{ x: number; y: number } | null>(null);
   const [dragDelta, setDragDelta] = useState<{ dx: number; dy: number }>({ dx: 0, dy: 0 });
   const [hoveredAnchor, setHoveredAnchor] = useState<{
@@ -295,9 +309,20 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
   } | null>(null);
   const [hoverCard, setHoverCard] = useState<HoverCardInfo | null>(null);
 
-  // Group selection (supports BOTH gate instances AND net wires!)
+  // Group selection (supports gate instances, net wires, plain texts, plain wires, and net labels!)
   const [groupedInstances, setGroupedInstances] = useState<{ partName: string; gate: string }[]>([]);
   const [groupedWires, setGroupedWires] = useState<SelectedSchematicWire[]>([]);
+  const [groupedExtra, setGroupedExtra] = useState<{
+    plainTexts: string[];
+    plainWires: string[];
+    netLabels: { netName: string; segIdx: number; labelIdx: number }[];
+  }>({ plainTexts: [], plainWires: [], netLabels: [] });
+  const [draggingExtra, setDraggingExtra] = useState<{
+    plainTexts: string[];
+    plainWires: string[];
+    netLabels: { netName: string; segIdx: number; labelIdx: number }[];
+  }>({ plainTexts: [], plainWires: [], netLabels: [] });
+  const justCommittedDragRef = useRef(false);
   const [groupBoxStart, setGroupBoxStart] = useState<{ x: number; y: number } | null>(null);
   const [groupBoxEnd, setGroupBoxEnd] = useState<{ x: number; y: number } | null>(null);
 
@@ -405,6 +430,8 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
     setHoveredAnchor(null);
     setGroupedInstances([]);
     setGroupedWires([]);
+    setGroupedExtra({ plainTexts: [], plainWires: [], netLabels: [] });
+    setDraggingExtra({ plainTexts: [], plainWires: [], netLabels: [] });
     setGroupBoxStart(null);
     setGroupBoxEnd(null);
     setZoomBoxStart(null);
@@ -412,10 +439,19 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
     setContextMenu(null);
   }, [activeSheet]);
 
+  const hasDraggingExtra =
+    draggingExtra.plainTexts.length > 0 ||
+    draggingExtra.plainWires.length > 0 ||
+    draggingExtra.netLabels.length > 0;
+  const hasGroupedExtra =
+    groupedExtra.plainTexts.length > 0 ||
+    groupedExtra.plainWires.length > 0 ||
+    groupedExtra.netLabels.length > 0;
+
   // Live continuous rubber-band schematic preview during part or wire drag (never detaches wires!)
   const liveProject = useMemo(() => {
     if (
-      (draggingInstances.length === 0 && draggingWires.length === 0) ||
+      (draggingInstances.length === 0 && draggingWires.length === 0 && !hasDraggingExtra) ||
       (Math.abs(dragDelta.dx) < 0.001 && Math.abs(dragDelta.dy) < 0.001)
     ) {
       return project;
@@ -425,9 +461,18 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
       libraries,
       draggingInstances.map((g) => ({ partName: g.partName, gate: g.gate, dx: dragDelta.dx, dy: dragDelta.dy })),
       draggingWires.map((w) => ({ netName: w.netName, wireId: w.wireId, dx: dragDelta.dx, dy: dragDelta.dy })),
-      true
+      true,
+      hasDraggingExtra
+        ? {
+            plainTexts: draggingExtra.plainTexts,
+            plainWires: draggingExtra.plainWires,
+            netLabels: draggingExtra.netLabels,
+            dx: dragDelta.dx,
+            dy: dragDelta.dy,
+          }
+        : undefined
     );
-  }, [project, libraries, draggingInstances, draggingWires, dragDelta]);
+  }, [project, libraries, draggingInstances, draggingWires, draggingExtra, hasDraggingExtra, dragDelta]);
 
   const worldToScreen = (wx: number, wy: number) => ({
     sx: camera.offsetX + wx * camera.scale,
@@ -554,20 +599,37 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
         setZoomBoxEnd(null);
         setGroupedInstances([]);
         setGroupedWires([]);
+        setGroupedExtra({ plainTexts: [], plainWires: [], netLabels: [] });
+        setDraggingExtra({ plainTexts: [], plainWires: [], netLabels: [] });
         setMeasurePts(null);
         setContextMenu(null);
+        setSelectedPlainTextId(null);
+        setSelectedNetLabel(null);
         onSelectNetWire(null);
         onCancelPendingPart();
       } else if (e.key.toLowerCase() === 'r' && pendingAddPart) {
         e.preventDefault();
         setPendingRot((r) => (r + 90) % 360);
       } else if (e.key === 'Delete' || e.key === 'Backspace') {
-        if (groupedInstances.length > 0 || groupedWires.length > 0) {
+        if (groupedInstances.length > 0 || groupedWires.length > 0 || hasGroupedExtra) {
           e.preventDefault();
           const uniquePartNames = Array.from(new Set(groupedInstances.map((g) => g.partName)));
-          onDeleteSelectionGroup(uniquePartNames, groupedWires);
+          onDeleteSelectionGroup(uniquePartNames, groupedWires, groupedExtra);
           setGroupedInstances([]);
           setGroupedWires([]);
+          setGroupedExtra({ plainTexts: [], plainWires: [], netLabels: [] });
+        } else if (selectedPlainTextId || draggingPlainTextId) {
+          e.preventDefault();
+          const targetId = selectedPlainTextId || draggingPlainTextId!;
+          onDeletePlainText?.(targetId);
+          setSelectedPlainTextId(null);
+          setDraggingPlainTextId(null);
+        } else if (selectedNetLabel || draggingNetLabel) {
+          e.preventDefault();
+          const targetLbl = (selectedNetLabel || draggingNetLabel)!;
+          onDeleteNetLabel?.(targetLbl.netName, targetLbl.segIdx, targetLbl.labelIdx);
+          setSelectedNetLabel(null);
+          setDraggingNetLabel(null);
         } else if (selectedNetWire) {
           e.preventDefault();
           onDeleteNetWire(selectedNetWire.netName, selectedNetWire.wireId);
@@ -585,9 +647,17 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
     onCancelPendingPart,
     groupedInstances,
     groupedWires,
+    groupedExtra,
+    hasGroupedExtra,
+    selectedPlainTextId,
+    draggingPlainTextId,
+    selectedNetLabel,
+    draggingNetLabel,
     selectedNetWire,
     selectedPartName,
     onDeleteSelectionGroup,
+    onDeletePlainText,
+    onDeleteNetLabel,
     onDeleteNetWire,
     onDeletePart,
     onSelectNetWire,
@@ -669,11 +739,12 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
     ctx.stroke();
 
     // 3. Sheet Frame & Plain Wires / Texts on activeSheet
-    ctx.strokeStyle = darkCanvas ? '#64748B' : '#94A3B8';
-    for (const pw of project.schematic.plainWires) {
+    for (const pw of liveProject.schematic.plainWires) {
       if ((pw.sheet || 1) !== activeSheet) continue;
+      const isGroupedPw = groupedExtra.plainWires.includes(pw.id);
+      ctx.strokeStyle = isGroupedPw ? '#0EA5E9' : darkCanvas ? '#64748B' : '#94A3B8';
       const pts = computeEagleArcPoints(pw.x1, pw.y1, pw.x2, pw.y2, pw.curve);
-      ctx.lineWidth = Math.max(1, pw.width * camera.scale);
+      ctx.lineWidth = Math.max(isGroupedPw ? 2.4 : 1, pw.width * camera.scale);
       ctx.beginPath();
       pts.forEach((pt, idx) => {
         const sp = worldToScreen(pt.x, pt.y);
@@ -725,9 +796,11 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
       ctx.restore();
     };
 
-    for (const pt of project.schematic.plainTexts) {
+    for (const pt of liveProject.schematic.plainTexts) {
       if ((pt.sheet || 1) !== activeSheet) continue;
       const isDraggingText = draggingPlainTextId === pt.id;
+      const isSelectedText = selectedPlainTextId === pt.id;
+      const isGroupedText = groupedExtra.plainTexts.includes(pt.id);
       const wx = pt.x + (isDraggingText ? dragDelta.dx : 0);
       const wy = pt.y + (isDraggingText ? dragDelta.dy : 0);
       const p = worldToScreen(wx, wy);
@@ -735,7 +808,7 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
         ctx,
         {
           ...pt,
-          color: isDraggingText ? '#2563EB' : pt.color,
+          color: isDraggingText || isSelectedText ? '#2563EB' : isGroupedText ? '#0EA5E9' : pt.color,
         },
         p.sx,
         p.sy,
@@ -748,8 +821,8 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
         }
       );
       const isHov = hoveredAnchor?.kind === 'text' && Math.hypot(hoveredAnchor.x - wx, hoveredAnchor.y - wy) < 0.15;
-      drawAnchorHandle(p.sx, p.sy, isDraggingText ? '#2563EB' : '#F59E0B', {
-        selected: isDraggingText,
+      drawAnchorHandle(p.sx, p.sy, isDraggingText || isSelectedText ? '#2563EB' : isGroupedText ? '#0EA5E9' : '#F59E0B', {
+        selected: isDraggingText || isSelectedText || isGroupedText,
         hovered: isHov,
         size: 5,
       });
@@ -827,9 +900,47 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
             draggingNetLabel?.netName === net.name &&
             draggingNetLabel.segIdx === segIdx &&
             draggingNetLabel.labelIdx === lblIdx;
+          const isSelectedLbl =
+            selectedNetLabel?.netName === net.name &&
+            selectedNetLabel.segIdx === segIdx &&
+            selectedNetLabel.labelIdx === lblIdx;
+          const isGroupedLbl = groupedExtra.netLabels.some(
+            (nl) => nl.netName === net.name && nl.segIdx === segIdx && nl.labelIdx === lblIdx
+          );
           const lwx = lbl.x + (isDraggingLbl ? dragDelta.dx : 0);
           const lwy = lbl.y + (isDraggingLbl ? dragDelta.dy : 0);
           const lp = worldToScreen(lwx, lwy);
+
+          // Draw dashed leader line connecting dragged/selected net label to the nearest point on its net segment
+          if ((isDraggingLbl || isSelectedLbl) && seg.wires.length > 0) {
+            let bestWirePt: { x: number; y: number; dist: number } | null = null;
+            for (const nw of seg.wires) {
+              const dx = nw.x2 - nw.x1;
+              const dy = nw.y2 - nw.y1;
+              const lenSq = dx * dx + dy * dy || 1;
+              const t = Math.max(0, Math.min(1, ((lwx - nw.x1) * dx + (lwy - nw.y1) * dy) / lenSq));
+              const px = nw.x1 + t * dx;
+              const py = nw.y1 + t * dy;
+              const d = Math.hypot(lwx - px, lwy - py);
+              if (!bestWirePt || d < bestWirePt.dist) {
+                bestWirePt = { x: px, y: py, dist: d };
+              }
+            }
+            if (bestWirePt) {
+              const wp = worldToScreen(bestWirePt.x, bestWirePt.y);
+              ctx.save();
+              ctx.strokeStyle = '#F59E0B';
+              ctx.lineWidth = 1.4;
+              ctx.setLineDash([4, 3]);
+              ctx.beginPath();
+              ctx.moveTo(lp.sx, lp.sy);
+              ctx.lineTo(wp.sx, wp.sy);
+              ctx.stroke();
+              ctx.setLineDash([]);
+              ctx.restore();
+            }
+          }
+
           const fontSize = Math.max(8, lbl.size * camera.scale * 0.82);
           const hasCrossSheet = otherSheetsForNet.length > 0;
           const displayLabel = hasCrossSheet
@@ -844,18 +955,26 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
           const textWidth = ctx.measureText(displayLabel).width;
           if (lbl.xref || hasCrossSheet) {
             ctx.fillStyle = darkCanvas ? 'rgba(30,41,59,0.94)' : 'rgba(255,255,255,0.94)';
-            ctx.strokeStyle = isDraggingLbl ? '#2563EB' : baseNetColor;
-            ctx.lineWidth = isDraggingLbl ? 1.8 : 1.2;
+            ctx.strokeStyle = isDraggingLbl || isSelectedLbl ? '#2563EB' : isGroupedLbl ? '#0EA5E9' : baseNetColor;
+            ctx.lineWidth = isDraggingLbl || isSelectedLbl || isGroupedLbl ? 1.8 : 1.2;
             ctx.fillRect(-3, -fontSize, textWidth + 8, fontSize + 4);
             ctx.strokeRect(-3, -fontSize, textWidth + 8, fontSize + 4);
           }
-          ctx.fillStyle = isDraggingLbl ? '#2563EB' : isHighlighted ? '#F59E0B' : darkCanvas ? '#CBD5E1' : '#1E293B';
+          ctx.fillStyle = isDraggingLbl || isSelectedLbl
+            ? '#2563EB'
+            : isGroupedLbl
+            ? '#0EA5E9'
+            : isHighlighted
+            ? '#F59E0B'
+            : darkCanvas
+            ? '#CBD5E1'
+            : '#1E293B';
           ctx.fillText(displayLabel, 1, 0);
           ctx.restore();
           const isHovLbl =
             hoveredAnchor?.kind === 'label' && Math.hypot(hoveredAnchor.x - lwx, hoveredAnchor.y - lwy) < 0.15;
-          drawAnchorHandle(lp.sx, lp.sy, isDraggingLbl ? '#2563EB' : '#10B981', {
-            selected: isDraggingLbl,
+          drawAnchorHandle(lp.sx, lp.sy, isDraggingLbl || isSelectedLbl ? '#2563EB' : isGroupedLbl ? '#0EA5E9' : '#10B981', {
+            selected: isDraggingLbl || isSelectedLbl || isGroupedLbl,
             hovered: isHovLbl,
             size: 4.8,
           });
@@ -982,7 +1101,10 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
 
         const displayPartName = isMultiGate && gateName ? `${partName}${gateName}` : partName;
         for (const t of sym.texts) {
-          const label = t.value === '>NAME' ? displayPartName : t.value === '>VALUE' ? partValue : t.value;
+          const upperT = (t.value || '').trim().toUpperCase();
+          const isNamePl = upperT === '>NAME';
+          const isValuePl = upperT === '>VALUE';
+          const label = isNamePl ? displayPartName : isValuePl ? partValue : t.value;
           if (!label) continue;
           const tw = transformPoint(t.x, t.y, wx, wy, rot, mirrored);
           const st = worldToScreen(tw.x, tw.y);
@@ -992,7 +1114,7 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
           if (textAngle > 90 && textAngle <= 270) textAngle -= 180;
           if (Math.abs(textAngle) > 0.1) ctx.rotate((-textAngle * Math.PI) / 180);
           ctx.fillStyle =
-            t.value === '>NAME'
+            isNamePl
               ? isSelected || isGrouped
                 ? '#2563EB'
                 : darkCanvas
@@ -1002,7 +1124,7 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
               ? '#94A3B8'
               : '#475569';
           const textPx = Math.max(5.5, Math.min(300, t.size * camera.scale * 0.85));
-          ctx.font = `${t.value === '>NAME' ? '600' : '400'} ${textPx}px "IBM Plex Mono", monospace`;
+          ctx.font = `${isNamePl ? '600' : '400'} ${textPx}px "IBM Plex Mono", monospace`;
           ctx.fillText(label, 0, 0);
           ctx.restore();
           if (camera.scale >= 3.2) {
@@ -1039,6 +1161,34 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
         ctx.setLineDash([3, 3]);
         ctx.strokeRect(orig.sx - 16, orig.sy - 16, 32, 32);
         ctx.setLineDash([]);
+      }
+
+      // Draw attached ROM/GAL file badge if component has attachments
+      const partAtts = liveProject.schematic.parts.find((p) => p.name === partName)?.attachments;
+      if (partAtts && partAtts.length > 0 && camera.scale >= 2.2) {
+        const firstAtt = partAtts[0];
+        const tag =
+          firstAtt.kind === 'rom_bin'
+            ? 'BIN'
+            : firstAtt.kind === 'gal_jed'
+            ? 'JED'
+            : firstAtt.kind === 'pld_logic'
+            ? 'PLD'
+            : firstAtt.kind === 'firmware_hex'
+            ? 'HEX'
+            : 'FILE';
+        const badgeText = `${tag}: ${firstAtt.fileName}`;
+        ctx.font = '600 9.5px "IBM Plex Mono", monospace';
+        const tw = ctx.measureText(badgeText).width;
+        const bx = orig.sx + 8;
+        const by = orig.sy - 18;
+        ctx.fillStyle = 'rgba(245, 158, 11, 0.22)';
+        ctx.strokeStyle = 'rgba(245, 158, 11, 0.75)';
+        ctx.lineWidth = 1;
+        ctx.fillRect(bx, by - 10, tw + 8, 13);
+        ctx.strokeRect(bx, by - 10, tw + 8, 13);
+        ctx.fillStyle = '#FCD34D';
+        ctx.fillText(badgeText, bx + 4, by);
       }
 
       ctx.restore();
@@ -1423,9 +1573,20 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
         if ((seg.sheet || 1) !== activeSheet) continue;
         for (let labelIdx = 0; labelIdx < seg.labels.length; labelIdx++) {
           const lbl = seg.labels[labelIdx];
-          const d = Math.hypot(lbl.x - wx, lbl.y - wy);
-          if (d < tol && (!best || d < best.dist)) {
-            best = { netName: net.name, segIdx, labelIdx, x: lbl.x, y: lbl.y, dist: d };
+          const dOrigin = Math.hypot(lbl.x - wx, lbl.y - wy);
+          const size = lbl.size || 1.524;
+          const textW = Math.max(size * 1.4, net.name.length * size * 0.65);
+          let angleDeg = ((lbl.rot || 0) % 360 + 360) % 360;
+          if (angleDeg > 90 && angleDeg <= 270) angleDeg -= 180;
+          const rad = -(angleDeg * Math.PI) / 180;
+          const dx = wx - lbl.x;
+          const dy = wy - lbl.y;
+          const lx = dx * Math.cos(rad) - dy * Math.sin(rad);
+          const ly = dx * Math.sin(rad) + dy * Math.cos(rad);
+          const insideBox = lx >= -0.6 && lx <= textW + 0.6 && ly >= -0.6 && ly <= size * 1.2 + 0.6;
+          const effDist = dOrigin < tol ? dOrigin : insideBox ? Math.min(dOrigin, tol * 0.85) : Infinity;
+          if (effDist < tol && (!best || effDist < best.dist)) {
+            best = { netName: net.name, segIdx, labelIdx, x: lbl.x, y: lbl.y, dist: effDist };
           }
         }
       }
@@ -1631,6 +1792,28 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
           if ((partGateCountMap.get(partObj.name) || 1) > 1) {
             tags.push({ text: `Gate ${instObj.gate}`, tone: 'amber' });
           }
+          if (partObj.attachments && partObj.attachments.length > 0) {
+            tags.push({
+              text: `Soubor: ${partObj.attachments[0].fileName}`,
+              tone: 'amber',
+            });
+          }
+          const rows = [
+            { label: 'Hodnota (VALUE)', value: partObj.value || '—', accent: true },
+            { label: 'Zařízení / Pouzdro', value: `${partObj.deviceset} (${partObj.device || '—'})` },
+            { label: 'Knihovna', value: `${partObj.library}.lbr` },
+            { label: 'Pozice', value: `X ${instObj.x.toFixed(2)}, Y ${instObj.y.toFixed(2)} mm` },
+            { label: `Piny (${pinCount})`, value: netSummary },
+          ];
+          if (partObj.attachments && partObj.attachments.length > 0) {
+            for (const att of partObj.attachments) {
+              rows.push({
+                label: `ROM/GAL (${att.checksum16})`,
+                value: `${att.fileName}${att.targetNote ? ` · ${att.targetNote}` : ''}`,
+                accent: true,
+              });
+            }
+          }
           nextCard = {
             sx,
             sy,
@@ -1639,14 +1822,8 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
             title: partObj.name,
             subtitle: partObj.value || partObj.deviceset,
             tags,
-            rows: [
-              { label: 'Hodnota (VALUE)', value: partObj.value || '—', accent: true },
-              { label: 'Zařízení / Pouzdro', value: `${partObj.deviceset} (${partObj.device || '—'})` },
-              { label: 'Knihovna', value: `${partObj.library}.lbr` },
-              { label: 'Pozice', value: `X ${instObj.x.toFixed(2)}, Y ${instObj.y.toFixed(2)} mm` },
-              { label: `Piny (${pinCount})`, value: netSummary },
-            ],
-            footerHint: 'Klik = Inspector · Pravý klik = Name / Value / Rotate / Mirror',
+            rows,
+            footerHint: 'Klik = Inspector · Pravý klik = Soubory (.bin/.jed) / Name / Value / Rotate',
           };
         }
       }
@@ -1772,7 +1949,13 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
     }
 
     if (activeTool === 'move') {
-      if (draggingPlainTextId || draggingNetLabel || draggingInstances.length > 0 || draggingWires.length > 0) {
+      if (
+        draggingPlainTextId ||
+        draggingNetLabel ||
+        draggingInstances.length > 0 ||
+        draggingWires.length > 0 ||
+        hasDraggingExtra
+      ) {
         if (Math.abs(dragDelta.dx) > 0.001 || Math.abs(dragDelta.dy) > 0.001) {
           if (draggingPlainTextId) {
             onMovePlainText?.(draggingPlainTextId, dragDelta.dx, dragDelta.dy);
@@ -1787,31 +1970,71 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
           } else {
             onMoveInstancesAndWiresGroup(
               draggingInstances.map((g) => ({ partName: g.partName, gate: g.gate, dx: dragDelta.dx, dy: dragDelta.dy })),
-              draggingWires.map((w) => ({ netName: w.netName, wireId: w.wireId, dx: dragDelta.dx, dy: dragDelta.dy }))
+              draggingWires.map((w) => ({ netName: w.netName, wireId: w.wireId, dx: dragDelta.dx, dy: dragDelta.dy })),
+              hasDraggingExtra
+                ? {
+                    plainTexts: draggingExtra.plainTexts,
+                    plainWires: draggingExtra.plainWires,
+                    netLabels: draggingExtra.netLabels,
+                    dx: dragDelta.dx,
+                    dy: dragDelta.dy,
+                  }
+                : undefined
             );
           }
         }
+        justCommittedDragRef.current = true;
         setDraggingPlainTextId(null);
         setDraggingNetLabel(null);
         setDraggingInstances([]);
         setDraggingWires([]);
+        setDraggingExtra({ plainTexts: [], plainWires: [], netLabels: [] });
         setDragOriginWorld(null);
         setDragDelta({ dx: 0, dy: 0 });
       } else if (hitPlainText) {
-        setDraggingPlainTextId(hitPlainText.id);
+        setSelectedPlainTextId(hitPlainText.id);
+        setSelectedNetLabel(null);
+        const inGroup = groupedExtra.plainTexts.includes(hitPlainText.id);
+        if (inGroup && (groupedInstances.length > 0 || groupedWires.length > 0 || hasGroupedExtra)) {
+          setDraggingInstances(groupedInstances);
+          setDraggingWires(groupedWires);
+          setDraggingExtra(groupedExtra);
+        } else {
+          setDraggingPlainTextId(hitPlainText.id);
+        }
         setDragOriginWorld({ x: snappedX, y: snappedY });
         setDragDelta({ dx: 0, dy: 0 });
       } else if (hitNetLabel) {
-        onSelectNet(hitNetLabel.netName);
-        setDraggingNetLabel({
+        setSelectedNetLabel({
           netName: hitNetLabel.netName,
           segIdx: hitNetLabel.segIdx,
           labelIdx: hitNetLabel.labelIdx,
         });
+        setSelectedPlainTextId(null);
+        onSelectNet(hitNetLabel.netName);
+        const inGroup = groupedExtra.netLabels.some(
+          (nl) =>
+            nl.netName === hitNetLabel.netName &&
+            nl.segIdx === hitNetLabel.segIdx &&
+            nl.labelIdx === hitNetLabel.labelIdx
+        );
+        if (inGroup && (groupedInstances.length > 0 || groupedWires.length > 0 || hasGroupedExtra)) {
+          setDraggingInstances(groupedInstances);
+          setDraggingWires(groupedWires);
+          setDraggingExtra(groupedExtra);
+        } else {
+          setDraggingNetLabel({
+            netName: hitNetLabel.netName,
+            segIdx: hitNetLabel.segIdx,
+            labelIdx: hitNetLabel.labelIdx,
+          });
+        }
         setDragOriginWorld({ x: snappedX, y: snappedY });
         setDragDelta({ dx: 0, dy: 0 });
       } else if (hitWire && (!hitInst || hitWire.dist < 1.2)) {
         // Select & drag trace/net wire (or entire group if wire is inside group)
+        setSelectedPlainTextId(null);
+        setSelectedNetLabel(null);
         onSelectNetWire({ netName: hitWire.netName, wireId: hitWire.wireId });
         onSelectNet(hitWire.netName);
         onSelectPart(null);
@@ -1819,23 +2042,36 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
         if (inGroup) {
           setDraggingInstances(groupedInstances);
           setDraggingWires(groupedWires);
+          setDraggingExtra(groupedExtra);
         } else {
           setDraggingInstances([]);
           setDraggingWires([{ netName: hitWire.netName, wireId: hitWire.wireId }]);
+          setDraggingExtra({ plainTexts: [], plainWires: [], netLabels: [] });
         }
         setDragOriginWorld({ x: snappedX, y: snappedY });
         setDragDelta({ dx: 0, dy: 0 });
       } else if (hitInst) {
+        setSelectedPlainTextId(null);
+        setSelectedNetLabel(null);
         onSelectPart(hitInst.part);
         onSelectNetWire(null);
         const inGroup = groupedInstances.some((g) => g.partName === hitInst.part && g.gate === hitInst.gate);
         if (inGroup) {
           setDraggingInstances(groupedInstances);
           setDraggingWires(groupedWires);
+          setDraggingExtra(groupedExtra);
         } else {
           setDraggingInstances([{ partName: hitInst.part, gate: hitInst.gate }]);
           setDraggingWires([]);
+          setDraggingExtra({ plainTexts: [], plainWires: [], netLabels: [] });
         }
+        setDragOriginWorld({ x: snappedX, y: snappedY });
+        setDragDelta({ dx: 0, dy: 0 });
+      } else if (hasGroupSelection) {
+        // Clicking inside or dragging an active group selection moves the entire group
+        setDraggingInstances(groupedInstances);
+        setDraggingWires(groupedWires);
+        setDraggingExtra(groupedExtra);
         setDragOriginWorld({ x: snappedX, y: snappedY });
         setDragDelta({ dx: 0, dy: 0 });
       } else {
@@ -1847,7 +2083,18 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
     }
 
     if (activeTool === 'info' || activeTool === 'show') {
+      if (hitPlainText) {
+        setSelectedPlainTextId(hitPlainText.id);
+        setSelectedNetLabel(null);
+        return;
+      }
       if (hitNetLabel) {
+        setSelectedNetLabel({
+          netName: hitNetLabel.netName,
+          segIdx: hitNetLabel.segIdx,
+          labelIdx: hitNetLabel.labelIdx,
+        });
+        setSelectedPlainTextId(null);
         onSelectNet(hitNetLabel.netName);
         onSelectPart(null);
         onSelectNetWire(null);
@@ -1859,12 +2106,14 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
         onSelectPart(null);
         setGroupedInstances([]);
         setGroupedWires([]);
+        setGroupedExtra({ plainTexts: [], plainWires: [], netLabels: [] });
       } else if (hitPart) {
         onSelectPart(hitPart);
         onSelectNetWire(null);
         onSelectNet(null);
         setGroupedInstances([]);
         setGroupedWires([]);
+        setGroupedExtra({ plainTexts: [], plainWires: [], netLabels: [] });
       } else {
         // Empty space click-drag starts AutoCAD Window/Crossing selection box
         setGroupBoxStart({ x: raw.wx, y: raw.wy });
@@ -1916,11 +2165,12 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
         if (selectedNetWire?.wireId === hitWire.wireId) onSelectNetWire(null);
       } else if (hitPart) {
         const inGroup = groupedInstances.some((g) => g.partName === hitPart);
-        if (inGroup && (groupedInstances.length > 1 || groupedWires.length > 0)) {
+        if (inGroup && (groupedInstances.length > 1 || groupedWires.length > 0 || hasGroupedExtra)) {
           const unique = Array.from(new Set(groupedInstances.map((g) => g.partName)));
-          onDeleteSelectionGroup(unique, groupedWires);
+          onDeleteSelectionGroup(unique, groupedWires, groupedExtra);
           setGroupedInstances([]);
           setGroupedWires([]);
+          setGroupedExtra({ plainTexts: [], plainWires: [], netLabels: [] });
         } else {
           onDeletePart(hitPart);
         }
@@ -2019,11 +2269,20 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
     }
   };
 
-  const handleMouseUp = () => {
+  const handleMouseUp = (e: React.MouseEvent<HTMLCanvasElement>) => {
     if (isPanning) {
       setIsPanning(false);
       panStartRef.current = null;
+      return;
     }
+    // Right mouse button release MUST NEVER interrupt or commit an active move/drag!
+    if (e.button !== 0) return;
+
+    if (justCommittedDragRef.current) {
+      justCommittedDragRef.current = false;
+      return;
+    }
+
     if (zoomBoxStart && zoomBoxEnd) {
       const el = containerRef.current;
       if (el) {
@@ -2070,6 +2329,7 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
         // Simple click on empty canvas clears selection
         setGroupedInstances([]);
         setGroupedWires([]);
+        setGroupedExtra({ plainTexts: [], plainWires: [], netLabels: [] });
         onSelectPart(null);
         onSelectNetWire(null);
         onSelectNet(null);
@@ -2092,8 +2352,10 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
           .map((i) => ({ partName: i.part, gate: i.gate }));
 
         const matchedWires: SelectedSchematicWire[] = [];
+        const matchedNetLabels: { netName: string; segIdx: number; labelIdx: number }[] = [];
         for (const net of project.schematic.nets) {
-          for (const seg of net.segments) {
+          for (let segIdx = 0; segIdx < net.segments.length; segIdx++) {
+            const seg = net.segments[segIdx];
             if ((seg.sheet || 1) !== activeSheet) continue;
             for (const w of seg.wires) {
               const hit = isCrossing
@@ -2101,20 +2363,71 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
                 : segmentInsideRect(w.x1, w.y1, w.x2, w.y2, selRect);
               if (hit) matchedWires.push({ netName: net.name, wireId: w.id });
             }
+            for (let labelIdx = 0; labelIdx < seg.labels.length; labelIdx++) {
+              const lbl = seg.labels[labelIdx];
+              const lBox = {
+                minX: lbl.x - 0.5,
+                maxX: lbl.x + Math.max(2, net.name.length * (lbl.size || 1.27) * 0.65),
+                minY: lbl.y - 0.5,
+                maxY: lbl.y + (lbl.size || 1.27),
+              };
+              const hit = isCrossing ? boxIntersectsRect(lBox, selRect) : boxInsideRect(lBox, selRect);
+              if (hit) matchedNetLabels.push({ netName: net.name, segIdx, labelIdx });
+            }
           }
+        }
+
+        const matchedPlainTexts: string[] = [];
+        for (const pt of project.schematic.plainTexts) {
+          if ((pt.sheet || 1) !== activeSheet) continue;
+          const localBox = estimateRichTextHitBoxMm(pt);
+          const box = {
+            minX: pt.x + localBox.minX,
+            maxX: pt.x + localBox.maxX,
+            minY: pt.y + localBox.minY,
+            maxY: pt.y + localBox.maxY,
+          };
+          const hit = isCrossing ? boxIntersectsRect(box, selRect) : boxInsideRect(box, selRect);
+          if (hit) matchedPlainTexts.push(pt.id);
+        }
+
+        const matchedPlainWires: string[] = [];
+        for (const pw of project.schematic.plainWires) {
+          if ((pw.sheet || 1) !== activeSheet) continue;
+          // Exclude outer title block frame wires (> 120 mm span) unless completely inside selection
+          const span = Math.hypot(pw.x2 - pw.x1, pw.y2 - pw.y1);
+          const hit =
+            span > 120
+              ? segmentInsideRect(pw.x1, pw.y1, pw.x2, pw.y2, selRect)
+              : isCrossing
+              ? segmentIntersectsRect(pw.x1, pw.y1, pw.x2, pw.y2, selRect)
+              : segmentInsideRect(pw.x1, pw.y1, pw.x2, pw.y2, selRect);
+          if (hit) matchedPlainWires.push(pw.id);
         }
 
         setGroupedInstances(matchedInstances);
         setGroupedWires(matchedWires);
+        setGroupedExtra({
+          plainTexts: matchedPlainTexts,
+          plainWires: matchedPlainWires,
+          netLabels: matchedNetLabels,
+        });
 
-        if (matchedInstances.length === 1 && matchedWires.length === 0) {
+        const totalMatched =
+          matchedInstances.length +
+          matchedWires.length +
+          matchedPlainTexts.length +
+          matchedPlainWires.length +
+          matchedNetLabels.length;
+
+        if (matchedInstances.length === 1 && totalMatched === 1) {
           onSelectPart(matchedInstances[0].partName);
           onSelectNetWire(null);
-        } else if (matchedInstances.length === 0 && matchedWires.length === 1) {
+        } else if (matchedWires.length === 1 && totalMatched === 1) {
           onSelectNetWire(matchedWires[0]);
           onSelectNet(matchedWires[0].netName);
           onSelectPart(null);
-        } else if (matchedInstances.length > 0 || matchedWires.length > 0) {
+        } else if (totalMatched > 0) {
           if (activeTool === 'group') onSelectTool('move');
         }
       }
@@ -2126,10 +2439,10 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
     if (draggingPlainTextId) {
       if (Math.abs(dragDelta.dx) > 0.001 || Math.abs(dragDelta.dy) > 0.001) {
         onMovePlainText?.(draggingPlainTextId, dragDelta.dx, dragDelta.dy);
+        setDraggingPlainTextId(null);
+        setDragOriginWorld(null);
+        setDragDelta({ dx: 0, dy: 0 });
       }
-      setDraggingPlainTextId(null);
-      setDragOriginWorld(null);
-      setDragDelta({ dx: 0, dy: 0 });
       return;
     }
 
@@ -2142,24 +2455,36 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
           dragDelta.dx,
           dragDelta.dy
         );
+        setDraggingNetLabel(null);
+        setDragOriginWorld(null);
+        setDragDelta({ dx: 0, dy: 0 });
       }
-      setDraggingNetLabel(null);
-      setDragOriginWorld(null);
-      setDragDelta({ dx: 0, dy: 0 });
       return;
     }
 
-    if (draggingInstances.length > 0 || draggingWires.length > 0) {
+    if (draggingInstances.length > 0 || draggingWires.length > 0 || hasDraggingExtra) {
+      // Only commit and drop on mouseUp if the user actually dragged the mouse (press-drag-release).
+      // If they clicked once (dragDelta == 0), keep the item attached to the cursor (EAGLE click-move-click mode)!
       if (Math.abs(dragDelta.dx) > 0.001 || Math.abs(dragDelta.dy) > 0.001) {
         onMoveInstancesAndWiresGroup(
           draggingInstances.map((g) => ({ partName: g.partName, gate: g.gate, dx: dragDelta.dx, dy: dragDelta.dy })),
-          draggingWires.map((w) => ({ netName: w.netName, wireId: w.wireId, dx: dragDelta.dx, dy: dragDelta.dy }))
+          draggingWires.map((w) => ({ netName: w.netName, wireId: w.wireId, dx: dragDelta.dx, dy: dragDelta.dy })),
+          hasDraggingExtra
+            ? {
+                plainTexts: draggingExtra.plainTexts,
+                plainWires: draggingExtra.plainWires,
+                netLabels: draggingExtra.netLabels,
+                dx: dragDelta.dx,
+                dy: dragDelta.dy,
+              }
+            : undefined
         );
+        setDraggingInstances([]);
+        setDraggingWires([]);
+        setDraggingExtra({ plainTexts: [], plainWires: [], netLabels: [] });
+        setDragOriginWorld(null);
+        setDragDelta({ dx: 0, dy: 0 });
       }
-      setDraggingInstances([]);
-      setDraggingWires([]);
-      setDragOriginWorld(null);
-      setDragDelta({ dx: 0, dy: 0 });
     }
   };
 
@@ -2178,7 +2503,7 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
     });
   };
 
-  const hasGroupSelection = groupedInstances.length > 0 || groupedWires.length > 0;
+  const hasGroupSelection = groupedInstances.length > 0 || groupedWires.length > 0 || hasGroupedExtra;
   const activeSheetMeta = sheetList.find((s) => s.number === activeSheet) || sheetList[0];
 
   return (
@@ -2267,8 +2592,8 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
       {/* Main Schematic Column */}
       <div className="flex-1 flex flex-col min-w-0 min-h-0">
         {/* Top Parameter & Scalable Sheet Management Bar */}
-        <div className="h-9 bg-[#1B1F26] border-b border-[#2E3440] px-3 flex items-center justify-between gap-3 text-xs shrink-0 select-none">
-          <div className="flex items-center gap-2.5 min-w-0">
+        <div className="min-h-9 py-1 bg-[#1B1F26] border-b border-[#2E3440] px-3 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0 select-none">
+          <div className="flex flex-wrap items-center gap-2 min-w-0">
             {/* Scalable EAGLE Sheet Navigation Strip (stays crisp even with 20–50+ sheets!) */}
             <div className="flex items-center gap-1 shrink-0">
               <button
@@ -2487,6 +2812,10 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
                 <div className="flex items-center gap-2 text-sky-300 font-mono-cad whitespace-nowrap">
                   <span>
                     Výběr: {groupedInstances.length} souč., {groupedWires.length} spojů
+                    {groupedExtra.plainTexts.length + groupedExtra.netLabels.length > 0
+                      ? `, ${groupedExtra.plainTexts.length + groupedExtra.netLabels.length} textů`
+                      : ''}
+                    {groupedExtra.plainWires.length > 0 ? `, ${groupedExtra.plainWires.length} čar` : ''}
                   </span>
                   {groupedInstances.length > 0 && sheetList.length > 1 && (
                     <div className="inline-flex items-center gap-1">
@@ -2500,6 +2829,7 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
                           onMovePartsToSheet(unique, targetSheet);
                           setGroupedInstances([]);
                           setGroupedWires([]);
+                          setGroupedExtra({ plainTexts: [], plainWires: [], netLabels: [] });
                         }}
                         className="bg-[#252A34] border border-[#343B47] rounded px-1.5 py-0.5 text-[11px] text-white"
                       >
@@ -2517,9 +2847,10 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
                   <button
                     onClick={() => {
                       const unique = Array.from(new Set(groupedInstances.map((g) => g.partName)));
-                      onDeleteSelectionGroup(unique, groupedWires);
+                      onDeleteSelectionGroup(unique, groupedWires, groupedExtra);
                       setGroupedInstances([]);
                       setGroupedWires([]);
+                      setGroupedExtra({ plainTexts: [], plainWires: [], netLabels: [] });
                     }}
                     className="text-[11px] text-red-300 hover:text-red-200 underline"
                   >
@@ -2529,6 +2860,7 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
                     onClick={() => {
                       setGroupedInstances([]);
                       setGroupedWires([]);
+                      setGroupedExtra({ plainTexts: [], plainWires: [], netLabels: [] });
                     }}
                     className="text-[11px] text-[#94A3B8] hover:text-white underline"
                   >
@@ -2750,6 +3082,19 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
                       className="w-full px-3 py-1.5 text-left text-amber-300 hover:bg-[#2E7DDF] hover:text-white"
                     >
                       Invoke — Vytáhnout blok / napájení (Gate)...
+                    </button>
+                  )}
+                  {onOpenPartAttachments && (
+                    <button
+                      onClick={() => {
+                        const p = contextMenu.partName!;
+                        setContextMenu(null);
+                        onSelectPart(p);
+                        onOpenPartAttachments(p);
+                      }}
+                      className="w-full px-3 py-1.5 text-left text-cyan-300 hover:bg-[#2E7DDF] hover:text-white"
+                    >
+                      Soubory součástky (.bin / .jed / .pld)...
                     </button>
                   )}
                   <button

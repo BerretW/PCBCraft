@@ -438,13 +438,15 @@ export function parseLibraryXml(xml: string, fallbackName = 'imported.lbr'): Eag
       const rotParsed = parseRot(p.getAttribute('rot'));
       const drill = parseFloat(p.getAttribute('drill') || '0.8');
       const diamAttr = p.getAttribute('diameter');
-      const diameter = diamAttr && diamAttr !== 'auto' ? parseFloat(diamAttr) : Math.max(drill * 1.8, drill + 0.5);
+      const restringAnnular = Math.min(0.508, Math.max(0.254, drill * 0.25));
+      const autoDia = Number((drill + 2 * restringAnnular).toFixed(4));
+      const parsedDia = diamAttr && diamAttr !== 'auto' ? parseFloat(diamAttr) : autoDia;
       return {
         name: p.getAttribute('name') || '1',
         x: parseFloat(p.getAttribute('x') || '0'),
         y: parseFloat(p.getAttribute('y') || '0'),
         drill,
-        diameter: Number.isFinite(diameter) && diameter > 0 ? diameter : drill + 0.6,
+        diameter: Number.isFinite(parsedDia) && parsedDia > 0 ? parsedDia : autoDia,
         shape: (p.getAttribute('shape') as 'round' | 'square' | 'octagon' | 'long') || 'round',
         rot: rotParsed.rot || undefined,
       };
@@ -601,10 +603,13 @@ export function serializeSchematicToXml(project: EagleProject, libraries: EagleL
     .join('\n');
 
   const partsXml = schematic.parts
-    .map(
-      (p) =>
-        `      <part name="${esc(p.name)}" library="${esc(p.library)}" deviceset="${esc(p.deviceset)}" device="${esc(p.device || '')}" value="${esc(p.value)}"/>`
-    )
+    .map((p) => {
+      if (p.attachments && p.attachments.length > 0) {
+        const jsonPayload = esc(JSON.stringify(p.attachments));
+        return `      <part name="${esc(p.name)}" library="${esc(p.library)}" deviceset="${esc(p.deviceset)}" device="${esc(p.device || '')}" value="${esc(p.value)}">\n        <attribute name="EAGLE_ATTACHMENTS_JSON" value="${jsonPayload}"/>\n      </part>`;
+      }
+      return `      <part name="${esc(p.name)}" library="${esc(p.library)}" deviceset="${esc(p.deviceset)}" device="${esc(p.device || '')}" value="${esc(p.value)}"/>`;
+    })
     .join('\n');
 
   // Determine all sheets to serialize
@@ -704,12 +709,21 @@ ${sheetNetsXml}
     })
     .join('\n');
 
-  const classesXml = getProjectNetClasses(project)
-    .map(
-      (c) =>
-        `        <class number="${c.id}" name="${esc(c.name)}" width="${fmt(c.widthMm)}" drill="${fmt(c.viaDrillMm)}">\n          <clearance class="${c.id}" value="${fmt(c.clearanceMm)}"/>\n        </class>`
-    )
-    .join('\n');
+  const projectClasses = getProjectNetClasses(project);
+  const classMatrix = project.classClearanceMatrix || {};
+  const serializeClassTag = (c: EagleNetClass) => {
+    const clrLines: string[] = [`          <clearance class="${c.id}" value="${fmt(c.clearanceMm)}"/>`];
+    for (const other of projectClasses) {
+      if (other.id <= c.id) continue;
+      const key = `${c.id}:${other.id}`;
+      const val = classMatrix[key];
+      if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
+        clrLines.push(`          <clearance class="${other.id}" value="${fmt(val)}"/>`);
+      }
+    }
+    return `        <class number="${c.id}" name="${esc(c.name)}" width="${fmt(c.widthMm)}" drill="${fmt(c.viaDrillMm)}">\n${clrLines.join('\n')}\n        </class>`;
+  };
+  const classesXml = projectClasses.map(serializeClassTag).join('\n');
 
   return `<?xml version="1.0" encoding="utf-8"?>
 <!DOCTYPE eagle SYSTEM "eagle.dtd">
@@ -825,7 +839,7 @@ export function serializeBoardToXml(project: EagleProject, libraries: EagleLibra
       const wires = sig.wires
         .map(
           (w) =>
-            `          <wire x1="${fmt(w.x1)}" y1="${fmt(w.y1)}" x2="${fmt(w.x2)}" y2="${fmt(w.y2)}" width="${fmt(w.width)}" layer="${w.layer}"/>`
+            `          <wire x1="${fmt(w.x1)}" y1="${fmt(w.y1)}" x2="${fmt(w.x2)}" y2="${fmt(w.y2)}" width="${fmt(w.width)}" layer="${w.layer}"${w.curve && Math.abs(w.curve) > 0.05 ? ` curve="${fmt(w.curve)}"` : ''}/>`
         )
         .join('\n');
       const vias = sig.vias
@@ -853,11 +867,21 @@ export function serializeBoardToXml(project: EagleProject, libraries: EagleLibra
     })
     .join('\n');
 
-  const classesXml = getProjectNetClasses(project)
-    .map(
-      (c) =>
-        `        <class number="${c.id}" name="${esc(c.name)}" width="${fmt(c.widthMm)}" drill="${fmt(c.viaDrillMm)}">\n          <clearance class="${c.id}" value="${fmt(c.clearanceMm)}"/>\n        </class>`
-    )
+  const projectClasses = getProjectNetClasses(project);
+  const classMatrix = project.classClearanceMatrix || {};
+  const classesXml = projectClasses
+    .map((c) => {
+      const clrLines: string[] = [`          <clearance class="${c.id}" value="${fmt(c.clearanceMm)}"/>`];
+      for (const other of projectClasses) {
+        if (other.id <= c.id) continue;
+        const key = `${c.id}:${other.id}`;
+        const val = classMatrix[key];
+        if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
+          clrLines.push(`          <clearance class="${other.id}" value="${fmt(val)}"/>`);
+        }
+      }
+      return `        <class number="${c.id}" name="${esc(c.name)}" width="${fmt(c.widthMm)}" drill="${fmt(c.viaDrillMm)}">\n${clrLines.join('\n')}\n        </class>`;
+    })
     .join('\n');
 
   return `<?xml version="1.0" encoding="utf-8"?>
@@ -909,17 +933,34 @@ Description="${project.description}"
 `;
 }
 
-function parseEagleClasses(container: Element): EagleNetClass[] {
+function parseEagleClasses(container: Element): {
+  netClasses: EagleNetClass[];
+  classClearanceMatrix: Record<string, number>;
+} {
   const out: EagleNetClass[] = [];
+  const matrix: Record<string, number> = {};
   container.querySelectorAll('classes > class').forEach((cEl) => {
-    const id = parseInt(cEl.getAttribute('number') || '0', 10);
+    const rawId = parseInt(cEl.getAttribute('number') || '0', 10);
+    const id = Number.isFinite(rawId) ? rawId : out.length;
     const name = cEl.getAttribute('name') || (id === 0 ? 'default' : `Class${id}`);
     const widthMm = parseFloat(cEl.getAttribute('width') || '0') || (id === 0 ? 0.254 : 0.35);
     const viaDrillMm = parseFloat(cEl.getAttribute('drill') || '0') || 0.35;
-    const clrEl = cEl.querySelector('clearance');
-    const clearanceMm = parseFloat(clrEl?.getAttribute('value') || '0') || 0.2;
+    let selfClearanceMm = 0;
+    cEl.querySelectorAll('clearance').forEach((clrEl) => {
+      const otherId = parseInt(clrEl.getAttribute('class') || `${id}`, 10);
+      const val = parseFloat(clrEl.getAttribute('value') || '0');
+      if (Number.isFinite(otherId) && Number.isFinite(val) && val > 0) {
+        if (otherId === id) {
+          selfClearanceMm = val;
+        } else {
+          const key = `${Math.min(id, otherId)}:${Math.max(id, otherId)}`;
+          matrix[key] = Math.max(matrix[key] || 0, val);
+        }
+      }
+    });
+    const clearanceMm = selfClearanceMm > 0 ? selfClearanceMm : 0.2;
     out.push({
-      id: Number.isFinite(id) ? id : out.length,
+      id,
       name,
       widthMm,
       clearanceMm,
@@ -931,13 +972,14 @@ function parseEagleClasses(container: Element): EagleNetClass[] {
       lengthToleranceMm: 0.5,
     });
   });
-  return out;
+  return { netClasses: out, classClearanceMatrix: matrix };
 }
 
 export function parseSchematicXml(xml: string): {
   schematic: EagleSchematic;
   embeddedLibraries: EagleLibrary[];
   netClasses?: EagleNetClass[];
+  classClearanceMatrix?: Record<string, number>;
 } {
   const doc = parseXmlDocument(xml);
   const schEl = doc.querySelector('schematic');
@@ -968,13 +1010,29 @@ export function parseSchematicXml(xml: string): {
     }
   });
 
-  const parts: EaglePart[] = Array.from(schEl.querySelectorAll('parts > part')).map((p) => ({
-    name: p.getAttribute('name') || 'U?',
-    library: (p.getAttribute('library') || 'rcl').replace(/\.lbr$/i, ''),
-    deviceset: p.getAttribute('deviceset') || '',
-    device: p.getAttribute('device') || '',
-    value: p.getAttribute('value') || p.getAttribute('deviceset') || '',
-  }));
+  const parts: EaglePart[] = Array.from(schEl.querySelectorAll('parts > part')).map((p) => {
+    let attachments: EaglePart['attachments'];
+    const attNode = p.querySelector('attribute[name="EAGLE_ATTACHMENTS_JSON"]');
+    const rawJson = attNode?.getAttribute('value');
+    if (rawJson) {
+      try {
+        const parsed = JSON.parse(rawJson);
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          attachments = parsed;
+        }
+      } catch {
+        // ignore invalid attachment payload
+      }
+    }
+    return {
+      name: p.getAttribute('name') || 'U?',
+      library: (p.getAttribute('library') || 'rcl').replace(/\.lbr$/i, ''),
+      deviceset: p.getAttribute('deviceset') || '',
+      device: p.getAttribute('device') || '',
+      value: p.getAttribute('value') || p.getAttribute('deviceset') || '',
+      ...(attachments ? { attachments } : {}),
+    };
+  });
 
   const rawSheetNodes = Array.from(schEl.querySelectorAll('sheets > sheet'));
   const sheetNodes = rawSheetNodes.length > 0 ? rawSheetNodes : [schEl];
@@ -1101,12 +1159,13 @@ export function parseSchematicXml(xml: string): {
   });
 
   const nets: EagleNet[] = Array.from(netByName.values());
-  const parsedClasses = parseEagleClasses(schEl);
+  const { netClasses: parsedClasses, classClearanceMatrix } = parseEagleClasses(schEl);
 
   return {
     schematic: { grid, sheets, parts, instances, nets, plainWires, plainTexts },
     embeddedLibraries,
     netClasses: parsedClasses.length > 0 ? parsedClasses : undefined,
+    classClearanceMatrix: Object.keys(classClearanceMatrix).length > 0 ? classClearanceMatrix : undefined,
   };
 }
 
@@ -1114,6 +1173,7 @@ export function parseBoardXml(xml: string): {
   board: EagleBoard;
   embeddedLibraries: EagleLibrary[];
   netClasses?: EagleNetClass[];
+  classClearanceMatrix?: Record<string, number>;
 } {
   const doc = parseXmlDocument(xml);
   const brdEl = doc.querySelector('board');
@@ -1320,7 +1380,7 @@ export function parseBoardXml(xml: string): {
     }),
   }));
 
-  const parsedClasses = parseEagleClasses(brdEl);
+  const { netClasses: parsedClasses, classClearanceMatrix } = parseEagleClasses(brdEl);
 
   return {
     board: {
@@ -1344,5 +1404,6 @@ export function parseBoardXml(xml: string): {
     },
     embeddedLibraries,
     netClasses: parsedClasses.length > 0 ? parsedClasses : undefined,
+    classClearanceMatrix: Object.keys(classClearanceMatrix).length > 0 ? classClearanceMatrix : undefined,
   };
 }

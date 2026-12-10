@@ -323,6 +323,7 @@ export interface CloudProjectMeta {
   gridUnit: 'mm' | 'inch' | 'mil';
   partCount: number;
   netCount: number;
+  hasSchematic: boolean;
   gitRepo?: string;
   gitBranch?: string;
   gitPath?: string;
@@ -354,6 +355,7 @@ export function subscribeUserProjects(
           gridUnit: (d.gridUnit === 'inch' || d.gridUnit === 'mil' ? d.gridUnit : 'mm'),
           partCount: Number(d.partCount || 0),
           netCount: Number(d.netCount || 0),
+          hasSchematic: d.hasSchematic !== false,
           gitRepo: d.gitRepo ? String(d.gitRepo) : undefined,
           gitBranch: d.gitBranch ? String(d.gitBranch) : undefined,
           gitPath: d.gitPath ? String(d.gitPath) : undefined,
@@ -438,11 +440,16 @@ export async function saveProjectToCloud(
   const projectId = sanitizeFirestoreId(project.id);
   const projectPath = `projects/${projectId}`;
   const deviceId = getDeviceId();
+  const hasSchematic = project.hasSchematic !== false;
 
   const [schXml, brdXml] = await Promise.all([
-    encodeXmlForFirestore(serializeSchematicToXml(project, libraries)),
+    hasSchematic ? encodeXmlForFirestore(serializeSchematicToXml(project, libraries)) : Promise.resolve(null),
     encodeXmlForFirestore(serializeBoardToXml(project, libraries)),
   ]);
+
+  const partCount = hasSchematic ? project.schematic.parts.length : project.board.elements.length;
+  const netCount = hasSchematic ? project.schematic.nets.length : project.board.signals.length;
+  const gridUnit = hasSchematic ? project.schematic.grid.unit : project.board.grid.unit;
 
   try {
     const projRef = doc(db, 'projects', projectId);
@@ -454,9 +461,10 @@ export async function saveProjectToCloud(
         name: project.name.slice(0, 120) || 'Untitled',
         description: project.description.slice(0, 500),
         eagleVersion: (project.eagleVersion || '9.6.2').slice(0, 24),
-        gridUnit: project.schematic.grid.unit,
-        partCount: project.schematic.parts.length,
-        netCount: project.schematic.nets.length,
+        gridUnit,
+        partCount,
+        netCount,
+        hasSchematic,
         gitRepo: (project.gitRepo || '').slice(0, 200),
         gitBranch: (project.gitBranch || 'main').slice(0, 100),
         gitPath: (project.gitPath || '').slice(0, 200),
@@ -469,9 +477,10 @@ export async function saveProjectToCloud(
       await updateDoc(projRef, {
         name: project.name.slice(0, 120) || 'Untitled',
         description: project.description.slice(0, 500),
-        gridUnit: project.schematic.grid.unit,
-        partCount: project.schematic.parts.length,
-        netCount: project.schematic.nets.length,
+        gridUnit,
+        partCount,
+        netCount,
+        hasSchematic,
         lastEditedByDevice: deviceId,
         updatedAt: serverTimestamp(),
       });
@@ -485,47 +494,58 @@ export async function saveProjectToCloud(
     const rev = Math.max(1, project.revision || 1);
     const slug = project.name.replace(/[^a-zA-Z0-9_\-]/g, '_').slice(0, 80) || 'design';
 
-    const writeSch = !schSnap.exists()
-      ? setDoc(schRef, {
-          projectId,
-          ownerId: uid,
-          fileType: 'sch',
-          fileName: `${slug}.sch`,
-          xmlContent: schXml,
-          revision: rev,
-          updatedByDevice: deviceId,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        })
-      : updateDoc(schRef, {
-          fileName: `${slug}.sch`,
-          xmlContent: schXml,
-          revision: rev,
-          updatedByDevice: deviceId,
-          updatedAt: serverTimestamp(),
-        });
+    const ops: Promise<unknown>[] = [];
 
-    const writeBrd = !brdSnap.exists()
-      ? setDoc(brdRef, {
-          projectId,
-          ownerId: uid,
-          fileType: 'brd',
-          fileName: `${slug}.brd`,
-          xmlContent: brdXml,
-          revision: rev,
-          updatedByDevice: deviceId,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        })
-      : updateDoc(brdRef, {
-          fileName: `${slug}.brd`,
-          xmlContent: brdXml,
-          revision: rev,
-          updatedByDevice: deviceId,
-          updatedAt: serverTimestamp(),
-        });
+    if (hasSchematic && schXml !== null) {
+      ops.push(
+        !schSnap.exists()
+          ? setDoc(schRef, {
+              projectId,
+              ownerId: uid,
+              fileType: 'sch',
+              fileName: `${slug}.sch`,
+              xmlContent: schXml,
+              revision: rev,
+              updatedByDevice: deviceId,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            })
+          : updateDoc(schRef, {
+              fileName: `${slug}.sch`,
+              xmlContent: schXml,
+              revision: rev,
+              updatedByDevice: deviceId,
+              updatedAt: serverTimestamp(),
+            })
+      );
+    } else if (!hasSchematic && schSnap.exists()) {
+      // Board-only project must not keep a stale/phantom schematic file in Firestore
+      ops.push(deleteDoc(schRef));
+    }
 
-    await Promise.all([writeSch, writeBrd]);
+    ops.push(
+      !brdSnap.exists()
+        ? setDoc(brdRef, {
+            projectId,
+            ownerId: uid,
+            fileType: 'brd',
+            fileName: `${slug}.brd`,
+            xmlContent: brdXml,
+            revision: rev,
+            updatedByDevice: deviceId,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          })
+        : updateDoc(brdRef, {
+            fileName: `${slug}.brd`,
+            xmlContent: brdXml,
+            revision: rev,
+            updatedByDevice: deviceId,
+            updatedAt: serverTimestamp(),
+          })
+    );
+
+    await Promise.all(ops);
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, projectPath);
   }
@@ -567,16 +587,148 @@ export async function deleteProjectFromCloud(projectId: string): Promise<void> {
   }
 }
 
+export interface LoadedCloudProjectFiles {
+  projectId: string;
+  hasSchematic: boolean;
+  hasSchematicFile: boolean;
+  hasBoardFile: boolean;
+  revision: number;
+  updatedByDevice: string;
+  parsedSchematic?: EagleProject['schematic'];
+  parsedBoard?: EagleProject['board'];
+  netClasses?: EagleProject['netClasses'];
+  classClearanceMatrix?: EagleProject['classClearanceMatrix'];
+  embeddedLibraries: EagleLibrary[];
+}
+
+function mergeEmbeddedLibraries(libs: EagleLibrary[]): EagleLibrary[] {
+  const byName = new Map<string, EagleLibrary>();
+  for (const elib of libs) {
+    const key = elib.name.replace(/\.lbr$/i, '').toLowerCase();
+    const existing = byName.get(key);
+    if (!existing) {
+      byName.set(key, elib);
+    } else {
+      byName.set(key, {
+        ...existing,
+        symbols: { ...existing.symbols, ...elib.symbols },
+        packages: { ...existing.packages, ...elib.packages },
+        devicesets: { ...existing.devicesets, ...elib.devicesets },
+      });
+    }
+  }
+  return Array.from(byName.values());
+}
+
+/**
+ * Atomically loads a cloud project's real `.sch` and `.brd` files from Firestore in one shot.
+ * Guarantees that opening a project NEVER mixes files from a previously open project.
+ */
+export async function loadProjectFromCloud(
+  _uid: string,
+  projectId: string,
+  metaHint?: CloudProjectMeta
+): Promise<LoadedCloudProjectFiles> {
+  const safeId = sanitizeFirestoreId(projectId);
+  const projRef = doc(db, 'projects', safeId);
+  const schRef = doc(db, 'projects', safeId, 'files', 'schematic');
+  const brdRef = doc(db, 'projects', safeId, 'files', 'board');
+
+  const [projSnap, schSnap, brdSnap] = await Promise.all([
+    getDoc(projRef),
+    getDoc(schRef),
+    getDoc(brdRef),
+  ]);
+
+  const projData = projSnap.exists() ? projSnap.data() : null;
+  const metaHasSch =
+    projData && typeof projData.hasSchematic === 'boolean'
+      ? projData.hasSchematic
+      : metaHint?.hasSchematic !== false;
+
+  const hasSchematicFile = schSnap.exists() && typeof schSnap.data().xmlContent === 'string';
+  const hasBoardFile = brdSnap.exists() && typeof brdSnap.data().xmlContent === 'string';
+
+  // Truthful determination: if explicitly marked board-only OR only board file exists, hasSchematic = false
+  const hasSchematic = metaHasSch && (hasSchematicFile || !hasBoardFile);
+
+  let parsedSchematic: EagleProject['schematic'] | undefined;
+  let parsedBoard: EagleProject['board'] | undefined;
+  let schClasses: EagleProject['netClasses'];
+  let brdClasses: EagleProject['netClasses'];
+  let classClearanceMatrix: Record<string, number> = {};
+  const embeddedRaw: EagleLibrary[] = [];
+
+  let schRev = 0;
+  let brdRev = 0;
+  let schDevice = '';
+  let brdDevice = '';
+
+  if (hasSchematic && hasSchematicFile) {
+    const d = schSnap.data();
+    const xml = await decodeXmlFromFirestore(String(d.xmlContent));
+    const parsed = parseSchematicXml(xml);
+    parsedSchematic = parsed.schematic;
+    schClasses = parsed.netClasses;
+    if (parsed.classClearanceMatrix) {
+      classClearanceMatrix = { ...classClearanceMatrix, ...parsed.classClearanceMatrix };
+    }
+    embeddedRaw.push(...parsed.embeddedLibraries);
+    schRev = typeof d.revision === 'number' ? d.revision : 1;
+    schDevice = String(d.updatedByDevice || '');
+  }
+
+  if (hasBoardFile) {
+    const d = brdSnap.data();
+    const xml = await decodeXmlFromFirestore(String(d.xmlContent));
+    const parsed = parseBoardXml(xml);
+    parsedBoard = parsed.board;
+    brdClasses = parsed.netClasses;
+    if (parsed.classClearanceMatrix) {
+      classClearanceMatrix = { ...classClearanceMatrix, ...parsed.classClearanceMatrix };
+    }
+    embeddedRaw.push(...parsed.embeddedLibraries);
+    brdRev = typeof d.revision === 'number' ? d.revision : 1;
+    brdDevice = String(d.updatedByDevice || '');
+  }
+
+  const netClasses =
+    brdClasses && brdClasses.length > 0
+      ? brdClasses
+      : schClasses && schClasses.length > 0
+      ? schClasses
+      : undefined;
+
+  return {
+    projectId: safeId,
+    hasSchematic,
+    hasSchematicFile,
+    hasBoardFile,
+    revision: Math.max(1, schRev, brdRev),
+    updatedByDevice: schRev >= brdRev ? schDevice : brdDevice,
+    parsedSchematic,
+    parsedBoard,
+    netClasses,
+    classClearanceMatrix: Object.keys(classClearanceMatrix).length > 0 ? classClearanceMatrix : undefined,
+    embeddedLibraries: mergeEmbeddedLibraries(embeddedRaw),
+  };
+}
+
 export function subscribeProjectFiles(
   _uid: string,
   projectId: string,
   onRemoteUpdate: (payload: {
+    projectId: string;
     schematicXml?: string;
     boardXml?: string;
+    hasSchematicFile: boolean;
+    hasBoardFile: boolean;
     revision: number;
     updatedByDevice: string;
     parsedSchematic?: EagleProject['schematic'];
     parsedBoard?: EagleProject['board'];
+    netClasses?: EagleProject['netClasses'];
+    classClearanceMatrix?: EagleProject['classClearanceMatrix'];
     embeddedLibraries: EagleLibrary[];
   }) => void,
   onError?: (err: Error) => void
@@ -587,42 +739,65 @@ export function subscribeProjectFiles(
 
   let schematicXml: string | undefined;
   let boardXml: string | undefined;
+  let schSettled = false;
+  let brdSettled = false;
   let schRev = 0;
   let brdRev = 0;
   let schDevice = '';
   let brdDevice = '';
 
   const emitCombined = () => {
+    // Wait until BOTH initial snapshots have settled so we never emit a half-loaded project!
+    if (!schSettled || !brdSettled) return;
     if (!schematicXml && !boardXml) return;
     const maxRev = Math.max(1, schRev, brdRev);
     const updatedByDevice = schRev >= brdRev ? schDevice : brdDevice;
-    const embeddedLibraries: EagleLibrary[] = [];
+    const embeddedRaw: EagleLibrary[] = [];
     let parsedSchematic: EagleProject['schematic'] | undefined;
     let parsedBoard: EagleProject['board'] | undefined;
+    let schClasses: EagleProject['netClasses'];
+    let brdClasses: EagleProject['netClasses'];
+    let mergedMatrix: Record<string, number> = {};
 
     try {
       if (schematicXml) {
         const parsed = parseSchematicXml(schematicXml);
         parsedSchematic = parsed.schematic;
-        embeddedLibraries.push(...parsed.embeddedLibraries);
+        schClasses = parsed.netClasses;
+        if (parsed.classClearanceMatrix) mergedMatrix = { ...mergedMatrix, ...parsed.classClearanceMatrix };
+        embeddedRaw.push(...parsed.embeddedLibraries);
       }
       if (boardXml) {
         const parsed = parseBoardXml(boardXml);
         parsedBoard = parsed.board;
-        embeddedLibraries.push(...parsed.embeddedLibraries);
+        brdClasses = parsed.netClasses;
+        if (parsed.classClearanceMatrix) mergedMatrix = { ...mergedMatrix, ...parsed.classClearanceMatrix };
+        embeddedRaw.push(...parsed.embeddedLibraries);
       }
     } catch (e) {
       console.warn('Failed to parse synced EAGLE XML:', e);
     }
 
+    const netClasses =
+      brdClasses && brdClasses.length > 0
+        ? brdClasses
+        : schClasses && schClasses.length > 0
+        ? schClasses
+        : undefined;
+
     onRemoteUpdate({
+      projectId: safeId,
       schematicXml,
       boardXml,
+      hasSchematicFile: Boolean(schematicXml),
+      hasBoardFile: Boolean(boardXml),
       revision: maxRev,
       updatedByDevice,
       parsedSchematic,
       parsedBoard,
-      embeddedLibraries,
+      netClasses,
+      classClearanceMatrix: Object.keys(mergedMatrix).length > 0 ? mergedMatrix : undefined,
+      embeddedLibraries: mergeEmbeddedLibraries(embeddedRaw),
     });
   };
 
@@ -633,7 +808,13 @@ export function subscribeProjectFiles(
   const unsubSch = onSnapshot(
     doc(db, 'projects', safeId, 'files', 'schematic'),
     (snap) => {
-      if (!snap.exists()) return;
+      if (!snap.exists()) {
+        schematicXml = undefined;
+        schRev = 0;
+        schSettled = true;
+        emitCombined();
+        return;
+      }
       const data = snap.data();
       const seq = ++schSeq;
       void (async () => {
@@ -647,6 +828,7 @@ export function subscribeProjectFiles(
             schRev = data.revision;
             schDevice = String(data.updatedByDevice || '');
           }
+          schSettled = true;
           emitCombined();
         } catch (err) {
           console.warn('Failed to decode synced schematic XML:', err);
@@ -665,7 +847,13 @@ export function subscribeProjectFiles(
   const unsubBrd = onSnapshot(
     doc(db, 'projects', safeId, 'files', 'board'),
     (snap) => {
-      if (!snap.exists()) return;
+      if (!snap.exists()) {
+        boardXml = undefined;
+        brdRev = 0;
+        brdSettled = true;
+        emitCombined();
+        return;
+      }
       const data = snap.data();
       const seq = ++brdSeq;
       void (async () => {
@@ -679,6 +867,7 @@ export function subscribeProjectFiles(
             brdRev = data.revision;
             brdDevice = String(data.updatedByDevice || '');
           }
+          brdSettled = true;
           emitCombined();
         } catch (err) {
           console.warn('Failed to decode synced board XML:', err);

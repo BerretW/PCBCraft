@@ -6,12 +6,17 @@ import {
   Cpu,
   Download,
   FileCode2,
+  Folder,
   FolderKanban,
+  FolderOpen,
   FolderUp,
   GitBranch,
   Layers,
+  Link2,
   Plus,
+  Radio,
   Search,
+  Settings,
   Trash2,
   Upload,
   Wrench,
@@ -19,6 +24,7 @@ import {
 import type { EagleDeviceSet, EagleLibrary, EagleProject, GitRepoConfig } from '../types/eagle';
 import type { CloudProjectMeta } from '../services/firebase';
 import { drawDeviceSymbolPreview, drawPackageFootprintPreview } from '../engine/eaglePreview';
+import { SAMPLE_PROJECT_TEMPLATES } from '../data/sampleProject';
 
 interface ControlPanelProps {
   currentProject: EagleProject;
@@ -26,8 +32,10 @@ interface ControlPanelProps {
   libraries: EagleLibrary[];
   gitConfig: GitRepoConfig | null;
   isAuthenticated: boolean;
-  onOpenProject: (projectId: string) => void;
-  onCreateNewProject: (name: string, description: string) => void;
+  loadingProjectName?: string | null;
+  onOpenProject: (projectId: string, targetMode?: 'schematic' | 'board') => void;
+  onLoadSampleProject: (templateId: string, openMode?: 'schematic' | 'board') => void;
+  onCreateNewProject: (name: string, description: string, projectKind?: 'paired' | 'board-only') => void;
   onDeleteProject: (projectId: string) => void;
   onSwitchToSchematic: () => void;
   onSwitchToBoard: () => void;
@@ -45,6 +53,7 @@ interface ControlPanelProps {
 
 type TreeSelection =
   | { kind: 'project'; id: string }
+  | { kind: 'template'; id: string }
   | { kind: 'library'; id: string }
   | { kind: 'git' }
   | { kind: 'cam' };
@@ -55,7 +64,9 @@ export const ControlPanel: React.FC<ControlPanelProps> = ({
   libraries,
   gitConfig,
   isAuthenticated,
+  loadingProjectName = null,
   onOpenProject,
+  onLoadSampleProject,
   onCreateNewProject,
   onDeleteProject,
   onSwitchToSchematic,
@@ -75,7 +86,10 @@ export const ControlPanel: React.FC<ControlPanelProps> = ({
   const projectFilesInputRef = useRef<HTMLInputElement>(null);
   const libraryFilesInputRef = useRef<HTMLInputElement>(null);
 
-  const [expanded, setExpanded] = useState({ projects: true, libraries: true, git: true });
+  const [expanded, setExpanded] = useState({ projects: true, templates: true, libraries: true, git: true });
+  const [expandedProjIds, setExpandedProjIds] = useState<Record<string, boolean>>(() => ({
+    [currentProject.id]: true,
+  }));
   const [expandedLibIds, setExpandedLibIds] = useState<Record<string, boolean>>({});
   const [selection, setSelection] = useState<TreeSelection>({ kind: 'project', id: currentProject.id });
   const [selectedDeviceName, setSelectedDeviceName] = useState<string>('');
@@ -83,7 +97,14 @@ export const ControlPanel: React.FC<ControlPanelProps> = ({
   const [creatingProject, setCreatingProject] = useState(false);
   const [newProjName, setNewProjName] = useState('');
   const [newProjDesc, setNewProjDesc] = useState('');
+  const [newProjKind, setNewProjKind] = useState<'paired' | 'board-only'>('paired');
   const [isDragOver, setIsDragOver] = useState(false);
+
+  // Keep currently open project folder expanded & selected when switching projects
+  useEffect(() => {
+    setExpandedProjIds((prev) => ({ ...prev, [currentProject.id]: true }));
+    setSelection((prev) => (prev.kind === 'project' ? { kind: 'project', id: currentProject.id } : prev));
+  }, [currentProject.id]);
 
   const symPreviewRef = useRef<HTMLCanvasElement>(null);
   const pkgPreviewRef = useRef<HTMLCanvasElement>(null);
@@ -91,6 +112,75 @@ export const ControlPanel: React.FC<ControlPanelProps> = ({
   const selectedLibrary = selection.kind === 'library' ? libraries.find((l) => l.id === selection.id) : null;
   const selectedCloudProj =
     selection.kind === 'project' ? cloudProjects.find((p) => p.id === selection.id) : null;
+  const selectedTemplate =
+    selection.kind === 'template' ? SAMPLE_PROJECT_TEMPLATES.find((t) => t.id === selection.id) : null;
+
+  // Unified list of project folders (open local project if not yet in cloud + all cloud project folders)
+  const projectFolders = useMemo(() => {
+    const folders: Array<{
+      id: string;
+      name: string;
+      description: string;
+      hasSchematic: boolean;
+      partCount: number;
+      netCount: number;
+      eagleVersion: string;
+      inCloud: boolean;
+      syncedToServer: boolean;
+      isOpen: boolean;
+      gitRepo?: string;
+    }> = [];
+
+    const openInCloud = cloudProjects.some((p) => p.id === currentProject.id);
+    if (!openInCloud) {
+      const hasSch = currentProject.hasSchematic !== false;
+      folders.push({
+        id: currentProject.id,
+        name: currentProject.name,
+        description: currentProject.description,
+        hasSchematic: hasSch,
+        partCount: hasSch ? currentProject.schematic.parts.length : currentProject.board.elements.length,
+        netCount: hasSch ? currentProject.schematic.nets.length : currentProject.board.signals.length,
+        eagleVersion: currentProject.eagleVersion || '9.6.2',
+        inCloud: false,
+        syncedToServer: false,
+        isOpen: true,
+        gitRepo: currentProject.gitRepo,
+      });
+    }
+
+    for (const cp of cloudProjects) {
+      const isOpen = cp.id === currentProject.id;
+      const hasSch = isOpen ? currentProject.hasSchematic !== false : cp.hasSchematic !== false;
+      folders.push({
+        id: cp.id,
+        name: isOpen ? currentProject.name : cp.name,
+        description: isOpen ? currentProject.description : cp.description,
+        hasSchematic: hasSch,
+        partCount: isOpen
+          ? hasSch
+            ? currentProject.schematic.parts.length
+            : currentProject.board.elements.length
+          : cp.partCount,
+        netCount: isOpen
+          ? hasSch
+            ? currentProject.schematic.nets.length
+            : currentProject.board.signals.length
+          : cp.netCount,
+        eagleVersion: cp.eagleVersion || '9.6.2',
+        inCloud: true,
+        syncedToServer: cp.syncedToServer,
+        isOpen,
+        gitRepo: cp.gitRepo,
+      });
+    }
+    return folders;
+  }, [cloudProjects, currentProject]);
+
+  const inspectedFolder = useMemo(() => {
+    if (selection.kind !== 'project') return null;
+    return projectFolders.find((f) => f.id === selection.id) || projectFolders.find((f) => f.isOpen) || null;
+  }, [selection, projectFolders]);
 
   const sortedLibraryDevices = useMemo(() => {
     if (!selectedLibrary) return [] as EagleDeviceSet[];
@@ -129,9 +219,14 @@ export const ControlPanel: React.FC<ControlPanelProps> = ({
   const handleCreateSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!newProjName.trim()) return;
-    onCreateNewProject(newProjName.trim(), newProjDesc.trim() || 'Autodesk EAGLE 9.6.2 projekt');
+    const defaultDesc =
+      newProjKind === 'board-only'
+        ? 'Samostatná deska DPS bez schématu (.brd)'
+        : 'Autodesk EAGLE 9.6.2 projekt (.sch + .brd)';
+    onCreateNewProject(newProjName.trim(), newProjDesc.trim() || defaultDesc, newProjKind);
     setNewProjName('');
     setNewProjDesc('');
+    setNewProjKind('paired');
     setCreatingProject(false);
   };
 
@@ -171,7 +266,7 @@ export const ControlPanel: React.FC<ControlPanelProps> = ({
       <input
         ref={allFilesInputRef}
         type="file"
-        accept=".sch,.brd,.lbr,.epf,.xml"
+        accept=".sch,.brd,.lbr,.epf,.dru,.xml"
         multiple
         className="hidden"
         onChange={handleFileSelection}
@@ -179,7 +274,7 @@ export const ControlPanel: React.FC<ControlPanelProps> = ({
       <input
         ref={projectFilesInputRef}
         type="file"
-        accept=".sch,.brd,.epf,.xml"
+        accept=".sch,.brd,.epf,.dru,.xml"
         multiple
         className="hidden"
         onChange={handleFileSelection}
@@ -201,7 +296,7 @@ export const ControlPanel: React.FC<ControlPanelProps> = ({
             Pusťte soubory z Autodesk EAGLE pro nahrání
           </div>
           <div className="text-xs font-mono-cad text-[#94A3B8]">
-            Podporováno: projekty (.sch, .brd, .epf) a knihovny (.lbr)
+            Podporováno: projekty (.sch, .brd, .epf), knihovny (.lbr) a pravidla (.dru)
           </div>
         </div>
       )}
@@ -212,7 +307,7 @@ export const ControlPanel: React.FC<ControlPanelProps> = ({
           <span className="text-xs font-semibold text-[#C5CCD6] truncate">Control Panel — Strom zdrojů</span>
           <button
             onClick={() => allFilesInputRef.current?.click()}
-            title="Nahrát vlastní projekty (.sch, .brd, .epf) nebo knihovny (.lbr) z Autodesk EAGLE"
+            title="Nahrát vlastní projekty (.sch, .brd, .epf), knihovny (.lbr) nebo pravidla (.dru) z Autodesk EAGLE"
             className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium text-white bg-[#2E7DDF] hover:bg-[#3A8BEE] rounded transition-colors shrink-0"
           >
             <Upload className="w-3.5 h-3.5" />
@@ -221,7 +316,7 @@ export const ControlPanel: React.FC<ControlPanelProps> = ({
         </div>
 
         <div className="flex-1 overflow-y-auto py-2 px-1.5 space-y-1 text-xs select-none">
-          {/* Projects Branch */}
+          {/* Projects Branch — Authentic EAGLE Project Folders with nested .sch / .brd / eagle.epf */}
           <div>
             <div className="flex items-center justify-between px-1.5 py-1 rounded hover:bg-[#262C36]">
               <button
@@ -230,7 +325,7 @@ export const ControlPanel: React.FC<ControlPanelProps> = ({
               >
                 {expanded.projects ? <ChevronDown className="w-3.5 h-3.5 text-[#8B95A5]" /> : <ChevronRight className="w-3.5 h-3.5 text-[#8B95A5]" />}
                 <FolderKanban className="w-3.5 h-3.5 text-[#58A6FF]" />
-                <span>Projects ({Math.max(1, cloudProjects.length)})</span>
+                <span>Projects ({projectFolders.length})</span>
               </button>
               <div className="flex items-center gap-0.5">
                 <button
@@ -242,7 +337,7 @@ export const ControlPanel: React.FC<ControlPanelProps> = ({
                 </button>
                 <button
                   onClick={() => setCreatingProject(true)}
-                  title="Vytvořit nový EAGLE projekt"
+                  title="Vytvořit novou složku projektu EAGLE (.sch + .brd nebo samostatnou desku .brd)"
                   className="p-1 text-[#8B95A5] hover:text-white hover:bg-[#313846] rounded transition-colors"
                 >
                   <Plus className="w-3.5 h-3.5" />
@@ -251,39 +346,183 @@ export const ControlPanel: React.FC<ControlPanelProps> = ({
             </div>
 
             {expanded.projects && (
-              <div className="pl-5 mt-0.5 space-y-0.5">
-                {/* Active project if not yet in cloud list */}
-                {!cloudProjects.some((p) => p.id === currentProject.id) && (
-                  <button
-                    onClick={() => setSelection({ kind: 'project', id: currentProject.id })}
-                    className={`w-full flex items-center justify-between px-2 py-1.5 rounded text-left transition-colors ${
-                      selection.kind === 'project' && selection.id === currentProject.id
-                        ? 'bg-[#2E7DDF]/25 text-white'
-                        : 'text-[#C5CCD6] hover:bg-[#262C36]'
-                    }`}
-                  >
-                    <span className="truncate font-mono-cad">{currentProject.name}</span>
-                    <span className="text-[11px] text-emerald-400 shrink-0 ml-2">aktivní</span>
-                  </button>
-                )}
+              <div className="pl-2.5 mt-0.5 space-y-0.5">
+                {projectFolders.map((folder) => {
+                  const isSel = selection.kind === 'project' && selection.id === folder.id;
+                  const isFolderOpen = Boolean(expandedProjIds[folder.id]);
+                  const isLoadingThis = loadingProjectName === folder.name;
+                  return (
+                    <div key={folder.id}>
+                      <div
+                        className={`flex items-center justify-between px-1.5 py-1 rounded transition-colors ${
+                          isSel
+                            ? 'bg-[#2E7DDF]/25 text-white'
+                            : folder.isOpen
+                            ? 'bg-emerald-950/25 text-white hover:bg-emerald-950/40'
+                            : 'text-[#C5CCD6] hover:bg-[#262C36]'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setExpandedProjIds((prev) => ({ ...prev, [folder.id]: !prev[folder.id] }))
+                          }
+                          className="p-0.5 text-[#8B95A5] hover:text-white shrink-0"
+                          title={isFolderOpen ? 'Sbalit soubory složky' : 'Rozbalit soubory složky (.sch / .brd)'}
+                        >
+                          {isFolderOpen ? <ChevronDown className="w-3 h-3" /> : <ChevronRight className="w-3 h-3" />}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelection({ kind: 'project', id: folder.id });
+                            setExpandedProjIds((prev) => ({ ...prev, [folder.id]: true }));
+                          }}
+                          onDoubleClick={() => {
+                            if (folder.isOpen) {
+                              if (folder.hasSchematic) onSwitchToSchematic();
+                              else onSwitchToBoard();
+                            } else {
+                              onOpenProject(folder.id, folder.hasSchematic ? 'schematic' : 'board');
+                            }
+                          }}
+                          className="flex items-center gap-1.5 flex-1 min-w-0 text-left ml-0.5"
+                        >
+                          {folder.isOpen ? (
+                            <FolderOpen className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                          ) : (
+                            <Folder className="w-3.5 h-3.5 text-[#64748B] shrink-0" />
+                          )}
+                          <span className="truncate font-mono-cad font-medium">{folder.name}</span>
+                        </button>
+                        <div className="flex items-center gap-1 shrink-0 ml-1">
+                          {!folder.hasSchematic && (
+                            <span
+                              title="Samostatná deska bez schématu (.brd)"
+                              className="text-[9px] font-mono-cad px-1 py-0.5 rounded bg-amber-500/15 border border-amber-500/40 text-amber-300"
+                            >
+                              .brd
+                            </span>
+                          )}
+                          {isLoadingThis ? (
+                            <span className="text-[10px] text-[#58A6FF] font-mono-cad">načítám…</span>
+                          ) : folder.isOpen ? (
+                            <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-emerald-300 bg-emerald-500/15 border border-emerald-500/40 px-1.5 py-0.5 rounded">
+                              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+                              OTEVŘEN
+                            </span>
+                          ) : null}
+                        </div>
+                      </div>
 
-                {cloudProjects.map((proj) => (
-                  <button
-                    key={proj.id}
-                    onClick={() => setSelection({ kind: 'project', id: proj.id })}
-                    onDoubleClick={() => onOpenProject(proj.id)}
-                    className={`w-full flex items-center justify-between px-2 py-1.5 rounded text-left transition-colors ${
-                      selection.kind === 'project' && selection.id === proj.id
-                        ? 'bg-[#2E7DDF]/25 text-white'
-                        : 'text-[#C5CCD6] hover:bg-[#262C36]'
-                    }`}
-                  >
-                    <span className="truncate font-mono-cad">{proj.name}</span>
-                    {proj.id === currentProject.id && (
-                      <span className="text-[11px] text-emerald-400 shrink-0 ml-2">otevřen</span>
-                    )}
-                  </button>
-                ))}
+                      {isFolderOpen && (
+                        <div className="pl-6 mt-0.5 space-y-0.5 border-l border-[#2B313C] ml-3">
+                          {folder.hasSchematic && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (folder.isOpen) onSwitchToSchematic();
+                                else onOpenProject(folder.id, 'schematic');
+                              }}
+                              className="w-full flex items-center justify-between px-2 py-1 rounded text-left font-mono-cad text-[11px] text-[#C5CCD6] hover:bg-[#262C36] hover:text-white transition-colors"
+                              title={
+                                folder.isOpen
+                                  ? `Otevřít schéma ${folder.name}.sch`
+                                  : `Načíst složku ${folder.name} a otevřít ${folder.name}.sch`
+                              }
+                            >
+                              <span className="flex items-center gap-1.5 min-w-0">
+                                <Cpu className="w-3 h-3 text-[#58A6FF] shrink-0" />
+                                <span className="truncate">{folder.name}.sch</span>
+                              </span>
+                              <span className="text-[9px] text-emerald-400/90 shrink-0 ml-1">SCH</span>
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (folder.isOpen) onSwitchToBoard();
+                              else onOpenProject(folder.id, 'board');
+                            }}
+                            className="w-full flex items-center justify-between px-2 py-1 rounded text-left font-mono-cad text-[11px] text-[#C5CCD6] hover:bg-[#262C36] hover:text-white transition-colors"
+                            title={
+                              folder.isOpen
+                                ? `Otevřít desku ${folder.name}.brd`
+                                : `Načíst složku ${folder.name} a otevřít ${folder.name}.brd`
+                            }
+                          >
+                            <span className="flex items-center gap-1.5 min-w-0">
+                              <Layers className={`w-3 h-3 shrink-0 ${folder.hasSchematic ? 'text-emerald-400' : 'text-amber-400'}`} />
+                              <span className="truncate">{folder.name}.brd</span>
+                            </span>
+                            <span
+                              className={`text-[9px] shrink-0 ml-1 ${
+                                folder.hasSchematic ? 'text-emerald-400/90' : 'text-amber-300'
+                              }`}
+                            >
+                              {folder.hasSchematic ? 'BRD↔SCH' : 'JEN BRD'}
+                            </span>
+                          </button>
+                          <div className="flex items-center justify-between px-2 py-0.5 text-[10px] font-mono-cad text-[#64748B]">
+                            <span className="flex items-center gap-1.5">
+                              <Settings className="w-3 h-3 shrink-0" />
+                              <span>eagle.epf</span>
+                            </span>
+                            <span>{folder.partCount} souč.</span>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {/* Built-in RF / Analog / IoT Sample Templates Branch */}
+          <div>
+            <div className="flex items-center justify-between px-1.5 py-1 rounded hover:bg-[#262C36]">
+              <button
+                onClick={() => setExpanded((e) => ({ ...e, templates: !e.templates }))}
+                className="flex items-center gap-1.5 font-semibold text-[#E6E9EF] flex-1 text-left"
+              >
+                {expanded.templates ? (
+                  <ChevronDown className="w-3.5 h-3.5 text-[#8B95A5]" />
+                ) : (
+                  <ChevronRight className="w-3.5 h-3.5 text-[#8B95A5]" />
+                )}
+                <Radio className="w-3.5 h-3.5 text-rose-400" />
+                <span>Vzorové projekty ({SAMPLE_PROJECT_TEMPLATES.length})</span>
+              </button>
+            </div>
+
+            {expanded.templates && (
+              <div className="pl-5 mt-0.5 space-y-0.5">
+                {SAMPLE_PROJECT_TEMPLATES.map((tpl) => {
+                  const isSel = selection.kind === 'template' && selection.id === tpl.id;
+                  const isActive = currentProject.id === tpl.id;
+                  return (
+                    <button
+                      key={tpl.id}
+                      onClick={() => setSelection({ kind: 'template', id: tpl.id })}
+                      onDoubleClick={() => onLoadSampleProject(tpl.id, 'board')}
+                      className={`w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded text-left transition-colors ${
+                        isSel ? 'bg-[#2E7DDF]/25 text-white' : 'text-[#C5CCD6] hover:bg-[#262C36]'
+                      }`}
+                    >
+                      <span className="truncate font-mono-cad">{tpl.name}</span>
+                      <span
+                        className={`text-[10px] px-1.5 py-0.5 rounded border shrink-0 ${
+                          isActive
+                            ? 'bg-emerald-950/70 border-emerald-500/60 text-emerald-300'
+                            : tpl.badgeColor
+                        }`}
+                      >
+                        {isActive ? 'aktivní' : tpl.category.split(' ')[0]}
+                      </span>
+                    </button>
+                  );
+                })}
               </div>
             )}
           </div>
@@ -438,21 +677,69 @@ export const ControlPanel: React.FC<ControlPanelProps> = ({
       {/* Right Contextual Detail & Workspace Pane */}
       <main className="flex-1 min-w-0 overflow-y-auto p-6">
         {creatingProject ? (
-          <form onSubmit={handleCreateSubmit} className="max-w-xl bg-[#20252E] border border-[#303744] rounded-lg p-6 space-y-4">
-            <h2 className="font-display text-lg font-semibold text-white">Nový projekt Autodesk EAGLE</h2>
-            <p className="text-sm text-[#9AA5B4]">
-              Vytvoří spárovanou dvojici <span className="font-mono-cad text-[#E6E9EF]">.sch</span> a{' '}
-              <span className="font-mono-cad text-[#E6E9EF]">.brd</span> s aktivní Forward/Back anotací.
-            </p>
+          <form onSubmit={handleCreateSubmit} className="max-w-2xl bg-[#20252E] border border-[#303744] rounded-lg p-6 space-y-5">
+            <div>
+              <h2 className="font-display text-lg font-semibold text-white">Nová složka projektu Autodesk EAGLE</h2>
+              <p className="text-xs text-[#9AA5B4] mt-1">
+                Zvolte typ projektu: buď standardní pevně spárovanou dvojici{' '}
+                <span className="font-mono-cad text-[#E6E9EF]">.sch + .brd</span>, nebo samostatnou desku bez schématu.
+              </p>
+            </div>
+
+            {/* Project Type Cards */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <button
+                type="button"
+                onClick={() => setNewProjKind('paired')}
+                className={`p-3.5 rounded-lg border text-left transition-colors space-y-1.5 ${
+                  newProjKind === 'paired'
+                    ? 'bg-[#2E7DDF]/15 border-[#2E7DDF] text-white'
+                    : 'bg-[#161920] border-[#2E3440] text-[#A5AEBD] hover:border-[#475569]'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-white">
+                    <Link2 className="w-3.5 h-3.5 text-emerald-400" />
+                    Schéma + Deska (.sch + .brd)
+                  </span>
+                  <span className="text-[10px] font-mono-cad text-emerald-400">F/B Sync</span>
+                </div>
+                <p className="text-[11px] text-[#9AA5B4] leading-relaxed">
+                  Doporučeno. Deska vždy vychází ze schématu a zůstává s ním pevně synchronizovaná (Forward/Back Annotation).
+                </p>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setNewProjKind('board-only')}
+                className={`p-3.5 rounded-lg border text-left transition-colors space-y-1.5 ${
+                  newProjKind === 'board-only'
+                    ? 'bg-amber-500/15 border-amber-400 text-white'
+                    : 'bg-[#161920] border-[#2E3440] text-[#A5AEBD] hover:border-[#475569]'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-white">
+                    <Layers className="w-3.5 h-3.5 text-amber-400" />
+                    Samostatná deska (jen .brd)
+                  </span>
+                  <span className="text-[10px] font-mono-cad text-amber-300">Bez schématu</span>
+                </div>
+                <p className="text-[11px] text-[#9AA5B4] leading-relaxed">
+                  Přímý návrh elektroniky rovnou na DPS — vkládání pouzder (ADD), propojování padů (SIGNAL) i mazání přímo na desce.
+                </p>
+              </button>
+            </div>
+
             <div className="space-y-3">
               <div>
-                <label className="block text-xs text-[#9AA5B4] mb-1">Název projektu</label>
+                <label className="block text-xs text-[#9AA5B4] mb-1">Název složky projektu</label>
                 <input
                   type="text"
                   required
                   value={newProjName}
                   onChange={(e) => setNewProjName(e.target.value)}
-                  placeholder="např. STM32_MotorController"
+                  placeholder={newProjKind === 'board-only' ? 'např. QuickAdapter_SOIC8' : 'např. STM32_MotorController'}
                   className="w-full bg-[#15181E] border border-[#343B47] rounded px-3 py-2 text-sm text-white font-mono-cad focus:outline-none focus:border-[#2E7DDF]"
                 />
               </div>
@@ -462,17 +749,21 @@ export const ControlPanel: React.FC<ControlPanelProps> = ({
                   type="text"
                   value={newProjDesc}
                   onChange={(e) => setNewProjDesc(e.target.value)}
-                  placeholder="Dvouvrstvá řídicí deska s CAN-FD a USB-C"
+                  placeholder={
+                    newProjKind === 'board-only'
+                      ? 'Přímý návrh adaptéru / mechanické desky bez schématu'
+                      : 'Dvouvrstvá řídicí deska s CAN-FD a USB-C'
+                  }
                   className="w-full bg-[#15181E] border border-[#343B47] rounded px-3 py-2 text-sm text-white focus:outline-none focus:border-[#2E7DDF]"
                 />
               </div>
             </div>
-            <div className="flex items-center gap-3 pt-2">
+            <div className="flex items-center gap-3 pt-1">
               <button
                 type="submit"
                 className="px-4 py-2 bg-[#2E7DDF] hover:bg-[#3A8BEE] text-white text-xs font-medium rounded transition-colors"
               >
-                Vytvořit projekt
+                {newProjKind === 'board-only' ? 'Vytvořit samostatnou desku (.brd)' : 'Vytvořit projekt (.sch + .brd)'}
               </button>
               <button
                 type="button"
@@ -483,41 +774,106 @@ export const ControlPanel: React.FC<ControlPanelProps> = ({
               </button>
             </div>
           </form>
-        ) : selection.kind === 'project' ? (
+        ) : selection.kind === 'project' && inspectedFolder ? (
           <div className="max-w-4xl space-y-6">
+            {/* Banner whenever user inspects a DIFFERENT project folder than the one currently loaded */}
+            {!inspectedFolder.isOpen && (
+              <div className="bg-[#161E2B] border border-[#2E7DDF]/50 rounded-lg px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+                <div className="flex items-center gap-2 text-[#C5CCD6]">
+                  <FolderOpen className="w-4 h-4 text-emerald-400 shrink-0" />
+                  <span>
+                    V editoru je nyní otevřený projekt{' '}
+                    <strong className="font-mono-cad text-white">{currentProject.name}</strong> (
+                    {currentProject.hasSchematic === false ? 'jen .brd' : '.sch + .brd'}). Níže si prohlížíte jinou složku projektu.
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setSelection({ kind: 'project', id: currentProject.id })}
+                  className="text-[#58A6FF] hover:underline font-medium shrink-0"
+                >
+                  Zobrazit otevřený projekt
+                </button>
+              </div>
+            )}
+
             <div className="flex flex-wrap items-start justify-between gap-4 pb-5 border-b border-[#2B313C]">
               <div>
-                <div className="text-xs text-[#8B95A5] mb-1">
-                  Projekt EAGLE {currentProject.eagleVersion} · Forward/Back Annotation aktivní
+                <div className="flex flex-wrap items-center gap-2 text-xs mb-1.5">
+                  {inspectedFolder.isOpen ? (
+                    <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 font-semibold">
+                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+                      OTEVŘENÝ PROJEKT V EDITORU
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-[#252B36] border border-[#384152] text-[#9AA5B4] font-medium">
+                      ULOŽENO V CLOUDU (NEOTEVŘENÝ)
+                    </span>
+                  )}
+                  {inspectedFolder.hasSchematic ? (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#1E2633] border border-[#334155] text-[#93C5FD] font-mono-cad text-[11px]">
+                      <Link2 className="w-3 h-3" />
+                      Pevná vazba SCH ↔ BRD (F/B Sync)
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-500/15 border border-amber-500/40 text-amber-300 font-mono-cad text-[11px]">
+                      Samostatná deska bez schématu (.brd)
+                    </span>
+                  )}
                 </div>
-                <h1 className="font-display text-2xl font-bold text-white font-mono-cad">
-                  {selectedCloudProj ? selectedCloudProj.name : currentProject.name}
+                <h1 className="font-display text-2xl font-bold text-white font-mono-cad flex items-center gap-2.5">
+                  {inspectedFolder.isOpen ? (
+                    <FolderOpen className="w-6 h-6 text-emerald-400 shrink-0" />
+                  ) : (
+                    <Folder className="w-6 h-6 text-[#64748B] shrink-0" />
+                  )}
+                  <span>projects/{inspectedFolder.name}/</span>
                 </h1>
-                <p className="text-sm text-[#A5AEBD] mt-1">
-                  {selectedCloudProj ? selectedCloudProj.description : currentProject.description}
-                </p>
+                <p className="text-sm text-[#A5AEBD] mt-1">{inspectedFolder.description}</p>
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
-                {selectedCloudProj && selectedCloudProj.id !== currentProject.id ? (
-                  <button
-                    onClick={() => onOpenProject(selectedCloudProj.id)}
-                    className="px-4 py-2 bg-[#2E7DDF] hover:bg-[#3A8BEE] text-white text-xs font-medium rounded transition-colors"
-                  >
-                    Načíst projekt do editoru
-                  </button>
+                {!inspectedFolder.isOpen ? (
+                  <>
+                    {inspectedFolder.hasSchematic && (
+                      <button
+                        onClick={() => onOpenProject(inspectedFolder.id, 'schematic')}
+                        className="inline-flex items-center gap-1.5 px-4 py-2 bg-[#2E7DDF] hover:bg-[#3A8BEE] text-white text-xs font-medium rounded transition-colors"
+                      >
+                        <Cpu className="w-3.5 h-3.5" />
+                        Načíst a otevřít Schéma (.sch)
+                      </button>
+                    )}
+                    <button
+                      onClick={() => onOpenProject(inspectedFolder.id, 'board')}
+                      className={`inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded transition-colors ${
+                        inspectedFolder.hasSchematic
+                          ? 'bg-[#252B36] hover:bg-[#303846] text-white border border-[#384152]'
+                          : 'bg-[#2E7DDF] hover:bg-[#3A8BEE] text-white'
+                      }`}
+                    >
+                      <Layers className="w-3.5 h-3.5" />
+                      Načíst a otevřít Desku (.brd)
+                    </button>
+                  </>
                 ) : (
                   <>
-                    <button
-                      onClick={onSwitchToSchematic}
-                      className="inline-flex items-center gap-1.5 px-4 py-2 bg-[#2E7DDF] hover:bg-[#3A8BEE] text-white text-xs font-medium rounded transition-colors"
-                    >
-                      <Cpu className="w-3.5 h-3.5" />
-                      Otevřít Schéma (.sch)
-                    </button>
+                    {inspectedFolder.hasSchematic && (
+                      <button
+                        onClick={onSwitchToSchematic}
+                        className="inline-flex items-center gap-1.5 px-4 py-2 bg-[#2E7DDF] hover:bg-[#3A8BEE] text-white text-xs font-medium rounded transition-colors"
+                      >
+                        <Cpu className="w-3.5 h-3.5" />
+                        Otevřít Schéma (.sch)
+                      </button>
+                    )}
                     <button
                       onClick={onSwitchToBoard}
-                      className="inline-flex items-center gap-1.5 px-4 py-2 bg-[#252B36] hover:bg-[#303846] text-white text-xs font-medium rounded border border-[#384152] transition-colors"
+                      className={`inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded transition-colors ${
+                        inspectedFolder.hasSchematic
+                          ? 'bg-[#252B36] hover:bg-[#303846] text-white border border-[#384152]'
+                          : 'bg-[#2E7DDF] hover:bg-[#3A8BEE] text-white'
+                      }`}
                     >
                       <Layers className="w-3.5 h-3.5" />
                       Otevřít Desku (.brd)
@@ -527,30 +883,32 @@ export const ControlPanel: React.FC<ControlPanelProps> = ({
               </div>
             </div>
 
-            {/* Project Metrics Strip */}
+            {/* Project Metrics Strip — ALWAYS reflects inspectedFolder (never leaks another project's board size!) */}
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
               <div className="bg-[#1F242D] border border-[#2E3440] rounded-lg p-4">
-                <div className="text-xs text-[#8B95A5]">Součástky (Parts)</div>
+                <div className="text-xs text-[#8B95A5]">Součástky</div>
                 <div className="text-xl font-semibold text-white font-mono-cad mt-1">
-                  {selectedCloudProj ? selectedCloudProj.partCount : currentProject.schematic.parts.length}
+                  {inspectedFolder.partCount}
                 </div>
               </div>
               <div className="bg-[#1F242D] border border-[#2E3440] rounded-lg p-4">
-                <div className="text-xs text-[#8B95A5]">Sítě / Signály (Nets)</div>
+                <div className="text-xs text-[#8B95A5]">Sítě / Signály</div>
                 <div className="text-xl font-semibold text-white font-mono-cad mt-1">
-                  {selectedCloudProj ? selectedCloudProj.netCount : currentProject.schematic.nets.length}
+                  {inspectedFolder.netCount}
                 </div>
               </div>
               <div className="bg-[#1F242D] border border-[#2E3440] rounded-lg p-4">
                 <div className="text-xs text-[#8B95A5]">Rozměry DPS</div>
                 <div className="text-xl font-semibold text-white font-mono-cad mt-1">
-                  {currentProject.board.widthMm} × {currentProject.board.heightMm} mm
+                  {inspectedFolder.isOpen
+                    ? `${currentProject.board.widthMm} × ${currentProject.board.heightMm} mm`
+                    : 'Načíst složku'}
                 </div>
               </div>
               <div className="bg-[#1F242D] border border-[#2E3440] rounded-lg p-4">
                 <div className="text-xs text-[#8B95A5]">Git synchronizace</div>
                 <div className="text-sm font-medium text-white font-mono-cad mt-2 truncate">
-                  {gitConfig?.owner && gitConfig?.repo ? `${gitConfig.owner}/${gitConfig.repo}` : 'Nespárováno'}
+                  {inspectedFolder.gitRepo || (gitConfig?.owner && gitConfig?.repo ? `${gitConfig.owner}/${gitConfig.repo}` : 'Nespárováno')}
                 </div>
               </div>
             </div>
@@ -591,28 +949,104 @@ export const ControlPanel: React.FC<ControlPanelProps> = ({
               </div>
             </div>
 
-            {/* Project Files Table (Authentic EAGLE Project Directory View) */}
+            {/* Built-in RF / Analog / IoT Sample Projects Picker */}
+            <div className="bg-[#1F242D] border border-[#2E3440] rounded-lg p-5 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-sm font-semibold text-white flex items-center gap-2">
+                    <Radio className="w-4 h-4 text-rose-400" />
+                    Vzorové projekty (RF · Analog · IoT)
+                  </h2>
+                  <p className="text-xs text-[#9AA5B4] mt-0.5">
+                    Hotové referenční návrhy demonstrující 50 Ω RF Microstrip/CPWG vlnovody, Via Fence, AGND Guard Trace, Star-Ground a DRC/AutoRouter pravidla.
+                  </p>
+                </div>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                {SAMPLE_PROJECT_TEMPLATES.map((tpl) => {
+                  const isActive = currentProject.id === tpl.id;
+                  return (
+                    <div
+                      key={tpl.id}
+                      className={`bg-[#181C23] border rounded-lg p-3.5 flex flex-col justify-between gap-3 transition-colors ${
+                        isActive ? 'border-[#2E7DDF]' : 'border-[#2E3440] hover:border-[#3E495C]'
+                      }`}
+                    >
+                      <div className="space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className={`text-[10px] font-semibold px-1.5 py-0.5 rounded border ${tpl.badgeColor}`}>
+                            {tpl.category}
+                          </span>
+                          {isActive && (
+                            <span className="text-[10px] text-emerald-400 font-mono-cad">otevřen</span>
+                          )}
+                        </div>
+                        <div className="font-mono-cad text-xs font-semibold text-white truncate" title={tpl.name}>
+                          {tpl.name}
+                        </div>
+                        <p className="text-[11px] text-[#9AA5B4] leading-relaxed">{tpl.description}</p>
+                        <div className="flex flex-wrap gap-1 pt-0.5">
+                          {tpl.highlights.map((h) => (
+                            <span
+                              key={h}
+                              className="text-[10px] font-mono-cad px-1.5 py-0.5 rounded bg-[#232934] border border-[#323A49] text-[#C5CCD6]"
+                            >
+                              {h}
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1.5 pt-1 border-t border-[#262C36]">
+                        <button
+                          onClick={() => onLoadSampleProject(tpl.id, 'board')}
+                          className="flex-1 inline-flex items-center justify-center gap-1 px-2.5 py-1.5 bg-[#2E7DDF] hover:bg-[#3A8BEE] text-white text-[11px] font-medium rounded transition-colors"
+                        >
+                          <Layers className="w-3 h-3" />
+                          Deska (.brd)
+                        </button>
+                        <button
+                          onClick={() => onLoadSampleProject(tpl.id, 'schematic')}
+                          className="flex-1 inline-flex items-center justify-center gap-1 px-2.5 py-1.5 bg-[#252B36] hover:bg-[#303846] border border-[#384152] text-[#E6E9EF] text-[11px] font-medium rounded transition-colors"
+                        >
+                          <Cpu className="w-3 h-3" />
+                          Schéma (.sch)
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Project Files Table (Authentic EAGLE Project Directory View for inspectedFolder!) */}
             <div className="bg-[#1F242D] border border-[#2E3440] rounded-lg overflow-hidden">
               <div className="px-4 py-3 border-b border-[#2E3440] flex flex-wrap items-center justify-between gap-2">
-                <span className="text-xs font-semibold text-[#E6E9EF]">Soubory projektu (EAGLE 9.x XML)</span>
+                <span className="text-xs font-semibold text-[#E6E9EF] font-mono-cad">
+                  Obsah složky projects/{inspectedFolder.name}/ (EAGLE {inspectedFolder.eagleVersion} XML)
+                </span>
                 <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    onClick={onQuickPushProjectToGit}
-                    className="inline-flex items-center gap-1.5 px-3 py-1 bg-emerald-700 hover:bg-emerald-600 text-white text-xs font-medium rounded transition-colors"
-                  >
-                    <GitBranch className="w-3.5 h-3.5" />
-                    Nahrát projekt na Git
-                  </button>
-                  <button
-                    onClick={onOpenCamModal}
-                    className="inline-flex items-center gap-1.5 px-3 py-1 bg-[#2A303C] hover:bg-[#353D4B] text-[#E6E9EF] text-xs font-medium rounded transition-colors"
-                  >
-                    <Download className="w-3.5 h-3.5" />
-                    CAM / Export XML
-                  </button>
+                  {inspectedFolder.isOpen && (
+                    <>
+                      <button
+                        onClick={onQuickPushProjectToGit}
+                        className="inline-flex items-center gap-1.5 px-3 py-1 bg-emerald-700 hover:bg-emerald-600 text-white text-xs font-medium rounded transition-colors"
+                      >
+                        <GitBranch className="w-3.5 h-3.5" />
+                        Nahrát projekt na Git
+                      </button>
+                      <button
+                        onClick={onOpenCamModal}
+                        className="inline-flex items-center gap-1.5 px-3 py-1 bg-[#2A303C] hover:bg-[#353D4B] text-[#E6E9EF] text-xs font-medium rounded transition-colors"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        CAM / Export XML
+                      </button>
+                    </>
+                  )}
                   {selectedCloudProj && isAuthenticated && (
                     <button
                       onClick={() => onDeleteProject(selectedCloudProj.id)}
+                      title="Smazat projekt z cloudu"
                       className="inline-flex items-center gap-1 px-2.5 py-1 bg-red-950/60 hover:bg-red-900/70 text-red-300 text-xs rounded transition-colors"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
@@ -631,38 +1065,122 @@ export const ControlPanel: React.FC<ControlPanelProps> = ({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#2A303B]">
+                  {inspectedFolder.hasSchematic && (
+                    <tr className="hover:bg-[#252B36]/60">
+                      <td className="px-4 py-2.5 font-mono-cad text-white">{inspectedFolder.name}.sch</td>
+                      <td className="px-4 py-2.5 text-[#9AA5B4]">EAGLE Schematic XML</td>
+                      <td className="px-4 py-2.5 text-emerald-400">
+                        {inspectedFolder.isOpen ? 'Načteno · F/B Konzistentní' : 'V cloudu · spárováno s .brd'}
+                      </td>
+                      <td className="px-4 py-2.5 text-right">
+                        <button
+                          onClick={() =>
+                            inspectedFolder.isOpen
+                              ? onSwitchToSchematic()
+                              : onOpenProject(inspectedFolder.id, 'schematic')
+                          }
+                          className="text-[#58A6FF] hover:underline"
+                        >
+                          {inspectedFolder.isOpen ? 'Otevřít' : 'Načíst a otevřít'}
+                        </button>
+                      </td>
+                    </tr>
+                  )}
                   <tr className="hover:bg-[#252B36]/60">
-                    <td className="px-4 py-2.5 font-mono-cad text-white">{currentProject.name}.sch</td>
-                    <td className="px-4 py-2.5 text-[#9AA5B4]">EAGLE Schematic XML</td>
-                    <td className="px-4 py-2.5 text-emerald-400">F/B Konzistentní</td>
-                    <td className="px-4 py-2.5 text-right">
-                      <button onClick={onSwitchToSchematic} className="text-[#58A6FF] hover:underline">
-                        Otevřít
-                      </button>
+                    <td className="px-4 py-2.5 font-mono-cad text-white">{inspectedFolder.name}.brd</td>
+                    <td className="px-4 py-2.5 text-[#9AA5B4]">
+                      {inspectedFolder.hasSchematic ? 'EAGLE Board XML (vychází z .sch)' : 'EAGLE Standalone Board XML (bez schématu)'}
                     </td>
-                  </tr>
-                  <tr className="hover:bg-[#252B36]/60">
-                    <td className="px-4 py-2.5 font-mono-cad text-white">{currentProject.name}.brd</td>
-                    <td className="px-4 py-2.5 text-[#9AA5B4]">EAGLE 2-Layer Board XML</td>
-                    <td className="px-4 py-2.5 text-emerald-400">F/B Konzistentní</td>
+                    <td className={`px-4 py-2.5 ${inspectedFolder.hasSchematic ? 'text-emerald-400' : 'text-amber-300'}`}>
+                      {inspectedFolder.isOpen
+                        ? inspectedFolder.hasSchematic
+                          ? 'Načteno · F/B Konzistentní'
+                          : 'Načteno · Přímý návrh na DPS'
+                        : inspectedFolder.hasSchematic
+                        ? 'V cloudu · spárováno s .sch'
+                        : 'V cloudu · samostatná deska'}
+                    </td>
                     <td className="px-4 py-2.5 text-right">
-                      <button onClick={onSwitchToBoard} className="text-[#58A6FF] hover:underline">
-                        Otevřít
+                      <button
+                        onClick={() =>
+                          inspectedFolder.isOpen
+                            ? onSwitchToBoard()
+                            : onOpenProject(inspectedFolder.id, 'board')
+                        }
+                        className="text-[#58A6FF] hover:underline"
+                      >
+                        {inspectedFolder.isOpen ? 'Otevřít' : 'Načíst a otevřít'}
                       </button>
                     </td>
                   </tr>
                   <tr className="hover:bg-[#252B36]/60">
                     <td className="px-4 py-2.5 font-mono-cad text-white">eagle.epf</td>
                     <td className="px-4 py-2.5 text-[#9AA5B4]">EAGLE Project Configuration</td>
-                    <td className="px-4 py-2.5 text-[#9AA5B4]">Připraveno k exportu</td>
+                    <td className="px-4 py-2.5 text-[#9AA5B4]">
+                      {inspectedFolder.isOpen ? 'Aktivní konfigurace složky' : 'Součást složky projektu'}
+                    </td>
                     <td className="px-4 py-2.5 text-right">
-                      <button onClick={onOpenCamModal} className="text-[#58A6FF] hover:underline">
-                        Exportovat
-                      </button>
+                      {inspectedFolder.isOpen ? (
+                        <button onClick={onOpenCamModal} className="text-[#58A6FF] hover:underline">
+                          Exportovat
+                        </button>
+                      ) : (
+                        <span className="text-[#64748B]">—</span>
+                      )}
                     </td>
                   </tr>
                 </tbody>
               </table>
+            </div>
+          </div>
+        ) : selection.kind === 'template' && selectedTemplate ? (
+          <div className="max-w-3xl space-y-6">
+            <div className="flex flex-wrap items-start justify-between gap-4 pb-5 border-b border-[#2B313C]">
+              <div className="space-y-1.5">
+                <div className="flex items-center gap-2">
+                  <span className={`text-[11px] font-semibold px-2 py-0.5 rounded border ${selectedTemplate.badgeColor}`}>
+                    {selectedTemplate.category}
+                  </span>
+                  <span className="text-xs text-[#8B95A5]">Vzorový referenční projekt EAGLE</span>
+                </div>
+                <h1 className="font-display text-2xl font-bold text-white font-mono-cad">
+                  {selectedTemplate.name}
+                </h1>
+                <p className="text-sm text-[#A5AEBD]">{selectedTemplate.description}</p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  onClick={() => onLoadSampleProject(selectedTemplate.id, 'board')}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 bg-[#2E7DDF] hover:bg-[#3A8BEE] text-white text-xs font-medium rounded transition-colors"
+                >
+                  <Layers className="w-3.5 h-3.5" />
+                  Načíst do Desky (.brd)
+                </button>
+                <button
+                  onClick={() => onLoadSampleProject(selectedTemplate.id, 'schematic')}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 bg-[#252B36] hover:bg-[#303846] text-white text-xs font-medium rounded border border-[#384152] transition-colors"
+                >
+                  <Cpu className="w-3.5 h-3.5" />
+                  Načíst do Schématu (.sch)
+                </button>
+              </div>
+            </div>
+
+            <div className="bg-[#1F242D] border border-[#2E3440] rounded-lg p-5 space-y-3">
+              <div className="text-xs font-semibold text-[#E6E9EF]">Demonstrace RF / Analog funkcí a DRC pravidel</div>
+              <div className="flex flex-wrap gap-2">
+                {selectedTemplate.highlights.map((h) => (
+                  <span
+                    key={h}
+                    className="text-xs font-mono-cad px-2.5 py-1 rounded bg-[#181C23] border border-[#323A49] text-[#E6E9EF]"
+                  >
+                    {h}
+                  </span>
+                ))}
+              </div>
+              <p className="text-xs text-[#9AA5B4] pt-1">
+                Tip: Po načtení projektu do editoru desky otevřete <strong className="text-white">Net Classes</strong> pro úpravu impedance, dielektrika nebo rozteče Via Fence / Guard Trace, spusťte <strong className="text-white">AutoRouter</strong> (vygeneruje trasy, CPWG Via Fence i AGND Guard Trace) a ověřte výsledek přes <strong className="text-white">DRC</strong>.
+              </p>
             </div>
           </div>
         ) : selection.kind === 'library' && selectedLibrary ? (

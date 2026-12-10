@@ -1,10 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import { STANDARD_EAGLE_LIBRARIES } from './data/standardLibraries';
-import { createSampleProject } from './data/sampleProject';
+import { createSampleProject, SAMPLE_PROJECT_TEMPLATES } from './data/sampleProject';
 import {
-  autorouteBoard,
   findPackage,
+  getDefaultElementAttributeTemplates,
   getNextPartName,
   moveBoardGroupContinuous,
   moveSchematicGroupContinuous,
@@ -13,7 +13,10 @@ import {
   runErc,
   syncSchematicToBoard,
   transformPoint,
+  type BoardExtraGroupMoves,
+  type SchematicExtraGroupMoves,
 } from './engine/eagleCadOps';
+import { runSmartAutorouterAsync } from './engine/smartAutorouter';
 import {
   decodeEagleFileBuffer,
   parseBoardXml,
@@ -25,6 +28,7 @@ import {
   serializeSchematicToXml,
 } from './engine/eagleXml';
 import { resolveSignalRules } from './engine/netRules';
+import { parseEagleDruFile } from './engine/eagleDru';
 import {
   auth,
   deleteCloudLibrary,
@@ -33,6 +37,7 @@ import {
   ensureUserWorkspaceDoc,
   getDeviceId,
   getUserGitCredentials,
+  loadProjectFromCloud,
   saveLibraryToCloud,
   saveProjectToCloud,
   saveUserGitConfig,
@@ -61,6 +66,7 @@ import {
   loadCustomLayerPresets,
   saveCustomLayerPresets,
 } from './engine/boardLayerOps';
+import { applyHandDrawnStyleToBoard, type CurvedSegmentSpec } from './engine/handDrawnTraces';
 import {
   STANDARD_EAGLE_LAYERS,
   type BoardLayerPreset,
@@ -73,6 +79,7 @@ import {
   type EagleLibrary,
   type EagleNetClass,
   type EagleNetRuleOverride,
+  type EaglePartAttachment,
   type EaglePolygonConfig,
   type EagleProject,
   type EagleRouteConfig,
@@ -103,12 +110,49 @@ import { AutorouterModal } from './components/AutorouterModal';
 import { NetClassesModal } from './components/NetClassesModal';
 import { RichTextModal, type RichTextFormValues } from './components/RichTextModal';
 import { InvokeGateModal } from './components/InvokeGateModal';
+import { PartAttachmentModal } from './components/PartAttachmentModal';
 
 interface PromptDialogState {
   title: string;
   label: string;
   initialValue: string;
   onConfirm: (value: string) => void;
+}
+
+function createEmptySchematic(name: string): EagleProject['schematic'] {
+  return {
+    grid: { distance: 2.54, unit: 'mm', display: true, style: 'lines', multiple: 1, altDistance: 1.27 },
+    sheets: [{ number: 1, description: 'Hlavní zapojení' }],
+    parts: [],
+    instances: [],
+    nets: [],
+    plainWires: [
+      { id: 'f1', x1: -10, y1: -50, x2: 145, y2: -50, width: 0.254, layer: 94 },
+      { id: 'f2', x1: 145, y1: -50, x2: 145, y2: 55, width: 0.254, layer: 94 },
+      { id: 'f3', x1: 145, y1: 55, x2: -10, y2: 55, width: 0.254, layer: 94 },
+      { id: 'f4', x1: -10, y1: 55, x2: -10, y2: -50, width: 0.254, layer: 94 },
+    ],
+    plainTexts: [{ id: 't1', x: 95, y: -46, size: 2.2, layer: 94, value: (name || 'DESIGN').toUpperCase() }],
+  };
+}
+
+function createEmptyBoard(widthMm = 60, heightMm = 40): EagleProject['board'] {
+  return {
+    grid: { distance: 1.27, unit: 'mm', display: true, style: 'lines', multiple: 1, altDistance: 0.254 },
+    widthMm,
+    heightMm,
+    plainWires: [
+      { id: 'd1', x1: 0, y1: 0, x2: widthMm, y2: 0, width: 0.15, layer: 20 },
+      { id: 'd2', x1: widthMm, y1: 0, x2: widthMm, y2: heightMm, width: 0.15, layer: 20 },
+      { id: 'd3', x1: widthMm, y1: heightMm, x2: 0, y2: heightMm, width: 0.15, layer: 20 },
+      { id: 'd4', x1: 0, y1: heightMm, x2: 0, y2: 0, width: 0.15, layer: 20 },
+    ],
+    plainTexts: [],
+    holes: [],
+    elements: [],
+    signals: [],
+    drc: { minClearanceMm: 0.2, minTraceWidthMm: 0.15, minDrillMm: 0.3, boardEdgeClearanceMm: 0.5 },
+  };
 }
 
 export default function App() {
@@ -121,6 +165,8 @@ export default function App() {
   const [builtInLibraries, setBuiltInLibraries] = useState<EagleLibrary[]>(STANDARD_EAGLE_LIBRARIES);
   const [gitConfig, setGitConfig] = useState<GitRepoConfig | null>(null);
   const [cloudSyncState, setCloudSyncState] = useState<'local' | 'saving' | 'synced' | 'error'>('local');
+  const [projectLoadingName, setProjectLoadingName] = useState<string | null>(null);
+  const openRequestSeqRef = useRef<number>(0);
 
   // Active CAD Project & Undo/Redo Stack
   const [project, setProject] = useState<EagleProject>(() => createSampleProject());
@@ -131,7 +177,7 @@ export default function App() {
   const [mode, setMode] = useState<EditorMode>('schematic');
   const [activeSheet, setActiveSheet] = useState<number>(1);
   const [schematicTool, setSchematicTool] = useState<SchematicTool>('move');
-  const [boardTool, setBoardTool] = useState<BoardTool>('route');
+  const [boardTool, setBoardTool] = useState<BoardTool>('move');
   const [routingLayer, setRoutingLayer] = useState<number>(1);
   const [routeConfig, setRouteConfig] = useState<EagleRouteConfig>({
     traceWidthMm: 0.254,
@@ -227,7 +273,22 @@ export default function App() {
   const [drcDialogOpen, setDrcDialogOpen] = useState(false);
   const [autorouterModalOpen, setAutorouterModalOpen] = useState(false);
   const [netClassesModalOpen, setNetClassesModalOpen] = useState(false);
+  const [netClassesInitialTab, setNetClassesInitialTab] = useState<'nets' | 'classes' | 'diffpairs' | 'matrix'>('nets');
   const [netClassesFocusSignal, setNetClassesFocusSignal] = useState<string | null>(null);
+  const [attachmentModalState, setAttachmentModalState] = useState<{
+    partName: string;
+    attachmentId?: string;
+  } | null>(null);
+  const [quickRoutingHud, setQuickRoutingHud] = useState<{
+    label: string;
+    phase: string;
+    pct: number;
+    routed: number;
+    total: number;
+    vias: number;
+    activeThreads: number;
+  } | null>(null);
+  const quickRouteAbortRef = useRef<AbortController | null>(null);
   const [promptDialog, setPromptDialog] = useState<PromptDialogState | null>(null);
   const [promptValue, setPromptValue] = useState('');
   const [toast, setToast] = useState<string | null>(null);
@@ -340,7 +401,9 @@ export default function App() {
   // Only subscribe once the parent project document exists and is owned by this user in cloudProjects
   useEffect(() => {
     if (!authReady || !uid || !project.id || !isCurrentProjectInCloud) return;
-    const unsub = subscribeProjectFiles(uid, project.id, (remote) => {
+    const subscribedId = project.id;
+    const unsub = subscribeProjectFiles(uid, subscribedId, (remote) => {
+      if (remote.projectId !== subscribedId) return;
       if (remote.embeddedLibraries.length > 0) {
         setProjectEmbeddedLibraries(remote.embeddedLibraries);
       }
@@ -354,14 +417,28 @@ export default function App() {
       isRemoteUpdateRef.current = true;
       lastSavedRevisionRef.current = remote.revision;
 
-      setProject((prev) => ({
-        ...prev,
-        revision: remote.revision,
-        schematic: remote.parsedSchematic || prev.schematic,
-        board: remote.parsedBoard || prev.board,
-        lastEditedByDevice: remote.updatedByDevice,
-        updatedAt: new Date().toISOString(),
-      }));
+      const remoteHasSch = remote.hasSchematicFile && Boolean(remote.parsedSchematic);
+      setProject((prev) => {
+        if (prev.id !== subscribedId) return prev;
+        return {
+          ...prev,
+          revision: remote.revision,
+          hasSchematic: remoteHasSch ? true : remote.hasBoardFile ? false : prev.hasSchematic,
+          schematic: remoteHasSch && remote.parsedSchematic
+            ? remote.parsedSchematic
+            : remote.hasBoardFile && !remote.hasSchematicFile
+            ? createEmptySchematic(prev.name)
+            : prev.schematic,
+          board: remote.parsedBoard || prev.board,
+          netClasses: remote.netClasses && remote.netClasses.length > 0 ? remote.netClasses : prev.netClasses,
+          classClearanceMatrix: remote.classClearanceMatrix || prev.classClearanceMatrix,
+          lastEditedByDevice: remote.updatedByDevice,
+          updatedAt: new Date().toISOString(),
+        };
+      });
+      if (!remoteHasSch && remote.hasBoardFile) {
+        setMode((cur) => (cur === 'schematic' ? 'board' : cur));
+      }
       setCloudSyncState('synced');
       if (remote.updatedByDevice && remote.updatedByDevice !== deviceId) {
         showToast('Projekt synchronizován v reálném čase z jiného zařízení');
@@ -431,11 +508,17 @@ export default function App() {
             const prefix = (gitConfig.basePath || '').replace(/^\/+|\/+$/g, '');
             const joinPath = (p: string) => (prefix ? `${prefix}/${p}` : p);
             const slug = targetProject.name.replace(/[^a-zA-Z0-9._\-]/g, '_') || 'project';
-            const files = [
-              { path: joinPath(`projects/${slug}/${slug}.sch`), content: serializeSchematicToXml(targetProject, libs) },
+            const files: { path: string; content: string }[] = [];
+            if (targetProject.hasSchematic !== false) {
+              files.push({
+                path: joinPath(`projects/${slug}/${slug}.sch`),
+                content: serializeSchematicToXml(targetProject, libs),
+              });
+            }
+            files.push(
               { path: joinPath(`projects/${slug}/${slug}.brd`), content: serializeBoardToXml(targetProject, libs) },
-              { path: joinPath(`projects/${slug}/eagle.epf`), content: serializeProjectEpf(targetProject) },
-            ];
+              { path: joinPath(`projects/${slug}/eagle.epf`), content: serializeProjectEpf(targetProject) }
+            );
             const res = await pushFilesToGit({
               provider: gitConfig.provider || 'github',
               serverUrl: gitConfig.serverUrl,
@@ -1097,6 +1180,161 @@ export default function App() {
     if (toastMsg) showToast(toastMsg);
   };
 
+  // Direct Board-only authoring (allowed ONLY when project.hasSchematic === false)
+  const handlePlaceBoardElement = (x: number, y: number, rot: number) => {
+    if (!pendingAddPart) return;
+    if (project.hasSchematic !== false) {
+      showToast('V projektu se schématem vkládejte součástky ve schématu (F/B Sync je aktivní)');
+      return;
+    }
+    const { library, deviceset } = pendingAddPart;
+    const libShort = library.name.replace(/\.lbr$/i, '');
+    const pkgName = deviceset.packageName || deviceset.variants?.[0]?.packageName || '';
+    if (!pkgName || pkgName === 'SUPPLY_NONE') {
+      showToast(`Součástka ${deviceset.name} nemá DPS pouzdro (napájecí symbol nelze vložit přímo na desku)`);
+      return;
+    }
+    let placedName = '';
+    mutateProject((prev) => {
+      placedName = getNextPartName(prev, deviceset.prefix || 'U');
+      return {
+        ...prev,
+        board: {
+          ...prev.board,
+          elements: [
+            ...prev.board.elements,
+            {
+              id: `el_${placedName}_${Date.now().toString(36)}`,
+              name: placedName,
+              library: libShort,
+              packageName: pkgName,
+              value: deviceset.defaultValue || deviceset.name,
+              x,
+              y,
+              rot,
+              mirrored: false,
+            },
+          ],
+        },
+      };
+    });
+    if (placedName) {
+      setSelectedPartName(placedName);
+      showToast(`Vloženo pouzdro ${placedName} (${pkgName}) přímo na desku — klikněte pro další nebo Esc pro konec`);
+    }
+  };
+
+  const handleDeleteBoardElement = (elementName: string) => {
+    if (project.hasSchematic !== false) {
+      showToast(
+        `Součástku ${elementName} nelze smazat jen na desce — smažte ji ve schématu (${project.name}.sch), aby zůstala zachována F/B konzistence`
+      );
+      return;
+    }
+    mutateProject((prev) => ({
+      ...prev,
+      board: {
+        ...prev.board,
+        elements: prev.board.elements.filter((e) => e.name !== elementName),
+        signals: prev.board.signals
+          .map((sig) => ({
+            ...sig,
+            contactrefs: sig.contactrefs.filter((c) => c.element !== elementName),
+          }))
+          .filter((sig) => sig.contactrefs.length > 0 || sig.wires.length > 0 || sig.polygons.length > 0),
+      },
+    }));
+    if (selectedPartName === elementName) setSelectedPartName(null);
+    showToast(`Součástka ${elementName} odstraněna z desky`);
+  };
+
+  const handleConnectBoardPads = (
+    padA: { element: string; pad: string },
+    padB: { element: string; pad: string },
+    preferredSignalName?: string
+  ) => {
+    if (project.hasSchematic !== false) {
+      showToast('V projektu se schématem vytvářejte elektrické spoje (NET) ve schématu — deska je pevně svázána přes F/B Sync');
+      return;
+    }
+    if (padA.element === padB.element && padA.pad === padB.pad) return;
+    let finalSignalName = '';
+    mutateProject((prev) => {
+      const findSigIdx = (p: { element: string; pad: string }) =>
+        prev.board.signals.findIndex((s) => s.contactrefs.some((c) => c.element === p.element && c.pad === p.pad));
+
+      const idxA = findSigIdx(padA);
+      const idxB = findSigIdx(padB);
+
+      const nextSignals = prev.board.signals.map((s) => ({
+        ...s,
+        contactrefs: [...s.contactrefs],
+        wires: [...s.wires],
+        vias: [...s.vias],
+        polygons: [...s.polygons],
+      }));
+
+      const addRefIfMissing = (refs: { element: string; pad: string }[], p: { element: string; pad: string }) => {
+        if (!refs.some((c) => c.element === p.element && c.pad === p.pad)) {
+          refs.push({ element: p.element, pad: p.pad });
+        }
+      };
+
+      if (idxA >= 0 && idxB >= 0) {
+        if (idxA === idxB) {
+          finalSignalName = nextSignals[idxA].name;
+          return prev;
+        }
+        // Merge signal B into signal A
+        const target = nextSignals[idxA];
+        const source = nextSignals[idxB];
+        source.contactrefs.forEach((c) => addRefIfMissing(target.contactrefs, c));
+        target.wires.push(...source.wires);
+        target.vias.push(...source.vias);
+        target.polygons.push(...source.polygons);
+        nextSignals.splice(idxB, 1);
+        finalSignalName = target.name;
+      } else if (idxA >= 0) {
+        addRefIfMissing(nextSignals[idxA].contactrefs, padB);
+        finalSignalName = nextSignals[idxA].name;
+      } else if (idxB >= 0) {
+        addRefIfMissing(nextSignals[idxB].contactrefs, padA);
+        finalSignalName = nextSignals[idxB].name;
+      } else {
+        const usedNames = new Set(nextSignals.map((s) => s.name.toUpperCase()));
+        let sigName = (preferredSignalName || '').trim();
+        if (!sigName || usedNames.has(sigName.toUpperCase())) {
+          let n = 1;
+          while (usedNames.has(`N$${n}`)) n += 1;
+          sigName = `N$${n}`;
+        }
+        nextSignals.push({
+          name: sigName,
+          contactrefs: [
+            { element: padA.element, pad: padA.pad },
+            { element: padB.element, pad: padB.pad },
+          ],
+          wires: [],
+          vias: [],
+          polygons: [],
+        });
+        finalSignalName = sigName;
+      }
+
+      return {
+        ...prev,
+        board: {
+          ...prev.board,
+          signals: nextSignals,
+        },
+      };
+    });
+    if (finalSignalName) {
+      setHighlightedNetName(finalSignalName);
+      showToast(`Spojeno ${padA.element}.${padA.pad} ↔ ${padB.element}.${padB.pad} (signál ${finalSignalName})`);
+    }
+  };
+
   const handleOpenInvokeModal = (partName: string) => {
     setInvokeModalPart(partName);
   };
@@ -1159,10 +1397,11 @@ export default function App() {
 
   const handleMoveInstancesAndWiresGroup = (
     partMoves: { partName: string; gate?: string; dx: number; dy: number }[],
-    wireMoves: { netName: string; wireId: string; dx: number; dy: number }[]
+    wireMoves: { netName: string; wireId: string; dx: number; dy: number }[],
+    extraMoves?: SchematicExtraGroupMoves
   ) => {
     mutateProject((prev) =>
-      moveSchematicGroupContinuous(prev, editorLibraries, partMoves, wireMoves, false)
+      moveSchematicGroupContinuous(prev, editorLibraries, partMoves, wireMoves, false, extraMoves)
     );
   };
 
@@ -1188,9 +1427,22 @@ export default function App() {
     }));
   };
 
-  const handleDeleteSelectionGroup = (partNames: string[], wires: SelectedSchematicWire[]) => {
+  const handleDeleteSelectionGroup = (
+    partNames: string[],
+    wires: SelectedSchematicWire[],
+    extraDeletes?: {
+      plainTextIds?: string[];
+      plainWireIds?: string[];
+      netLabels?: { netName: string; segIdx: number; labelIdx: number }[];
+    }
+  ) => {
     const delPartSet = new Set(partNames);
     const delWireSet = new Set(wires.map((w) => `${w.netName}::${w.wireId}`));
+    const delTextSet = new Set(extraDeletes?.plainTextIds || []);
+    const delPlainWireSet = new Set(extraDeletes?.plainWireIds || []);
+    const delLabelSet = new Set(
+      (extraDeletes?.netLabels || []).map((l) => `${l.netName}::${l.segIdx}::${l.labelIdx}`)
+    );
     mutateProject((prev) => {
       const cleaned: EagleProject = {
         ...prev,
@@ -1198,13 +1450,25 @@ export default function App() {
           ...prev.schematic,
           parts: prev.schematic.parts.filter((p) => !delPartSet.has(p.name)),
           instances: prev.schematic.instances.filter((i) => !delPartSet.has(i.part)),
+          plainTexts:
+            delTextSet.size === 0
+              ? prev.schematic.plainTexts
+              : prev.schematic.plainTexts.filter((t) => !delTextSet.has(t.id)),
+          plainWires:
+            delPlainWireSet.size === 0
+              ? prev.schematic.plainWires
+              : prev.schematic.plainWires.filter((pw) => !delPlainWireSet.has(pw.id)),
           nets: prev.schematic.nets
             .map((n) => ({
               ...n,
-              segments: n.segments.map((s) => ({
+              segments: n.segments.map((s, sIdx) => ({
                 ...s,
                 wires: s.wires.filter((w) => !delWireSet.has(`${n.name}::${w.id}`)),
                 pinrefs: s.pinrefs.filter((pr) => !delPartSet.has(pr.part)),
+                labels:
+                  delLabelSet.size === 0
+                    ? s.labels
+                    : s.labels.filter((_, lIdx) => !delLabelSet.has(`${n.name}::${sIdx}::${lIdx}`)),
               })),
             }))
             .filter((n) => n.segments.some((s) => s.wires.length > 0 || s.pinrefs.length > 0)),
@@ -1441,6 +1705,35 @@ export default function App() {
       };
     });
   };
+
+  const handleOpenPartAttachments = useCallback((partName: string, attachmentId?: string) => {
+    setAttachmentModalState({ partName, attachmentId });
+  }, []);
+
+  const handleUpdatePartAttachments = useCallback(
+    (partName: string, nextAttachments: EaglePartAttachment[]) => {
+      mutateProject((prev) => ({
+        ...prev,
+        schematic: {
+          ...prev.schematic,
+          parts: prev.schematic.parts.map((p) =>
+            p.name === partName
+              ? {
+                  ...p,
+                  attachments: nextAttachments.length > 0 ? nextAttachments : undefined,
+                }
+              : p
+          ),
+        },
+      }));
+      showToast(
+        nextAttachments.length > 0
+          ? `Uloženy soubory součástky ${partName} (${nextAttachments.length}× příloha)`
+          : `Soubory součástky ${partName} byly odebrány`
+      );
+    },
+    []
+  );
 
   const openInlinePrompt = (title: string, label: string, initialValue: string, onConfirm: (val: string) => void) => {
     setPromptValue(initialValue);
@@ -1959,19 +2252,22 @@ export default function App() {
         ...prev,
         board: {
           ...prev.board,
-          elements: prev.board.elements.map((el) =>
-            el.name !== target.elementName
-              ? el
-              : {
-                  ...el,
-                  smashed: true,
-                  attributes: (el.attributes || []).map((attr) =>
-                    attr.name.toUpperCase() === target.attrName.toUpperCase()
-                      ? { ...attr, x: Number((attr.x + dx).toFixed(4)), y: Number((attr.y + dy).toFixed(4)) }
-                      : attr
-                  ),
-                }
-          ),
+          elements: prev.board.elements.map((el) => {
+            if (el.name !== target.elementName) return el;
+            const smashedEl =
+              el.smashed && el.attributes && el.attributes.length > 0
+                ? el
+                : { ...el, smashed: true, attributes: getDefaultElementAttributeTemplates(el, editorLibraries) };
+            return {
+              ...smashedEl,
+              smashed: true,
+              attributes: (smashedEl.attributes || []).map((attr) =>
+                attr.name.toUpperCase() === target.attrName.toUpperCase()
+                  ? { ...attr, x: Number((attr.x + dx).toFixed(4)), y: Number((attr.y + dy).toFixed(4)) }
+                  : attr
+              ),
+            };
+          }),
         },
       }));
     }
@@ -1993,18 +2289,22 @@ export default function App() {
         ...prev,
         board: {
           ...prev.board,
-          elements: prev.board.elements.map((el) =>
-            el.name !== target.elementName
-              ? el
-              : {
-                  ...el,
-                  attributes: (el.attributes || []).map((attr) =>
-                    attr.name.toUpperCase() === target.attrName.toUpperCase()
-                      ? { ...attr, rot: ((attr.rot || 0) + 90) % 360 }
-                      : attr
-                  ),
-                }
-          ),
+          elements: prev.board.elements.map((el) => {
+            if (el.name !== target.elementName) return el;
+            const smashedEl =
+              el.smashed && el.attributes && el.attributes.length > 0
+                ? el
+                : { ...el, smashed: true, attributes: getDefaultElementAttributeTemplates(el, editorLibraries) };
+            return {
+              ...smashedEl,
+              smashed: true,
+              attributes: (smashedEl.attributes || []).map((attr) =>
+                attr.name.toUpperCase() === target.attrName.toUpperCase()
+                  ? { ...attr, rot: ((attr.rot || 0) + 90) % 360 }
+                  : attr
+              ),
+            };
+          }),
         },
       }));
     }
@@ -2018,6 +2318,34 @@ export default function App() {
         plainTexts: prev.board.plainTexts.filter((t) => t.id !== textId),
       },
     }));
+  };
+
+  const handleDeleteBoardText = (target: SelectedBoardText) => {
+    if (target.kind === 'plain') {
+      handleDeleteBoardPlainText(target.textId);
+      return;
+    }
+    mutateProject((prev) => ({
+      ...prev,
+      board: {
+        ...prev.board,
+        elements: prev.board.elements.map((el) => {
+          if (el.name !== target.elementName) return el;
+          const smashedEl =
+            el.smashed && el.attributes && el.attributes.length > 0
+              ? el
+              : { ...el, smashed: true, attributes: getDefaultElementAttributeTemplates(el, editorLibraries) };
+          return {
+            ...smashedEl,
+            smashed: true,
+            attributes: (smashedEl.attributes || []).map((attr) =>
+              attr.name.toUpperCase() === target.attrName.toUpperCase() ? { ...attr, display: 'off' } : attr
+            ),
+          };
+        }),
+      },
+    }));
+    showToast(`Popisek >${target.attrName} součástky ${target.elementName} byl skryt (Ctrl+Z vrátí zpět)`);
   };
 
   const handleSmashElement = (elementName: string) => {
@@ -2082,11 +2410,12 @@ export default function App() {
   // Board-specific mutations
   const handleMoveElementsAndTracesGroup = (
     elementMoves: { name: string; dx: number; dy: number }[],
-    traceMoves: { signal: string; wireId: string; dx: number; dy: number }[]
+    traceMoves: { signal: string; wireId: string; dx: number; dy: number }[],
+    extraMoves?: BoardExtraGroupMoves
   ) => {
     mutateProject((prev) => ({
       ...prev,
-      board: moveBoardGroupContinuous(prev.board, editorLibraries, elementMoves, traceMoves, false),
+      board: moveBoardGroupContinuous(prev.board, editorLibraries, elementMoves, traceMoves, false, [], extraMoves),
     }));
   };
 
@@ -2138,20 +2467,88 @@ export default function App() {
     showToast(`Šířka všech tras signálu ${signalName} nastavena na ${width} mm`);
   };
 
-  const handleDeleteTracesGroup = (traces: SelectedBoardTrace[]) => {
+  const handleDeleteTracesGroup = (
+    traces: SelectedBoardTrace[],
+    extraDeletes?: {
+      elementNames?: string[];
+      plainTextIds?: string[];
+      signalPolygons?: { signal: string; polygonId: string }[];
+      plainWires?: string[];
+      plainRects?: string[];
+      plainCircles?: string[];
+      plainPolygons?: string[];
+      vias?: { signal: string; viaId: string }[];
+      holes?: string[];
+    }
+  ) => {
     const delSet = new Set(traces.map((t) => `${t.signal}::${t.wireId}`));
+    const delPolySet = new Set((extraDeletes?.signalPolygons || []).map((p) => `${p.signal}::${p.polygonId}`));
+    const delViaSet = new Set((extraDeletes?.vias || []).map((v) => `${v.signal}::${v.viaId}`));
+    const delTextSet = new Set(extraDeletes?.plainTextIds || []);
+    const delPlainWireSet = new Set(extraDeletes?.plainWires || []);
+    const delPlainRectSet = new Set(extraDeletes?.plainRects || []);
+    const delPlainCircleSet = new Set(extraDeletes?.plainCircles || []);
+    const delPlainPolySet = new Set(extraDeletes?.plainPolygons || []);
+    const delHoleSet = new Set(extraDeletes?.holes || []);
+    const delElementSet = new Set(
+      project.hasSchematic === false ? extraDeletes?.elementNames || [] : []
+    );
+
     mutateProject((prev) => ({
       ...prev,
       board: {
         ...prev.board,
+        elements:
+          delElementSet.size === 0
+            ? prev.board.elements
+            : prev.board.elements.filter((el) => !delElementSet.has(el.name)),
+        plainTexts:
+          delTextSet.size === 0
+            ? prev.board.plainTexts
+            : prev.board.plainTexts.filter((t) => !delTextSet.has(t.id)),
+        plainWires:
+          delPlainWireSet.size === 0
+            ? prev.board.plainWires
+            : prev.board.plainWires.filter((pw) => !delPlainWireSet.has(pw.id)),
+        plainRects:
+          delPlainRectSet.size === 0 || !prev.board.plainRects
+            ? prev.board.plainRects
+            : prev.board.plainRects.filter((pr) => !delPlainRectSet.has(pr.id || '')),
+        plainCircles:
+          delPlainCircleSet.size === 0 || !prev.board.plainCircles
+            ? prev.board.plainCircles
+            : prev.board.plainCircles.filter((pc) => !delPlainCircleSet.has(pc.id || '')),
+        plainPolygons:
+          delPlainPolySet.size === 0 || !prev.board.plainPolygons
+            ? prev.board.plainPolygons
+            : prev.board.plainPolygons.filter((pp) => !delPlainPolySet.has(pp.id)),
+        holes:
+          delHoleSet.size === 0
+            ? prev.board.holes
+            : prev.board.holes.filter((h) => !delHoleSet.has(h.id)),
         signals: prev.board.signals.map((s) => ({
           ...s,
+          contactrefs:
+            delElementSet.size === 0
+              ? s.contactrefs
+              : s.contactrefs.filter((c) => !delElementSet.has(c.element)),
           wires: s.wires.filter((w) => !delSet.has(`${s.name}::${w.id}`)),
+          polygons:
+            delPolySet.size === 0
+              ? s.polygons
+              : s.polygons.filter((p) => !delPolySet.has(`${s.name}::${p.id}`)),
+          vias:
+            delViaSet.size === 0
+              ? s.vias
+              : s.vias.filter((v) => !delViaSet.has(`${s.name}::${v.id}`)),
         })),
       },
     }));
     if (selectedBoardTrace && delSet.has(`${selectedBoardTrace.signal}::${selectedBoardTrace.wireId}`)) {
       setSelectedBoardTrace(null);
+    }
+    if (selectedPartName && delElementSet.has(selectedPartName)) {
+      setSelectedPartName(null);
     }
   };
 
@@ -2196,7 +2593,8 @@ export default function App() {
     x2: number,
     y2: number,
     layer: number,
-    width: number
+    width: number,
+    curve?: number
   ) => {
     mutateProject((prev) => {
       const exists = prev.board.signals.some((s) => s.name === signalName);
@@ -2208,12 +2606,67 @@ export default function App() {
         y2,
         width,
         layer,
+        ...(curve && Math.abs(curve) > 0.1 ? { curve } : {}),
       };
       const nextSignals = exists
         ? prev.board.signals.map((s) => (s.name === signalName ? { ...s, wires: [...s.wires, wire] } : s))
         : [...prev.board.signals, { name: signalName, contactrefs: [], wires: [wire], vias: [], polygons: [] }];
       return { ...prev, board: { ...prev.board, signals: nextSignals } };
     });
+  };
+
+  const handleAddTraceSegmentsBatch = (
+    signalName: string,
+    segments: CurvedSegmentSpec[],
+    layer: number,
+    width: number
+  ) => {
+    if (segments.length === 0) return;
+    mutateProject((prev) => {
+      const exists = prev.board.signals.some((s) => s.name === signalName);
+      const stamp = Date.now().toString(36);
+      const newWires = segments
+        .filter((seg) => Math.hypot(seg.x2 - seg.x1, seg.y2 - seg.y1) > 0.02)
+        .map((seg, idx) => ({
+          id: `tr_${stamp}_${idx}_${Math.random().toString(36).slice(2, 5)}`,
+          x1: seg.x1,
+          y1: seg.y1,
+          x2: seg.x2,
+          y2: seg.y2,
+          width,
+          layer,
+          ...(seg.curve && Math.abs(seg.curve) > 0.1 ? { curve: seg.curve } : {}),
+        }));
+      if (newWires.length === 0) return prev;
+      const nextSignals = exists
+        ? prev.board.signals.map((s) => (s.name === signalName ? { ...s, wires: [...s.wires, ...newWires] } : s))
+        : [...prev.board.signals, { name: signalName, contactrefs: [], wires: newWires, vias: [], polygons: [] }];
+      return { ...prev, board: { ...prev.board, signals: nextSignals } };
+    });
+  };
+
+  const handleConvertBoardToHandDrawn = (style: 'rounded' | 'hand_drawn') => {
+    const totalWires = project.board.signals.reduce((acc, s) => acc + s.wires.length, 0);
+    if (totalWires === 0) {
+      showToast('Na desce zatím nejsou žádné měděné trasy k zaoblení.');
+      return;
+    }
+    const res = applyHandDrawnStyleToBoard(
+      project,
+      allLibraries,
+      routeConfig,
+      style,
+      routeConfig.handDrawnCurvature ?? 0.78
+    );
+    mutateProject((prev) => ({
+      ...prev,
+      board: res.board,
+    }));
+    showToast(
+      style === 'hand_drawn'
+        ? `Trasy převedeny do režimu Hand-Drawn (${res.curvedSegmentsCount} zaoblených oblouků · Undo Ctrl+Z)`
+        : `Rohy tras zaobleny (${res.curvedSegmentsCount} kruhových oblouků · Undo Ctrl+Z)`
+    );
   };
 
   const handleAddVia = (signalName: string, x: number, y: number) => {
@@ -2485,28 +2938,110 @@ export default function App() {
     showToast('Všechny měděné spoje a prokovy odstraněny (RIPUP ;)');
   };
 
-  const handleRunAutorouter = () => {
-    const res = autorouteBoard(project, editorLibraries, routeConfig);
-    if (res.routedCount === 0 && res.unroutedCount === 0) {
-      showToast('Všechny airwires jsou již propojeny');
+  const handleStopQuickAutorouter = () => {
+    quickRouteAbortRef.current?.abort();
+  };
+
+  const handleRunAutorouter = async () => {
+    if (quickRoutingHud) {
+      quickRouteAbortRef.current?.abort();
       return;
     }
-    if (res.routedCount === 0 && res.unroutedCount > 0) {
-      showToast(
-        `PathFinder AutoRouter nemohl najít bezkolizní cestu pro ${res.unroutedCount} spojů (zkuste otevřít Varianty & PathFinder nebo snížit Clearance)`
-      );
-      return;
-    }
-    mutateProject(() => res.project);
+
+    const baseSnapshot = project;
     setMode('board');
-    if (res.unroutedCount > 0) {
-      showToast(
-        `PathFinder AutoRouter (${res.winningVariant}): ${res.routedCount} spojů, ${res.viaCount} prokovů, ${res.ripupIterations} rip-up (${res.unroutedCount} nepropojeno bez křížení)`
+
+    const controller = new AbortController();
+    quickRouteAbortRef.current = controller;
+
+    let bestProgressPct = -1;
+    let latestPreviewProject: EagleProject | null = null;
+    let activeThreadsNow = 1;
+
+    setQuickRoutingHud({
+      label: 'PathFinder AutoRouter',
+      phase: 'Inicializace Web Workerů…',
+      pct: 0,
+      routed: 0,
+      total: 0,
+      vias: 0,
+      activeThreads: 1,
+    });
+
+    try {
+      const results = await runSmartAutorouterAsync(
+        baseSnapshot,
+        editorLibraries,
+        {
+          ...routeConfig,
+          effort: routeConfig.effort || 'medium',
+        },
+        {
+          signal: controller.signal,
+          onActiveThreadsChange: (active) => {
+            activeThreadsNow = Math.max(1, active);
+          },
+          onVariantUpdate: (v) => {
+            if (!v.project) return;
+            // Stream the leading variant's live PCB routing state directly onto the Board Canvas!
+            if (v.completionPct >= bestProgressPct || v.status === 'done') {
+              bestProgressPct = v.completionPct;
+              latestPreviewProject = v.project;
+              setProject(v.project);
+              setQuickRoutingHud({
+                label: v.label,
+                phase: v.status === 'done' ? 'Hotovo' : v.phaseLabel || 'PathFinder',
+                pct: v.completionPct,
+                routed: v.routedCount,
+                total: v.totalAirwires,
+                vias: v.viaCount,
+                activeThreads: activeThreadsNow,
+              });
+            }
+          },
+        }
       );
-    } else {
-      showToast(
-        `PathFinder AutoRouter (${res.winningVariant}): 100 % propojeno (${res.routedCount} spojů, ${res.viaCount} prokovů, 0 křížení)`
-      );
+
+      const winner = results.find((r) => r.status === 'done' && r.project) || results.find((r) => r.project);
+      const finalChosenProject = winner?.project || latestPreviewProject;
+
+      if (!winner || (winner.routedCount === 0 && winner.unroutedCount === 0)) {
+        setProject(baseSnapshot);
+        showToast('Všechny airwires jsou již propojeny');
+        return;
+      }
+
+      if (winner.routedCount === 0 && winner.unroutedCount > 0) {
+        setProject(baseSnapshot);
+        showToast(
+          `PathFinder AutoRouter nemohl najít bezkolizní cestu pro ${winner.unroutedCount} spojů (zkuste otevřít Varianty & PathFinder nebo snížit Clearance)`
+        );
+        return;
+      }
+
+      if (finalChosenProject) {
+        // Restore baseSnapshot into historyPast and commit finalChosenProject cleanly for Ctrl+Z Undo
+        setHistoryPast((h) => [...h.slice(-24), baseSnapshot]);
+        setHistoryFuture([]);
+        setProject({
+          ...finalChosenProject,
+          revision: (baseSnapshot.revision || 1) + 1,
+          updatedAt: new Date().toISOString(),
+        });
+      }
+
+      if (winner.unroutedCount > 0) {
+        showToast(
+          `PathFinder AutoRouter (${winner.label}): ${winner.routedCount}/${winner.totalAirwires} spojů (${winner.completionPct}%), ${winner.viaCount} prokovů (${winner.unroutedCount} zbývá)`
+        );
+      } else {
+        showToast(
+          `PathFinder AutoRouter (${winner.label}): 100 % propojeno (${winner.routedCount} spojů, ${winner.viaCount} prokovů, 0 křížení)`
+        );
+      }
+    } finally {
+      setQuickRoutingHud(null);
+      quickRouteAbortRef.current = null;
     }
   };
 
@@ -2550,19 +3085,25 @@ export default function App() {
     showToast(`DRC dokončeno (${res.length} nálezů) · Deska ${nextW}×${nextH} mm`);
   };
 
-  const handleOpenNetClasses = (focusSignal?: string | null) => {
-    setNetClassesFocusSignal(focusSignal ?? highlightedNetName ?? null);
+  const handleOpenNetClasses = (
+    focusSignal?: string | null,
+    tab: 'nets' | 'classes' | 'diffpairs' | 'matrix' = 'nets'
+  ) => {
+    setNetClassesInitialTab(tab);
+    setNetClassesFocusSignal(tab === 'matrix' ? null : (focusSignal ?? highlightedNetName ?? null));
     setNetClassesModalOpen(true);
   };
 
   const handleSaveNetRules = (payload: {
     netClasses: EagleNetClass[];
+    classClearanceMatrix: Record<string, number>;
     netRuleOverrides: Record<string, EagleNetRuleOverride>;
     diffPairs: EagleDifferentialPair[];
   }) => {
     mutateProject((prev) => ({
       ...prev,
       netClasses: payload.netClasses,
+      classClearanceMatrix: payload.classClearanceMatrix,
       netRuleOverrides: payload.netRuleOverrides,
       diffPairs: payload.diffPairs,
       schematic: {
@@ -2573,8 +3114,9 @@ export default function App() {
         }),
       },
     }));
+    const customPairs = Object.keys(payload.classClearanceMatrix || {}).length;
     showToast(
-      `Pravidla tras uložena (${payload.netClasses.length} tříd, ${Object.keys(payload.netRuleOverrides).length} tras, ${payload.diffPairs.length} diff párů)`
+      `Pravidla tras uložena (${payload.netClasses.length} tříd${customPairs > 0 ? `, ${customPairs} párů matice` : ''}, ${Object.keys(payload.netRuleOverrides).length} tras, ${payload.diffPairs.length} diff párů)`
     );
   };
 
@@ -2587,11 +3129,13 @@ export default function App() {
         const merged: EagleNetRuleOverride = {
           ...(nextOverrides[signalName] || {}),
           ...patch,
+          signalName,
         };
         (Object.keys(merged) as Array<keyof EagleNetRuleOverride>).forEach((k) => {
           if (merged[k] === undefined) delete merged[k];
         });
-        if (Object.keys(merged).length === 0) delete nextOverrides[signalName];
+        const remainingKeys = Object.keys(merged).filter((k) => k !== 'signalName');
+        if (remainingKeys.length === 0) delete nextOverrides[signalName];
         else nextOverrides[signalName] = merged;
       }
       return {
@@ -2617,9 +3161,27 @@ export default function App() {
     const arg = parts.slice(1).join(' ');
 
     if (cmd === 'ADD') {
-      setMode('schematic');
-      setAddDialogOpen(true);
+      if (project.hasSchematic === false) {
+        setMode('board');
+        setAddDialogOpen(true);
+      } else {
+        setMode('schematic');
+        setAddDialogOpen(true);
+      }
+    } else if (cmd === 'SIGNAL' || cmd === 'AIRWIRE') {
+      if (project.hasSchematic === false) {
+        setMode('board');
+        setBoardTool('signal');
+      } else {
+        showToast('V projektu se schématem vytvářejte spoje (NET) ve schématu');
+        setMode('schematic');
+        setSchematicTool('net');
+      }
     } else if (cmd === 'INVOKE') {
+      if (project.hasSchematic === false) {
+        showToast('INVOKE vyžaduje schéma (.sch) — tento projekt je samostatná deska');
+        return;
+      }
       setMode('schematic');
       if (arg) {
         const target = project.schematic.parts.find((p) => p.name.toUpperCase() === arg.trim().toUpperCase());
@@ -2634,6 +3196,9 @@ export default function App() {
     } else if (cmd === 'BOARD' || cmd === 'BRD') {
       setMode('board');
     } else if (cmd === 'SCHEMATIC' || cmd === 'SCH') {
+      if (project.hasSchematic === false) {
+        showToast(`Projekt ${project.name} je samostatná deska bez schématu (.brd)`);
+      }
       setMode('schematic');
     } else if (cmd === 'LIBRARY' || cmd === 'LBR') {
       setMode('library');
@@ -2747,8 +3312,18 @@ export default function App() {
       const res = runErc(project, editorLibraries);
       setErcViolations(res);
       showToast(`ERC dokončeno: ${res.length} upozornění/chyb`);
-    } else if (cmd === 'DRC') {
+    } else if (cmd === 'DRC' || cmd === 'DRU') {
       setDrcDialogOpen(true);
+    } else if (cmd === 'ATTACH' || cmd === 'ROM' || cmd === 'JED' || cmd === 'PLD') {
+      const targetName = arg ? arg.trim().toUpperCase() : selectedPartName;
+      const found = targetName
+        ? project.schematic.parts.find((p) => p.name.toUpperCase() === targetName.toUpperCase())
+        : project.schematic.parts[0];
+      if (found) {
+        handleOpenPartAttachments(found.name);
+      } else {
+        showToast('Vyberte nejprve součástku nebo zadejte např. ATTACH U1');
+      }
     } else if (cmd === 'CLASS' || cmd === 'NETCLASS' || cmd === 'DIFFPAIR') {
       handleOpenNetClasses(arg ? arg.trim().toUpperCase() : highlightedNetName);
     } else if (cmd === 'RATSNEST') {
@@ -2809,78 +3384,187 @@ export default function App() {
   // =========================================================================
   // Project, Library, XML Import & Git Sync Handlers
   // =========================================================================
-  const handleCreateNewProject = async (name: string, description: string) => {
+  const handleCreateNewProject = async (
+    name: string,
+    description: string,
+    projectKind: 'paired' | 'board-only' = 'paired'
+  ) => {
+    if (saveTimerRef.current) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
     const id = `proj_${name.replace(/[^a-zA-Z0-9_\-]/g, '_').toLowerCase().slice(0, 40)}_${Date.now().toString(36)}`;
+    const hasSchematic = projectKind !== 'board-only';
     const fresh: EagleProject = {
       id,
       name,
       description,
       eagleVersion: '9.6.2',
+      hasSchematic,
       revision: 1,
       updatedAt: new Date().toISOString(),
-      schematic: {
-        grid: { distance: 2.54, unit: 'mm', display: true, style: 'lines', multiple: 1, altDistance: 1.27 },
-        parts: [],
-        instances: [],
-        nets: [],
-        plainWires: [
-          { id: 'f1', x1: -10, y1: -50, x2: 145, y2: -50, width: 0.254, layer: 94 },
-          { id: 'f2', x1: 145, y1: -50, x2: 145, y2: 55, width: 0.254, layer: 94 },
-          { id: 'f3', x1: 145, y1: 55, x2: -10, y2: 55, width: 0.254, layer: 94 },
-          { id: 'f4', x1: -10, y1: 55, x2: -10, y2: -50, width: 0.254, layer: 94 },
-        ],
-        plainTexts: [{ id: 't1', x: 95, y: -46, size: 2.2, layer: 94, value: name.toUpperCase() }],
-      },
-      board: {
-        grid: { distance: 1.27, unit: 'mm', display: true, style: 'lines', multiple: 1, altDistance: 0.254 },
-        widthMm: 60,
-        heightMm: 40,
-        plainWires: [
-          { id: 'd1', x1: 0, y1: 0, x2: 60, y2: 0, width: 0.15, layer: 20 },
-          { id: 'd2', x1: 60, y1: 0, x2: 60, y2: 40, width: 0.15, layer: 20 },
-          { id: 'd3', x1: 60, y1: 40, x2: 0, y2: 40, width: 0.15, layer: 20 },
-          { id: 'd4', x1: 0, y1: 40, x2: 0, y2: 0, width: 0.15, layer: 20 },
-        ],
-        plainTexts: [],
-        holes: [],
-        elements: [],
-        signals: [],
-        drc: { minClearanceMm: 0.2, minTraceWidthMm: 0.15, minDrillMm: 0.3, boardEdgeClearanceMm: 0.5 },
-      },
+      schematic: createEmptySchematic(name),
+      board: createEmptyBoard(60, 40),
     };
+    lastSavedRevisionRef.current = 0;
     setProject(fresh);
+    setHistoryPast([]);
+    setHistoryFuture([]);
+    setSelectedPartName(null);
+    setSelectedBoardTrace(null);
+    setSelectedSchematicWire(null);
+    setHighlightedNetName(null);
+    setIsolatedSignals([]);
+    setIsolateModeActive(false);
+    setErcViolations([]);
+    setDrcViolations([]);
+    setPendingAddPart(null);
+    setPendingInvokeGate(null);
+    setActiveSheet(1);
+    setProjectEmbeddedLibraries([]);
+    setMode(hasSchematic ? 'schematic' : 'board');
+    if (uid) {
+      await triggerCloudAndGitSave(fresh, allLibraries);
+    }
+    showToast(
+      hasSchematic
+        ? `Vytvořen projekt ${name} (${name}.sch + ${name}.brd · F/B Sync aktivní)`
+        : `Vytvořena samostatná deska ${name}.brd (bez schématu — součástky vkládejte přímo na DPS přes ADD)`
+    );
+  };
+
+  const handleLoadSampleProject = (templateId: string, openMode: 'schematic' | 'board' = 'board') => {
+    const tpl = SAMPLE_PROJECT_TEMPLATES.find((t) => t.id === templateId);
+    if (!tpl) return;
+    if (saveTimerRef.current) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    openRequestSeqRef.current += 1;
+    setProjectLoadingName(null);
+    lastSavedRevisionRef.current = 0;
+    const loaded: EagleProject = { ...tpl.create(), hasSchematic: true };
+    setProject(loaded);
     setHistoryPast([]);
     setHistoryFuture([]);
     setIsolatedSignals([]);
     setIsolateModeActive(false);
-    setMode('schematic');
+    setActiveSheet(1);
+    setSelectedPartName(null);
+    setSelectedBoardTrace(null);
+    setSelectedSchematicWire(null);
+    setHighlightedNetName(null);
+    setPendingAddPart(null);
+    setPendingInvokeGate(null);
+    setErcViolations([]);
+    setDrcViolations([]);
     setProjectEmbeddedLibraries([]);
-    if (uid) {
-      await triggerCloudAndGitSave(fresh, allLibraries);
-    }
-    showToast(`Vytvořen nový projekt ${name}`);
+    setMode(openMode);
+    showToast(
+      `Načten vzorový projekt ${loaded.name} (${tpl.category}) — vyzkoušejte Net Classes, AutoRouter a DRC`
+    );
   };
 
-  const handleOpenCloudProject = (projectId: string) => {
+  const handleOpenCloudProject = async (projectId: string, targetMode?: 'schematic' | 'board') => {
     const meta = cloudProjects.find((p) => p.id === projectId);
     if (!meta) return;
-    lastSavedRevisionRef.current = 0;
-    setProjectEmbeddedLibraries([]);
-    setIsolatedSignals([]);
-    setIsolateModeActive(false);
-    setProject((prev) => ({
-      ...prev,
-      id: meta.id,
-      name: meta.name,
-      description: meta.description,
-      eagleVersion: meta.eagleVersion,
-      gitRepo: meta.gitRepo,
-      gitBranch: meta.gitBranch,
-      gitPath: meta.gitPath,
-      gitLastCommitSha: meta.gitLastCommitSha,
-    }));
-    setMode('schematic');
-    showToast(`Načítám projekt ${meta.name} z cloudu...`);
+
+    // If this project is ALREADY loaded in memory, just switch directly to the requested file view
+    if (project.id === projectId && !projectLoadingName) {
+      if (project.hasSchematic === false) {
+        setMode('board');
+      } else {
+        setMode(targetMode || 'schematic');
+      }
+      return;
+    }
+
+    if (saveTimerRef.current) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+
+    const reqSeq = ++openRequestSeqRef.current;
+    setProjectLoadingName(meta.name);
+    setPendingAddPart(null);
+    setPendingInvokeGate(null);
+
+    try {
+      if (!uid) {
+        throw new Error('Pro načtení cloudového projektu musíte být přihlášeni.');
+      }
+      const loaded = await loadProjectFromCloud(uid, projectId, meta);
+      if (openRequestSeqRef.current !== reqSeq) return;
+
+      const mergedLibs = [...loaded.embeddedLibraries, ...cloudLibraries, ...builtInLibraries];
+      const baseSchematic = loaded.hasSchematic
+        ? loaded.parsedSchematic || createEmptySchematic(meta.name)
+        : createEmptySchematic(meta.name);
+      const baseBoard = loaded.parsedBoard || createEmptyBoard(60, 40);
+
+      let nextProj: EagleProject = {
+        id: meta.id,
+        name: meta.name,
+        description: meta.description,
+        eagleVersion: meta.eagleVersion || '9.6.2',
+        hasSchematic: loaded.hasSchematic,
+        schematic: baseSchematic,
+        board: baseBoard,
+        netClasses: loaded.netClasses,
+        classClearanceMatrix: loaded.classClearanceMatrix,
+        gitRepo: meta.gitRepo,
+        gitBranch: meta.gitBranch,
+        gitPath: meta.gitPath,
+        gitLastCommitSha: meta.gitLastCommitSha,
+        lastEditedByDevice: loaded.updatedByDevice || meta.lastEditedByDevice,
+        revision: loaded.revision,
+        updatedAt: meta.updatedAt || new Date().toISOString(),
+      };
+
+      // If a paired project has .sch without .brd yet, synthesize its board cleanly from its own schematic
+      if (loaded.hasSchematic && loaded.parsedSchematic && !loaded.parsedBoard) {
+        nextProj = syncSchematicToBoard(nextProj, mergedLibs);
+      }
+
+      isRemoteUpdateRef.current = true;
+      lastSavedRevisionRef.current = nextProj.revision;
+      setProjectEmbeddedLibraries(loaded.embeddedLibraries);
+      setProject(nextProj);
+      setHistoryPast([]);
+      setHistoryFuture([]);
+      setSelectedPartName(null);
+      setSelectedBoardTrace(null);
+      setSelectedSchematicWire(null);
+      setHighlightedNetName(null);
+      setIsolatedSignals([]);
+      setIsolateModeActive(false);
+      setErcViolations([]);
+      setDrcViolations([]);
+      setActiveSheet(1);
+      setCloudSyncState('synced');
+
+      const resolvedMode: EditorMode = nextProj.hasSchematic === false ? 'board' : targetMode || 'schematic';
+      setMode(resolvedMode);
+      window.setTimeout(() => {
+        isRemoteUpdateRef.current = false;
+      }, 200);
+
+      showToast(
+        nextProj.hasSchematic === false
+          ? `Otevřena samostatná deska ${meta.name}.brd (${nextProj.board.elements.length} součástek)`
+          : `Otevřen projekt ${meta.name} (${nextProj.schematic.parts.length} součástek · ${meta.name}.sch + ${meta.name}.brd)`
+      );
+    } catch (err) {
+      if (openRequestSeqRef.current !== reqSeq) return;
+      console.error('Failed to load project from cloud:', err);
+      showToast(
+        err instanceof Error ? `Nepodařilo se načíst projekt ${meta.name}: ${err.message}` : `Chyba načítání projektu ${meta.name}`
+      );
+    } finally {
+      if (openRequestSeqRef.current === reqSeq) {
+        setProjectLoadingName(null);
+      }
+    }
   };
 
   const handleDeleteProject = async (projectId: string) => {
@@ -3041,12 +3725,14 @@ export default function App() {
       schematic: EagleProject['schematic'];
       embeddedLibraries: EagleLibrary[];
       netClasses?: EagleNetClass[];
+      classClearanceMatrix?: Record<string, number>;
     } | null = null;
     let parsedBrd: {
       name: string;
       board: EagleProject['board'];
       embeddedLibraries: EagleLibrary[];
       netClasses?: EagleNetClass[];
+      classClearanceMatrix?: Record<string, number>;
     } | null = null;
     const newlyAddedLibs: EagleLibrary[] = [];
 
@@ -3068,23 +3754,39 @@ export default function App() {
           importedLibsCount += 1;
           totalImportedDevices += Object.keys(lib.devicesets).length;
         } else if (lower.endsWith('.sch')) {
-          const { schematic, embeddedLibraries, netClasses } = parseSchematicXml(text);
+          const { schematic, embeddedLibraries, netClasses, classClearanceMatrix } = parseSchematicXml(text);
           parsedSch = {
             name: file.name.replace(/\.sch$/i, ''),
             schematic,
             embeddedLibraries,
             netClasses,
+            classClearanceMatrix,
           };
         } else if (lower.endsWith('.brd')) {
-          const { board, embeddedLibraries, netClasses } = parseBoardXml(text);
+          const { board, embeddedLibraries, netClasses, classClearanceMatrix } = parseBoardXml(text);
           parsedBrd = {
             name: file.name.replace(/\.brd$/i, ''),
             board,
             embeddedLibraries,
             netClasses,
+            classClearanceMatrix,
           };
         } else if (lower.endsWith('.epf')) {
           importedEpfCount += 1;
+        } else if (lower.endsWith('.dru')) {
+          const parsedDru = parseEagleDruFile(text, file.name);
+          mutateProject((prev) => ({
+            ...prev,
+            board: {
+              ...prev.board,
+              drc: parsedDru.drc,
+            },
+          }));
+          handleUpdateRouteConfig(parsedDru.suggestedRouteConfig);
+          showToast(
+            `Načtena pravidla Autodesk EAGLE DRU (${file.name}): Clearance ${parsedDru.drc.minClearanceMm} mm, Width ${parsedDru.drc.minTraceWidthMm} mm, Drill ${parsedDru.drc.minDrillMm} mm`
+          );
+          if (files.length === 1) return;
         } else if (lower.endsWith('.xml')) {
           // Auto-detect EAGLE XML root type
           if (text.includes('<library')) {
@@ -3098,11 +3800,23 @@ export default function App() {
             importedLibsCount += 1;
             totalImportedDevices += Object.keys(lib.devicesets).length;
           } else if (text.includes('<schematic')) {
-            const { schematic, embeddedLibraries, netClasses } = parseSchematicXml(text);
-            parsedSch = { name: file.name.replace(/\.xml$/i, ''), schematic, embeddedLibraries, netClasses };
+            const { schematic, embeddedLibraries, netClasses, classClearanceMatrix } = parseSchematicXml(text);
+            parsedSch = {
+              name: file.name.replace(/\.xml$/i, ''),
+              schematic,
+              embeddedLibraries,
+              netClasses,
+              classClearanceMatrix,
+            };
           } else if (text.includes('<board')) {
-            const { board, embeddedLibraries, netClasses } = parseBoardXml(text);
-            parsedBrd = { name: file.name.replace(/\.xml$/i, ''), board, embeddedLibraries, netClasses };
+            const { board, embeddedLibraries, netClasses, classClearanceMatrix } = parseBoardXml(text);
+            parsedBrd = {
+              name: file.name.replace(/\.xml$/i, ''),
+              board,
+              embeddedLibraries,
+              netClasses,
+              classClearanceMatrix,
+            };
           }
         }
       } catch (err) {
@@ -3136,52 +3850,66 @@ export default function App() {
 
     const mergedLibs = [...embeddedAll, ...newlyAddedLibs, ...cloudLibraries, ...builtInLibraries];
 
-    // Import paired .sch + .brd (or single .sch / .brd) as a cleanly saved EAGLE project
+    // Import paired .sch + .brd (or standalone .sch / standalone .brd) as a cleanly isolated EAGLE project
     if (parsedSch || parsedBrd) {
-      const projName = parsedSch?.name || parsedBrd?.name || project.name;
+      if (saveTimerRef.current) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+      const projName = parsedSch?.name || parsedBrd?.name || 'Imported_Design';
       const newProjectId = `proj_${projName.replace(/[^a-zA-Z0-9_\-]/g, '_').toLowerCase().slice(0, 38)}_${Date.now().toString(36)}`;
+      const hasSchematic = Boolean(parsedSch);
 
       const importedClasses = parsedBrd?.netClasses || parsedSch?.netClasses;
+      const importedMatrix = {
+        ...(parsedSch?.classClearanceMatrix || {}),
+        ...(parsedBrd?.classClearanceMatrix || {}),
+      };
+
+      // NEVER inherit schematic or board data from the previously open project!
       let importedProject: EagleProject = {
-        ...project,
         id: newProjectId,
         name: projName,
-        description: `Importováno z Autodesk EAGLE (${[
-          parsedSch ? '.sch' : null,
-          parsedBrd ? '.brd' : null,
-          importedEpfCount > 0 ? '.epf' : null,
-        ]
-          .filter(Boolean)
-          .join(' + ')})`,
+        description: hasSchematic
+          ? `Importováno z Autodesk EAGLE (${[
+              parsedSch ? '.sch' : null,
+              parsedBrd ? '.brd' : null,
+              importedEpfCount > 0 ? '.epf' : null,
+            ]
+              .filter(Boolean)
+              .join(' + ')})`
+          : `Samostatná deska bez schématu — importováno z Autodesk EAGLE (.brd${importedEpfCount > 0 ? ' + .epf' : ''})`,
+        eagleVersion: '9.6.2',
+        hasSchematic,
         revision: 1,
         updatedAt: new Date().toISOString(),
-        schematic: parsedSch ? parsedSch.schematic : project.schematic,
-        board: parsedBrd ? parsedBrd.board : project.board,
-        netClasses: importedClasses && importedClasses.length > 0 ? importedClasses : project.netClasses,
+        schematic: parsedSch ? parsedSch.schematic : createEmptySchematic(projName),
+        board: parsedBrd ? parsedBrd.board : createEmptyBoard(80, 60),
+        netClasses: importedClasses && importedClasses.length > 0 ? importedClasses : undefined,
+        classClearanceMatrix: Object.keys(importedMatrix).length > 0 ? importedMatrix : undefined,
       };
 
       // Only synthesize board elements from schematic when .brd was NOT provided alongside .sch
       if (parsedSch && !parsedBrd) {
-        importedProject = syncSchematicToBoard(
-          {
-            ...importedProject,
-            board: {
-              ...importedProject.board,
-              elements: [],
-              signals: [],
-            },
-          },
-          mergedLibs
-        );
+        importedProject = syncSchematicToBoard(importedProject, mergedLibs);
       }
 
+      lastSavedRevisionRef.current = 0;
       setProject(importedProject);
       setHistoryPast([]);
       setHistoryFuture([]);
       setSelectedPartName(null);
       setSelectedSchematicWire(null);
       setSelectedBoardTrace(null);
-      setMode(parsedSch ? 'schematic' : 'board');
+      setHighlightedNetName(null);
+      setIsolatedSignals([]);
+      setIsolateModeActive(false);
+      setErcViolations([]);
+      setDrcViolations([]);
+      setPendingAddPart(null);
+      setPendingInvokeGate(null);
+      setActiveSheet(1);
+      setMode(hasSchematic ? 'schematic' : 'board');
 
       if (uid) {
         await triggerCloudAndGitSave(importedProject, mergedLibs);
@@ -3190,8 +3918,8 @@ export default function App() {
 
     const summary: string[] = [];
     if (parsedSch && parsedBrd) summary.push(`projekt ${parsedSch.name} (.sch + .brd)`);
-    else if (parsedSch) summary.push(`schéma ${parsedSch.name}.sch`);
-    else if (parsedBrd) summary.push(`deska ${parsedBrd.name}.brd`);
+    else if (parsedSch) summary.push(`schéma ${parsedSch.name}.sch (s novou deskou .brd)`);
+    else if (parsedBrd) summary.push(`samostatná deska ${parsedBrd.name}.brd (bez schématu)`);
     if (importedLibsCount > 0) summary.push(`${importedLibsCount}× knihovna .lbr (${totalImportedDevices} součástek)`);
     if (importedEpfCount > 0 && !parsedSch && !parsedBrd) summary.push('konfigurace .epf');
 
@@ -3207,8 +3935,8 @@ export default function App() {
     files: Array<{ path: string; name: string; ext: 'sch' | 'brd' | 'lbr'; content: string }>;
     repoLabel: string;
   }) => {
-    let schLoaded = false;
-    let brdLoaded = false;
+    let parsedSch: { name: string; schematic: EagleProject['schematic']; embeddedLibraries: EagleLibrary[]; netClasses?: EagleNetClass[]; classClearanceMatrix?: Record<string, number> } | null = null;
+    let parsedBrd: { name: string; board: EagleProject['board']; embeddedLibraries: EagleLibrary[]; netClasses?: EagleNetClass[]; classClearanceMatrix?: Record<string, number> } | null = null;
     let lbrCount = 0;
 
     for (const f of payload.files) {
@@ -3218,37 +3946,64 @@ export default function App() {
           lib.sourceRepo = payload.repoLabel;
           await handleSaveLibrary(lib);
           lbrCount += 1;
-        } else if (f.ext === 'sch' && !schLoaded) {
-          const { schematic, embeddedLibraries } = parseSchematicXml(f.content);
-          mutateProject((prev) => ({
-            ...prev,
-            name: f.name.replace(/\.sch$/i, ''),
-            schematic,
-            gitRepo: payload.repoLabel,
-            gitLastCommitSha: payload.headSha,
-          }));
-          if (embeddedLibraries.length > 0) {
-            setProjectEmbeddedLibraries((prev) => [...prev, ...embeddedLibraries]);
-          }
-          schLoaded = true;
-        } else if (f.ext === 'brd' && !brdLoaded) {
-          const { board, embeddedLibraries } = parseBoardXml(f.content);
-          mutateProject((prev) => ({
-            ...prev,
-            board,
-            gitRepo: payload.repoLabel,
-            gitLastCommitSha: payload.headSha,
-          }));
-          if (embeddedLibraries.length > 0) {
-            setProjectEmbeddedLibraries((prev) => [...prev, ...embeddedLibraries]);
-          }
-          brdLoaded = true;
+        } else if (f.ext === 'sch' && !parsedSch) {
+          const parsed = parseSchematicXml(f.content);
+          parsedSch = { name: f.name.replace(/\.sch$/i, ''), ...parsed };
+        } else if (f.ext === 'brd' && !parsedBrd) {
+          const parsed = parseBoardXml(f.content);
+          parsedBrd = { name: f.name.replace(/\.brd$/i, ''), ...parsed };
         }
       } catch {
         // skip unsupported or corrupted file
       }
     }
-    showToast(`Git Pull dokončen: ${lbrCount} knihoven .lbr${schLoaded ? ', schéma .sch' : ''}${brdLoaded ? ', deska .brd' : ''}`);
+
+    if (parsedSch || parsedBrd) {
+      const projName = parsedSch?.name || parsedBrd?.name || 'Git_Project';
+      const hasSchematic = Boolean(parsedSch);
+      const embeddedAll = [...(parsedSch?.embeddedLibraries || []), ...(parsedBrd?.embeddedLibraries || [])];
+      setProjectEmbeddedLibraries(embeddedAll);
+      const mergedLibs = [...embeddedAll, ...cloudLibraries, ...builtInLibraries];
+      const importedClasses = parsedBrd?.netClasses || parsedSch?.netClasses;
+      const importedMatrix = {
+        ...(parsedSch?.classClearanceMatrix || {}),
+        ...(parsedBrd?.classClearanceMatrix || {}),
+      };
+
+      let pulledProject: EagleProject = {
+        id: `proj_${projName.replace(/[^a-zA-Z0-9_\-]/g, '_').toLowerCase().slice(0, 38)}_${Date.now().toString(36)}`,
+        name: projName,
+        description: `Načteno z Gitu (${payload.repoLabel})`,
+        eagleVersion: '9.6.2',
+        hasSchematic,
+        revision: 1,
+        updatedAt: new Date().toISOString(),
+        schematic: parsedSch ? parsedSch.schematic : createEmptySchematic(projName),
+        board: parsedBrd ? parsedBrd.board : createEmptyBoard(80, 60),
+        netClasses: importedClasses && importedClasses.length > 0 ? importedClasses : undefined,
+        classClearanceMatrix: Object.keys(importedMatrix).length > 0 ? importedMatrix : undefined,
+        gitRepo: payload.repoLabel,
+        gitLastCommitSha: payload.headSha,
+      };
+      if (parsedSch && !parsedBrd) {
+        pulledProject = syncSchematicToBoard(pulledProject, mergedLibs);
+      }
+      setProject(pulledProject);
+      setHistoryPast([]);
+      setHistoryFuture([]);
+      setSelectedPartName(null);
+      setSelectedBoardTrace(null);
+      setSelectedSchematicWire(null);
+      setMode(hasSchematic ? 'schematic' : 'board');
+      if (uid) {
+        await triggerCloudAndGitSave(pulledProject, mergedLibs);
+      }
+    }
+    showToast(
+      `Git Pull dokončen: ${lbrCount} knihoven .lbr${parsedSch ? `, schéma ${parsedSch.name}.sch` : ''}${
+        parsedBrd ? `, deska ${parsedBrd.name}.brd` : ''
+      }`
+    );
   };
 
   const handleQuickPushLibraryToGit = async (lib: EagleLibrary) => {
@@ -3609,6 +4364,8 @@ export default function App() {
         zoom: 'LUPA / ZOOM WINDOW (Z): Tažením označte obdélník, který se přiblíží na celé okno · Levý klik = přiblížit · Pravý klik / Alt+klik = oddálit · F2 = celá deska',
         show: 'SHOW (S): Klikněte na pad nebo trasu pro zvýraznění · Ctrl+klik přidá signál do izolovaného režimu (Esc = zobrazit vše)',
         group: 'GROUP (G): AutoCAD výběr — zleva doprava (modré) vybere jen celé součástky a trasy, zprava doleva (zelené) i částečně dotčené',
+        add: 'ADD (A) [Deska bez schématu]: Klikněte na desku pro vložení vybraného pouzdra · Pravý klik = otočit 90° · Esc = konec',
+        signal: 'SIGNAL (Airwire) [Deska bez schématu]: Klikněte na první pad a poté na druhý pad pro propojení elektrickým signálem (vytvoří Airwire pro AutoRouter/ROUTE)',
         move: 'MOVE (M): Přesouvejte pouzdra, trasy i popisky za jejich anchor bod (+) · Pravý klik při tažení = otočit 90° · Ctrl+klik na signál = izolovat',
         mirror: 'MIRROR (F): Přesune součástku na opačnou stranu DPS (Top ↔ Bottom)',
         rotate: 'ROTATE (R): Klikněte na anchor bod (+) součástky, textu nebo odděleného popisku pro otočení o 90°',
@@ -3626,12 +4383,15 @@ export default function App() {
         name: 'NAME (N): Klikněte na součástku nebo trasu/signál pro rychlé přejmenování',
         value: 'VALUE: Klikněte na součástku pro rychlou změnu hodnoty (např. 10k, 100nF)',
         smash: 'SMASH (X): Klikněte na součástku pro oddělení >NAME a >VALUE — získají vlastní anchor bod (+) pro samostatný posun a otočení',
-        delete: 'DELETE (D): Klikněte na trasu, text, čáru (Dimension) nebo zónu Keepout/Restrict pro odstranění',
+        delete:
+          project.hasSchematic === false
+            ? 'DELETE (D): Klikněte na součástku, trasu, text, čáru (Dimension) nebo zónu Keepout/Restrict pro odstranění'
+            : 'DELETE (D): Klikněte na trasu, text, čáru (Dimension) nebo zónu Keepout/Restrict pro odstranění (součástky se mažou ve schématu)',
       };
       return map[boardTool];
     }
     return '';
-  }, [mode, schematicTool, boardTool]);
+  }, [mode, schematicTool, boardTool, project.hasSchematic]);
 
   return (
     <div className="h-screen w-screen flex flex-col bg-[#181B20] text-[#E6E9EF] overflow-hidden">
@@ -3649,6 +4409,12 @@ export default function App() {
         onUndo={handleUndo}
         onRedo={handleRedo}
         onOpenGridDialog={() => setGridDialogOpen(true)}
+        onToggleGridUnit={() => {
+          const currGrid = mode === 'board' ? project.board.grid : project.schematic.grid;
+          const nextUnit: 'mm' | 'mil' = currGrid.unit === 'mil' ? 'mm' : 'mil';
+          const nextGrid: EagleGrid = { ...currGrid, unit: nextUnit };
+          handleApplyGrid(nextGrid);
+        }}
         onOpenLayerDialog={() => setLayerDialogOpen(true)}
         onOpenDrcDialog={() => setDrcDialogOpen(true)}
         onOpenNetClasses={() => handleOpenNetClasses(highlightedNetName)}
@@ -3664,7 +4430,11 @@ export default function App() {
         }}
         onRipupAll={handleRipupAll}
         onOpenAddDialog={() => {
-          setMode('schematic');
+          if (project.hasSchematic === false) {
+            setMode('board');
+          } else {
+            setMode('schematic');
+          }
           setAddDialogOpen(true);
         }}
         onZoomAction={triggerZoom}
@@ -3713,7 +4483,21 @@ export default function App() {
       />
 
       {/* Main Workspace Area */}
-      <div className="flex flex-1 min-h-0 overflow-hidden">
+      <div className="relative flex flex-1 min-h-0 overflow-hidden">
+        {projectLoadingName && (
+          <div className="absolute inset-0 z-50 bg-[#12151B]/90 backdrop-blur-xs flex items-center justify-center">
+            <div className="bg-[#1C212A] border border-[#343E52] rounded-lg px-6 py-5 shadow-2xl flex items-center gap-4 max-w-md">
+              <div className="w-6 h-6 rounded-full border-2 border-[#2E7DDF] border-t-transparent animate-spin shrink-0" />
+              <div>
+                <div className="text-sm font-semibold text-white">Načítám projekt {projectLoadingName}</div>
+                <div className="text-xs text-[#9AA5B4] mt-0.5">
+                  Stahuji soubory projektu (.sch / .brd) z cloudu a ověřuji konzistenci…
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
         {mode === 'control-panel' && (
           <ControlPanel
             currentProject={project}
@@ -3721,7 +4505,9 @@ export default function App() {
             libraries={allLibraries}
             gitConfig={gitConfig}
             isAuthenticated={Boolean(user)}
+            loadingProjectName={projectLoadingName}
             onOpenProject={handleOpenCloudProject}
+            onLoadSampleProject={handleLoadSampleProject}
             onCreateNewProject={handleCreateNewProject}
             onDeleteProject={handleDeleteProject}
             onSwitchToSchematic={() => setMode('schematic')}
@@ -3748,7 +4534,53 @@ export default function App() {
           />
         )}
 
-        {mode === 'schematic' && (
+        {mode === 'schematic' && project.hasSchematic === false && (
+          <div className="flex-1 flex items-center justify-center bg-[#15181E] p-8">
+            <div className="max-w-lg w-full bg-[#1C212A] border border-amber-500/40 rounded-xl p-6 space-y-4 shadow-2xl">
+              <div className="flex items-start gap-3">
+                <div className="w-10 h-10 rounded-lg bg-amber-500/15 border border-amber-500/40 flex items-center justify-center shrink-0 text-amber-300 font-mono-cad font-bold text-sm">
+                  .brd
+                </div>
+                <div>
+                  <h2 className="font-display text-base font-semibold text-white">
+                    Projekt „{project.name}“ je samostatná deska bez schématu
+                  </h2>
+                  <p className="text-xs text-[#9AA5B4] mt-1 leading-relaxed">
+                    Tento projekt obsahuje pouze soubor{' '}
+                    <span className="font-mono-cad text-amber-300">{project.name}.brd</span>. Aby nemohlo nikdy dojít
+                    k promíchání dvou nesouvisejících zapojení, není v režimu Schematic zobrazeno žádné cizí schéma.
+                  </p>
+                </div>
+              </div>
+              <div className="bg-[#14171D] border border-[#2A303B] rounded-lg p-3.5 text-xs text-[#C5CCD6] space-y-1.5">
+                <div className="font-semibold text-white">Přímý návrh na desce (Board-only režim):</div>
+                <ul className="list-disc pl-4 space-y-1 text-[#9AA5B4]">
+                  <li>Součástky vkládáte a mažete přímo na desce nástroji <strong className="text-white">ADD</strong> a <strong className="text-white">DELETE</strong>.</li>
+                  <li>Elektrická propojení (Airwires) mezi pady tvoříte nástrojem <strong className="text-white">SIGNAL</strong> a následně routujete ručně nebo AutoRouterem.</li>
+                  <li>Chcete-li pevnou vazbu Schéma ↔ Deska (F/B Sync), založte v Control Panelu nový projekt se schématem.</li>
+                </ul>
+              </div>
+              <div className="flex flex-wrap items-center gap-2.5 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setMode('board')}
+                  className="px-4 py-2 bg-[#2E7DDF] hover:bg-[#3A8BEE] text-white text-xs font-medium rounded transition-colors"
+                >
+                  Otevřít desku {project.name}.brd
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMode('control-panel')}
+                  className="px-4 py-2 bg-[#252B36] hover:bg-[#303846] text-[#D4DAE4] text-xs font-medium rounded transition-colors"
+                >
+                  Přejít do Control Panelu (Projekty)
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {mode === 'schematic' && project.hasSchematic !== false && (
           <>
             <SchematicCanvas
               project={project}
@@ -3782,6 +4614,7 @@ export default function App() {
               onCancelPendingPart={() => setPendingAddPart(null)}
               pendingInvokeGate={pendingInvokeGate}
               onInvokePart={handleOpenInvokeModal}
+              onOpenPartAttachments={(pName) => handleOpenPartAttachments(pName)}
               onPlaceInvokedGate={handlePlaceInvokedGate}
               onCancelInvokeGate={() => setPendingInvokeGate(null)}
               onQuickAddSupply={handleQuickAddSupply}
@@ -3864,6 +4697,7 @@ export default function App() {
               onChangePartPackage={handleChangePartPackage}
               onInvokeGate={handleStartPlaceInvokedGate}
               onOpenInvokeModal={handleOpenInvokeModal}
+              onOpenPartAttachments={handleOpenPartAttachments}
               onJumpToSheet={(sheetNum) => setActiveSheet(sheetNum)}
               onUpdateBoardTrace={handleUpdateBoardTrace}
               onApplySignalTraceWidth={handleApplySignalTraceWidth}
@@ -3926,6 +4760,8 @@ export default function App() {
               onMirrorElement={handleMirrorElement}
               onToggleElementLock={handleToggleElementLock}
               onAddTraceSegment={handleAddTraceSegment}
+              onAddTraceSegmentsBatch={handleAddTraceSegmentsBatch}
+              onConvertBoardToHandDrawn={handleConvertBoardToHandDrawn}
               onAddVia={handleAddVia}
               onAddPolygonPour={handleAddPolygonPour}
               onAddBoardPlainWire={handleAddBoardPlainWire}
@@ -3953,6 +4789,11 @@ export default function App() {
               onMoveBoardText={handleMoveBoardText}
               onRotateBoardText={handleRotateBoardText}
               onDeleteBoardPlainText={handleDeleteBoardPlainText}
+              onDeleteBoardText={handleDeleteBoardText}
+              onToggleBoardGridUnit={() => {
+                const nextUnit: 'mm' | 'mil' = project.board.grid.unit === 'mil' ? 'mm' : 'mil';
+                handleApplyGrid({ ...project.board.grid, unit: nextUnit });
+              }}
               onSmashElement={handleSmashElement}
               onRenameElementPrompt={(elName) =>
                 openInlinePrompt('Přejmenovat součástku (NAME)', `Nové označení pro ${elName}`, elName, (v) =>
@@ -3990,12 +4831,19 @@ export default function App() {
               onToggleIsolateMode={handleToggleIsolateMode}
               onToggleIsolatedSignal={handleToggleIsolatedSignal}
               onClearIsolatedSignals={handleClearIsolatedSignals}
+              pendingAddPart={project.hasSchematic === false ? pendingAddPart : null}
+              onOpenAddDialog={() => setAddDialogOpen(true)}
+              onPlaceBoardElement={handlePlaceBoardElement}
+              onCancelPendingPart={() => setPendingAddPart(null)}
+              onDeleteBoardElement={handleDeleteBoardElement}
+              onConnectBoardPads={handleConnectBoardPads}
               onOpenLayerDialog={() => setLayerDialogOpen(true)}
               onOpenDrcDialog={() => setDrcDialogOpen(true)}
               onRunRatsnest={() => showToast('Ratsnest přepočítán — nejkratší airwires aktualizovány')}
               onRunAutorouter={handleRunAutorouter}
               onOpenAutorouterModal={() => setAutorouterModalOpen(true)}
               onOpenNetClasses={handleOpenNetClasses}
+              onOpenPartAttachments={(pName) => handleOpenPartAttachments(pName)}
               drcViolations={drcViolations}
               onCursorMove={(x, y) => setCursorCoords({ x, y })}
               zoomCommand={zoomCommand}
@@ -4036,6 +4884,7 @@ export default function App() {
               onSmashElement={handleSmashElement}
               onInvokeGate={handleStartPlaceInvokedGate}
               onOpenInvokeModal={handleOpenInvokeModal}
+              onOpenPartAttachments={handleOpenPartAttachments}
               onJumpToSheet={(sheetNum) => {
                 setMode('schematic');
                 setActiveSheet(sheetNum);
@@ -4090,8 +4939,13 @@ export default function App() {
         onClose={() => setAddDialogOpen(false)}
         onSelectDevice={(library, deviceset) => {
           setPendingAddPart({ library, deviceset });
-          setSchematicTool('add');
-          setMode('schematic');
+          if (project.hasSchematic === false) {
+            setBoardTool('add');
+            setMode('board');
+          } else {
+            setSchematicTool('add');
+            setMode('schematic');
+          }
         }}
       />
 
@@ -4160,9 +5014,71 @@ export default function App() {
         drc={project.board.drc}
         boardWidthMm={project.board.widthMm}
         boardHeightMm={project.board.heightMm}
+        routeConfig={routeConfig}
+        onChangeRouteConfig={handleUpdateRouteConfig}
+        onOpenClassMatrix={() => handleOpenNetClasses(null, 'matrix')}
         onClose={() => setDrcDialogOpen(false)}
         onSaveAndCheck={handleSaveDrcAndBoardSize}
       />
+
+      {attachmentModalState &&
+        (() => {
+          const targetPart = project.schematic.parts.find((p) => p.name === attachmentModalState.partName);
+          if (!targetPart) return null;
+          return (
+            <PartAttachmentModal
+              open={true}
+              part={targetPart}
+              initialAttachmentId={attachmentModalState.attachmentId}
+              onClose={() => setAttachmentModalState(null)}
+              onUpdateAttachments={handleUpdatePartAttachments}
+            />
+          );
+        })()}
+
+      {/* Live Quick-AutoRouter Progress Banner (Non-blocking Web Worker HUD) */}
+      {quickRoutingHud && (
+        <div className="fixed top-14 left-1/2 -translate-x-1/2 z-40 bg-[#141922]/95 border border-emerald-500/70 rounded-xl shadow-2xl px-4 py-2.5 flex items-center gap-4 text-xs text-white backdrop-blur-xs min-w-[380px]">
+          <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-ping shrink-0" />
+          <div className="flex-1 min-w-0">
+            <div className="flex items-center justify-between gap-3 font-mono-cad">
+              <span className="font-semibold text-emerald-300 truncate">
+                Živě routuji: {quickRoutingHud.label} ({quickRoutingHud.activeThreads} CPU)
+              </span>
+              <span className="font-bold text-white shrink-0">
+                {quickRoutingHud.pct.toFixed(0)}% ({quickRoutingHud.routed}/{quickRoutingHud.total} spojů ·{' '}
+                {quickRoutingHud.vias} vias)
+              </span>
+            </div>
+            <div className="text-[11px] text-[#9AA5B4] font-mono-cad mt-0.5 truncate">{quickRoutingHud.phase}</div>
+            <div className="mt-1.5 w-full h-1.5 bg-[#0D1016] rounded-full overflow-hidden">
+              <div
+                className="h-full bg-emerald-400 transition-all duration-100"
+                style={{ width: `${Math.max(5, Math.min(100, quickRoutingHud.pct))}%` }}
+              />
+            </div>
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                handleStopQuickAutorouter();
+                setAutorouterModalOpen(true);
+              }}
+              className="px-2.5 py-1 rounded bg-[#232B38] hover:bg-[#2F3A4B] text-[#D5DCE6] text-[11px] font-medium"
+            >
+              Varianty…
+            </button>
+            <button
+              type="button"
+              onClick={handleStopQuickAutorouter}
+              className="px-2.5 py-1 rounded bg-rose-900/70 hover:bg-rose-800 text-rose-200 text-[11px] font-medium"
+            >
+              Zastavit
+            </button>
+          </div>
+        </div>
+      )}
 
       <AutorouterModal
         open={autorouterModalOpen}
@@ -4182,10 +5098,15 @@ export default function App() {
 
       <NetClassesModal
         open={netClassesModalOpen}
+        initialTab={netClassesInitialTab}
         project={project}
         routeConfig={routeConfig}
         focusSignal={netClassesFocusSignal}
         onSaveRules={handleSaveNetRules}
+        onOpenDrcClearance={() => {
+          setNetClassesModalOpen(false);
+          setDrcDialogOpen(true);
+        }}
         onClose={() => setNetClassesModalOpen(false)}
       />
 

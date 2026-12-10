@@ -3,6 +3,7 @@ import {
   ArrowLeftRight,
   Cloud,
   Download,
+  FolderOpen,
   GitBranch,
   Grid3X3,
   Hand,
@@ -34,6 +35,7 @@ interface TopBarProps {
   onUndo: () => void;
   onRedo: () => void;
   onOpenGridDialog: () => void;
+  onToggleGridUnit?: () => void;
   onOpenLayerDialog: () => void;
   onOpenDrcDialog: () => void;
   onOpenNetClasses: () => void;
@@ -69,6 +71,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   onUndo,
   onRedo,
   onOpenGridDialog,
+  onToggleGridUnit,
   onOpenLayerDialog,
   onOpenDrcDialog,
   onOpenNetClasses,
@@ -114,6 +117,11 @@ export const TopBar: React.FC<TopBarProps> = ({
     if (activeGrid.unit === 'mil') return (mm / 0.0254).toFixed(1);
     return mm.toFixed(2);
   };
+  const formatGridDistance = (mm: number) => {
+    if (activeGrid.unit === 'inch') return `${Number((mm / 25.4).toFixed(4))} in`;
+    if (activeGrid.unit === 'mil') return `${Number((mm / 0.0254).toFixed(2))} mil`;
+    return `${Number(mm.toFixed(4))} mm`;
+  };
 
   const runMenuAction = (fn: () => void) => {
     setOpenMenu(null);
@@ -131,11 +139,11 @@ export const TopBar: React.FC<TopBarProps> = ({
           EAGLE Cloud
         </button>
 
-        <nav className="flex items-center gap-6 text-xs font-medium overflow-x-auto">
+        <nav className="flex items-center gap-6 text-xs font-medium">
           {(
             [
               { id: 'control-panel', label: 'Control Panel' },
-              { id: 'schematic', label: 'Schematic' },
+              { id: 'schematic', label: project.hasSchematic === false ? 'Schematic (bez .sch)' : 'Schematic' },
               { id: 'board', label: 'Board' },
               { id: 'library', label: 'Library' },
             ] as { id: EditorMode; label: string }[]
@@ -146,6 +154,8 @@ export const TopBar: React.FC<TopBarProps> = ({
               className={`py-3 border-b-2 whitespace-nowrap shrink-0 transition-colors ${
                 mode === item.id
                   ? 'border-[#2E7DDF] text-white'
+                  : item.id === 'schematic' && project.hasSchematic === false
+                  ? 'border-transparent text-[#64748B] hover:text-amber-300'
                   : 'border-transparent text-[#94A3B8] hover:text-white'
               }`}
             >
@@ -361,11 +371,39 @@ export const TopBar: React.FC<TopBarProps> = ({
           </div>
         </div>
 
-        {/* Right side of menu bar: active file & F/B annotation status */}
-        <div className="hidden sm:flex items-center gap-3 text-[#8B95A5] font-mono-cad pr-2">
-          <span>{project.name}.{mode === 'board' ? 'brd' : 'sch'}</span>
-          <span>·</span>
-          <span className="text-emerald-400">F/B Sync Active</span>
+        {/* Right side of menu bar: active open project folder, active file & F/B consistency badge */}
+        <div className="hidden sm:flex items-center gap-2.5 font-mono-cad pr-2 min-w-0">
+          <button
+            type="button"
+            onClick={() => onChangeMode('control-panel')}
+            title="Aktuálně otevřená složka projektu (kliknutím otevřete Control Panel)"
+            className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-[#13171F] hover:bg-[#222936] border border-[#2D3545] text-[#E6E9EF] transition-colors max-w-[300px]"
+          >
+            <FolderOpen className="w-3 h-3 text-emerald-400 shrink-0" />
+            <span className="truncate">
+              {project.name}/
+              <strong className="text-[#58A6FF]">
+                {project.name}.{project.hasSchematic === false || mode === 'board' ? 'brd' : 'sch'}
+              </strong>
+            </span>
+          </button>
+          {project.hasSchematic === false ? (
+            <span
+              title="Samostatná deska bez schématu — součástky a signály lze přidávat přímo na DPS"
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-500/15 border border-amber-500/40 text-amber-300 text-[10px] font-semibold whitespace-nowrap"
+            >
+              <span className="w-1.5 h-1.5 rounded-full bg-amber-400" />
+              Jen DPS (.brd bez schématu)
+            </span>
+          ) : (
+            <span
+              title="Forward/Back Annotation: schéma (.sch) a deska (.brd) patří ke stejnému projektu a jsou pevně svázány"
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 text-[10px] font-semibold whitespace-nowrap"
+            >
+              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+              F/B Sync (SCH ↔ BRD)
+            </span>
+          )}
         </div>
       </div>
 
@@ -392,12 +430,27 @@ export const TopBar: React.FC<TopBarProps> = ({
           <div className="h-4 w-px bg-[#2E3440] mx-0.5" />
 
           <button
-            onClick={() => onChangeMode(mode === 'board' ? 'schematic' : 'board')}
-            title="Přepnout Schéma ↔ Deska (SCH/BRD)"
-            className="inline-flex items-center gap-1 px-2 py-1 bg-[#252B36] hover:bg-[#313947] border border-[#384152] text-white rounded font-mono-cad whitespace-nowrap transition-colors"
+            onClick={() => {
+              if (project.hasSchematic === false) {
+                onChangeMode('board');
+              } else {
+                onChangeMode(mode === 'board' ? 'schematic' : 'board');
+              }
+            }}
+            disabled={project.hasSchematic === false && mode === 'board'}
+            title={
+              project.hasSchematic === false
+                ? 'Samostatná deska bez schématu (.brd) — nemá připojené schéma'
+                : 'Přepnout Schéma ↔ Deska (SCH/BRD)'
+            }
+            className={`inline-flex items-center gap-1 px-2 py-1 border rounded font-mono-cad whitespace-nowrap transition-colors ${
+              project.hasSchematic === false && mode === 'board'
+                ? 'bg-[#1A1E26] border-[#2C3340] text-amber-300/80 cursor-not-allowed'
+                : 'bg-[#252B36] hover:bg-[#313947] border-[#384152] text-white'
+            }`}
           >
             <ArrowLeftRight className="w-3.5 h-3.5 text-[#58A6FF]" />
-            {mode === 'board' ? 'SCH' : 'BRD'}
+            {project.hasSchematic === false ? 'BRD' : mode === 'board' ? 'SCH' : 'BRD'}
           </button>
 
           {(mode === 'schematic' || mode === 'board') && (
@@ -406,16 +459,25 @@ export const TopBar: React.FC<TopBarProps> = ({
               <button
                 onClick={onOpenGridDialog}
                 title="Grid Settings (F6) — držte Alt pro jemnou mřížku"
-                className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#222731] hover:bg-[#2E3543] text-[#E6E9EF] font-mono-cad text-[11px] whitespace-nowrap transition-colors"
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-l bg-[#222731] hover:bg-[#2E3543] text-[#E6E9EF] font-mono-cad text-[11px] whitespace-nowrap transition-colors"
               >
                 <Grid3X3 className={`w-3.5 h-3.5 ${activeGrid.display ? 'text-[#58A6FF]' : 'text-[#64748B]'}`} />
                 <span>
                   {altPressed
-                    ? `ALT ${Number((activeGrid.altDistance || 0).toFixed(4))}`
-                    : Number((activeGrid.distance || 0).toFixed(4))}{' '}
-                  mm
+                    ? `ALT ${formatGridDistance(activeGrid.altDistance || 0)}`
+                    : formatGridDistance(activeGrid.distance || 0)}
                 </span>
               </button>
+              {onToggleGridUnit && (
+                <button
+                  type="button"
+                  onClick={onToggleGridUnit}
+                  title="Rychle přepnout jednotky mřížky a souřadnic (mm ↔ mil)"
+                  className="px-1.5 py-1 rounded-r bg-[#1A1F28] hover:bg-[#2E7DDF] border-l border-[#343C4B] text-[#58A6FF] hover:text-white font-mono-cad text-[10px] font-bold uppercase transition-colors"
+                >
+                  {activeGrid.unit === 'mil' ? 'mil' : activeGrid.unit === 'inch' ? 'in' : 'mm'}
+                </button>
+              )}
 
               <button onClick={() => onZoomAction('fit')} title="Zoom Fit (F2)" className="p-1.5 rounded text-[#C5CCD6] hover:bg-[#2A303C]">
                 <Maximize2 className="w-3.5 h-3.5" />

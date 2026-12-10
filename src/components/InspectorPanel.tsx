@@ -18,8 +18,10 @@ import {
   Trash2,
   Unlink2,
   Unlock,
+  Upload,
   Waypoints,
 } from 'lucide-react';
+import { formatByteSize, getAttachmentKindBadge } from './PartAttachmentModal';
 import type {
   AllowedRoutingLayer,
   EagleLayer,
@@ -33,6 +35,8 @@ import type {
   SelectedSchematicWire,
 } from '../types/eagle';
 import {
+  NET_CLASS_TYPE_META,
+  computeClassCalculatedImpedanceOhm,
   computeSignalCopperLengthMm,
   getProjectNetClasses,
   resolveSignalRules,
@@ -78,6 +82,7 @@ interface InspectorPanelProps {
   onSmashElement?: (elementName: string) => void;
   onInvokeGate?: (partName: string, gateName: string) => void;
   onOpenInvokeModal?: (partName: string) => void;
+  onOpenPartAttachments?: (partName: string, attachmentId?: string) => void;
   onJumpToSheet?: (sheetNumber: number) => void;
   onUpdateBoardTrace: (
     signal: string,
@@ -138,6 +143,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   onSmashElement,
   onInvokeGate,
   onOpenInvokeModal,
+  onOpenPartAttachments,
   onJumpToSheet,
   onUpdateBoardTrace,
   onApplySignalTraceWidth,
@@ -159,6 +165,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
 }) => {
   const [tab, setTab] = useState<'inspector' | 'nets' | 'layers' | 'checks'>('inspector');
   const [layerSearch, setLayerSearch] = useState('');
+  const [partSearch, setPartSearch] = useState('');
+  const [signalSearch, setSignalSearch] = useState('');
   const [onlyUsedLayers, setOnlyUsedLayers] = useState(false);
   const netClasses = getProjectNetClasses(project);
 
@@ -189,9 +197,21 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
       });
   }, [layers, mode, onlyUsedLayers, boardLayerCounts, layerSearch]);
 
-  const part = selectedPartName ? project.schematic.parts.find((p) => p.name === selectedPartName) : null;
+  const rawPart = selectedPartName ? project.schematic.parts.find((p) => p.name === selectedPartName) : null;
   const schInst = selectedPartName ? project.schematic.instances.find((i) => i.part === selectedPartName) : null;
   const brdEl = selectedPartName ? project.board.elements.find((e) => e.name === selectedPartName) : null;
+  const part =
+    rawPart ||
+    (brdEl
+      ? {
+          name: brdEl.name,
+          library: brdEl.library,
+          deviceset: brdEl.packageName,
+          device: brdEl.packageName,
+          value: brdEl.value,
+          attachments: undefined,
+        }
+      : null);
 
   // Locate selected PCB trace
   const boardTraceWire =
@@ -255,12 +275,30 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
         </button>
       </div>
 
-      {/* Tab Body */}
-      <div className="flex-1 overflow-y-auto p-3 text-xs space-y-4">
+      {/* Tab Body — Split into pinned Parameter Panel (top) + independent Scrollable List (bottom) */}
+      <div className="flex-1 min-h-0 flex flex-col text-xs overflow-hidden">
         {tab === 'inspector' && (
-          <>
-            {mode === 'board' && selectedBoardTrace && boardTraceWire ? (
-              <div className="space-y-3">
+          <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
+            {/* Pinned Top Panel: Selected Item Parameters (always visible, never scrolled away by long part lists) */}
+            <div className="shrink-0 max-h-[60%] overflow-y-auto border-b-2 border-[#2E3440] bg-[#161A21] p-3">
+              <div className="flex items-center justify-between mb-2">
+                <span className="text-[10px] font-semibold uppercase tracking-wider text-[#58A6FF]">
+                  Parametry vybraného prvku
+                </span>
+                {(selectedPartName || selectedBoardTrace || selectedSchematicWire) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onSelectPart(null);
+                    }}
+                    className="text-[10px] text-[#8B95A5] hover:text-white underline"
+                  >
+                    Zrušit výběr
+                  </button>
+                )}
+              </div>
+              {mode === 'board' && selectedBoardTrace && boardTraceWire ? (
+                <div className="space-y-3">
                 <div className="flex items-center justify-between pb-2 border-b border-[#2B313C]">
                   <div className="flex items-center gap-2 min-w-0">
                     <span
@@ -351,6 +389,42 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                             <span className="px-1.5 py-0.5 rounded bg-[#161920] border border-[#2C3442] text-[#C5CCD6]">
                               Celkem: {totalLenMm.toFixed(1)} mm · {sigObj?.wires.length || 0} seg · {sigObj?.vias.length || 0} via
                             </span>
+                            {r.classType !== 'standard' && (
+                              <span className={`px-1.5 py-0.5 rounded border ${NET_CLASS_TYPE_META[r.classType].badgeColor}`}>
+                                {NET_CLASS_TYPE_META[r.classType].shortBadge}
+                                {(() => {
+                                  const z0 = computeClassCalculatedImpedanceOhm({
+                                    classType: r.classType,
+                                    widthMm: boardTraceWire.width,
+                                    substrateHeightMm: r.substrateHeightMm,
+                                    substrateEr: r.substrateEr,
+                                    copperThicknessMm: r.copperThicknessMm,
+                                    coplanarGapMm: r.coplanarGapMm,
+                                  });
+                                  return z0 !== null ? ` · Z₀≈${z0.toFixed(1)}Ω` : '';
+                                })()}
+                              </span>
+                            )}
+                            {r.viaFenceEnabled && (
+                              <span className="px-1.5 py-0.5 rounded bg-rose-950/60 border border-rose-600/50 text-rose-200">
+                                ViaFence: {r.viaFenceNet}
+                              </span>
+                            )}
+                            {r.guardTraceEnabled && (
+                              <span className="px-1.5 py-0.5 rounded bg-violet-950/60 border border-violet-600/50 text-violet-200">
+                                Guard: {r.guardTraceNet}
+                              </span>
+                            )}
+                            {r.maxVias !== undefined && (
+                              <span className="px-1.5 py-0.5 rounded bg-amber-950/60 border border-amber-600/50 text-amber-200">
+                                MaxVia: {r.maxVias}
+                              </span>
+                            )}
+                            {r.maxLengthMm && (
+                              <span className="px-1.5 py-0.5 rounded bg-sky-950/60 border border-sky-600/50 text-sky-200">
+                                MaxL: {r.maxLengthMm}mm
+                              </span>
+                            )}
                             {r.routingLayers && r.routingLayers.length > 0 && (
                               <span className="px-1.5 py-0.5 rounded bg-amber-950/60 border border-amber-600/50 text-amber-200">
                                 AutoRouter: {r.routingLayers.map((l) => `L${l}`).join(',')}
@@ -862,6 +936,71 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     );
                   })()}
 
+                  {/* Attached ROM .bin / GAL .jed / Firmware Files Section */}
+                  {onOpenPartAttachments && (
+                    <div className="pt-2 border-t border-[#2B313C] space-y-1.5">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[11px] font-semibold text-cyan-300 flex items-center gap-1">
+                          <Cpu className="w-3 h-3" />
+                          Soubory součástky ({part.attachments?.length || 0})
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => onOpenPartAttachments(part.name)}
+                          className="text-[10px] text-[#58A6FF] hover:underline font-medium"
+                        >
+                          {part.attachments && part.attachments.length > 0 ? 'HEX / GAL Editor…' : '+ Připojit (.bin/.jed)'}
+                        </button>
+                      </div>
+
+                      {part.attachments && part.attachments.length > 0 ? (
+                        <div className="space-y-1">
+                          {part.attachments.map((att) => {
+                            const badge = getAttachmentKindBadge(att.kind);
+                            return (
+                              <button
+                                key={att.id}
+                                type="button"
+                                onClick={() => onOpenPartAttachments(part.name, att.id)}
+                                className="w-full text-left px-2 py-1.5 rounded bg-[#161920] hover:bg-[#1E2430] border border-[#2B313C] transition-colors space-y-0.5"
+                                title="Otevřít HEX prohlížeč / GAL editor a kontrolní součty"
+                              >
+                                <div className="flex items-center justify-between gap-1.5">
+                                  <div className="flex items-center gap-1.5 min-w-0">
+                                    <span
+                                      className={`px-1 py-0.2 rounded border text-[9px] font-mono-cad font-semibold shrink-0 ${badge.colorClass}`}
+                                    >
+                                      {badge.shortTag}
+                                    </span>
+                                    <span className="text-white font-mono-cad text-[11px] font-medium truncate">
+                                      {att.fileName}
+                                    </span>
+                                  </div>
+                                  <span className="text-[10px] font-mono-cad text-amber-300 shrink-0">
+                                    {att.checksum16}
+                                  </span>
+                                </div>
+                                <div className="flex items-center justify-between text-[10px] text-[#8B95A5] font-mono-cad">
+                                  <span className="truncate">{att.targetNote || badge.label}</span>
+                                  <span className="shrink-0 ml-1">{formatByteSize(att.sizeBytes)}</span>
+                                </div>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => onOpenPartAttachments(part.name)}
+                          className="w-full py-1.5 px-2.5 rounded bg-[#161A22] hover:bg-[#1F2531] border border-dashed border-[#343D4E] text-[#9AA5B4] hover:text-white text-[11px] flex items-center justify-center gap-1.5 transition-colors"
+                        >
+                          <Upload className="w-3 h-3 text-cyan-400" />
+                          <span>Připojit ROM .bin / GAL .jed / .pld…</span>
+                        </button>
+                      )}
+                    </div>
+                  )}
+
                   {/* Position & Angle based on current view */}
                   {(mode === 'board' ? brdEl : schInst) && (
                     <div className="pt-2 border-t border-[#2B313C] space-y-2">
@@ -992,114 +1131,213 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 </div>
               </div>
             ) : (
-              <div className="space-y-3">
-                <div className="text-[#8B95A5] leading-relaxed">
-                  Klikněte na součástku nebo trasu/spoj na plátně pro inspekci vlastností, nebo táhněte výběrové okno (zleva doprava = celé objekty, zprava doleva = i částečně dotčené).
-                </div>
-                <div className="pt-2 border-t border-[#2B313C]">
-                  <div className="text-[11px] font-semibold text-[#C5CCD6] mb-2">
-                    Součástky v projektu ({project.schematic.parts.length})
-                  </div>
-                  <div className="space-y-0.5">
-                    {project.schematic.parts.map((p) => (
-                      <button
-                        key={p.name}
-                        onClick={() => onSelectPart(p.name)}
-                        className="w-full flex items-center justify-between px-2 py-1.5 rounded hover:bg-[#262C36] text-left font-mono-cad"
-                      >
-                        <span className="text-white font-medium">{p.name}</span>
-                        <span className="text-[#8B95A5] truncate ml-2">{p.value}</span>
-                      </button>
-                    ))}
-                  </div>
-                </div>
+              <div className="rounded bg-[#1B2029] border border-[#2B313C] px-2.5 py-2 text-[11px] text-[#8B95A5] leading-relaxed">
+                Klikněte na součástku nebo trasu/spoj na plátně či v seznamu níže — její parametry zůstávají trvale zobrazené v tomto horním panelu.
               </div>
             )}
-          </>
-        )}
+            </div>
 
-        {tab === 'nets' && (
-          <div className="space-y-2">
-            <div className="flex items-center justify-between gap-1.5">
-              <span className="text-[11px] text-[#8B95A5]">
-                {mode === 'board' ? 'Signály (Ctrl+klik = izolovat více):' : 'Klikněte na síť pro zvýraznění:'}
-              </span>
-              <div className="flex items-center gap-1 shrink-0">
-                {mode === 'board' && onToggleIsolateMode && (
-                  <button
-                    onClick={onToggleIsolateMode}
-                    title="Zapnout/vypnout režim izolace signálů na desce"
-                    className={`inline-flex items-center gap-1 px-2 py-1 border rounded text-[10px] font-medium transition-colors ${
-                      isolateModeActive
-                        ? 'bg-amber-500/25 border-amber-400 text-amber-200'
-                        : 'bg-[#252C38] hover:bg-[#323B4B] border-[#3A4456] text-[#C5CCD6]'
-                    }`}
-                  >
-                    <Focus className="w-3 h-3" />
-                    Izolovat{isolateModeActive && isolatedSignals.length > 0 ? ` (${isolatedSignals.length})` : ''}
-                  </button>
-                )}
-                {onOpenNetClasses && (
-                  <button
-                    onClick={() => onOpenNetClasses(highlightedNetName)}
-                    className="inline-flex items-center gap-1 px-2 py-1 bg-[#252C38] hover:bg-[#323B4B] border border-[#3A4456] text-[#58A6FF] rounded text-[10px] font-medium shrink-0"
-                  >
-                    <Sliders className="w-3 h-3" />
-                    Třídy
-                  </button>
+            {/* Bottom Independently Scrollable Component List Panel */}
+            <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
+              <div className="shrink-0 px-3 pt-2.5 pb-1.5 bg-[#1A1E25] border-b border-[#282E3A] space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-semibold text-[#C5CCD6]">
+                    {project.hasSchematic === false
+                      ? `Součástky na desce (${project.board.elements.length})`
+                      : `Součástky v projektu (${project.schematic.parts.length})`}
+                  </span>
+                </div>
+                <div className="relative">
+                  <Search className="w-3 h-3 text-[#8B95A5] absolute left-2 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={partSearch}
+                    onChange={(e) => setPartSearch(e.target.value)}
+                    placeholder="Hledat součástku (IC1, 10k, 6502)..."
+                    className="w-full bg-[#13161C] border border-[#313846] rounded pl-6 pr-2 py-1 text-[11px] text-white font-mono-cad focus:outline-none focus:border-[#58A6FF]"
+                  />
+                </div>
+              </div>
+
+              <div className="flex-1 min-h-0 overflow-y-auto p-2.5 space-y-0.5">
+                {project.hasSchematic === false ? (
+                  <>
+                    {project.board.elements
+                      .filter((el) => {
+                        const q = partSearch.trim().toLowerCase();
+                        if (!q) return true;
+                        return (
+                          el.name.toLowerCase().includes(q) ||
+                          (el.value || '').toLowerCase().includes(q) ||
+                          (el.packageName || '').toLowerCase().includes(q)
+                        );
+                      })
+                      .map((el) => {
+                        const isSel = selectedPartName === el.name;
+                        return (
+                          <button
+                            key={el.name}
+                            onClick={() => onSelectPart(el.name)}
+                            className={`w-full flex items-center justify-between px-2 py-1.5 rounded text-left font-mono-cad transition-colors ${
+                              isSel
+                                ? 'bg-[#2E7DDF]/25 border border-[#58A6FF]/60 text-white'
+                                : 'border border-transparent hover:bg-[#262C36]'
+                            }`}
+                          >
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <span className={isSel ? 'text-sky-200 font-semibold' : 'text-white font-medium'}>
+                                {el.name}
+                              </span>
+                              <span className="text-[10px] text-[#64748B] truncate">{el.packageName}</span>
+                            </div>
+                            <span className="text-[#8B95A5] truncate ml-2">{el.value}</span>
+                          </button>
+                        );
+                      })}
+                    {project.board.elements.length === 0 && (
+                      <div className="text-[11px] text-[#64748B] py-1">
+                        Deska je zatím prázdná — použijte nástroj ADD (A) pro vložení pouzdra přímo na DPS.
+                      </div>
+                    )}
+                  </>
+                ) : (
+                  <>
+                    {project.schematic.parts
+                      .filter((p) => {
+                        const q = partSearch.trim().toLowerCase();
+                        if (!q) return true;
+                        return (
+                          p.name.toLowerCase().includes(q) ||
+                          (p.value || '').toLowerCase().includes(q) ||
+                          (p.device || '').toLowerCase().includes(q)
+                        );
+                      })
+                      .map((p) => {
+                        const isSel = selectedPartName === p.name;
+                        return (
+                          <button
+                            key={p.name}
+                            onClick={() => onSelectPart(p.name)}
+                            className={`w-full flex items-center justify-between px-2 py-1.5 rounded text-left font-mono-cad transition-colors ${
+                              isSel
+                                ? 'bg-[#2E7DDF]/25 border border-[#58A6FF]/60 text-white'
+                                : 'border border-transparent hover:bg-[#262C36]'
+                            }`}
+                          >
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <span className={isSel ? 'text-sky-200 font-semibold' : 'text-white font-medium'}>
+                                {p.name}
+                              </span>
+                              {p.attachments && p.attachments.length > 0 && (
+                                <span
+                                  className="px-1 py-0.2 rounded bg-amber-500/20 border border-amber-500/40 text-amber-300 text-[9px]"
+                                  title={`Připojené soubory: ${p.attachments.map((a) => a.fileName).join(', ')}`}
+                                >
+                                  {p.attachments[0].kind === 'rom_bin'
+                                    ? 'BIN'
+                                    : p.attachments[0].kind === 'gal_jed'
+                                    ? 'JED'
+                                    : p.attachments[0].kind === 'pld_logic'
+                                    ? 'PLD'
+                                    : 'HEX'}
+                                </span>
+                              )}
+                            </div>
+                            <span className="text-[#8B95A5] truncate ml-2">{p.value}</span>
+                          </button>
+                        );
+                      })}
+                  </>
                 )}
               </div>
             </div>
+          </div>
+        )}
 
-            {mode === 'board' && isolateModeActive && (
-              <div className="bg-amber-950/30 border border-amber-500/40 rounded px-2 py-1.5 space-y-1.5">
-                <div className="flex items-center justify-between text-[10px]">
-                  <span className="text-amber-300 font-semibold uppercase tracking-wide flex items-center gap-1">
-                    <Focus className="w-3 h-3" />
-                    Izolovaný režim ({isolatedSignals.length})
-                  </span>
-                  {onClearIsolatedSignals && (
+        {tab === 'nets' && (
+          <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
+            {/* Pinned Top Panel: Selected Signal Parameters & Isolation Controls (never scrolls away!) */}
+            <div className="shrink-0 max-h-[58%] overflow-y-auto border-b-2 border-[#2E3440] bg-[#161A21] p-3 space-y-2">
+              <div className="flex items-center justify-between gap-1.5">
+                <span className="text-[10px] font-semibold uppercase tracking-wider text-[#58A6FF]">
+                  Parametry vybraného signálu
+                </span>
+                <div className="flex items-center gap-1 shrink-0">
+                  {mode === 'board' && onToggleIsolateMode && (
                     <button
-                      onClick={onClearIsolatedSignals}
-                      className="text-amber-200 hover:text-white underline"
+                      onClick={onToggleIsolateMode}
+                      title="Zapnout/vypnout režim izolace signálů na desce"
+                      className={`inline-flex items-center gap-1 px-2 py-0.5 border rounded text-[10px] font-medium transition-colors ${
+                        isolateModeActive
+                          ? 'bg-amber-500/25 border-amber-400 text-amber-200'
+                          : 'bg-[#252C38] hover:bg-[#323B4B] border-[#3A4456] text-[#C5CCD6]'
+                      }`}
                     >
-                      Zobrazit vše
+                      <Focus className="w-3 h-3" />
+                      Izolovat{isolateModeActive && isolatedSignals.length > 0 ? ` (${isolatedSignals.length})` : ''}
+                    </button>
+                  )}
+                  {onOpenNetClasses && (
+                    <button
+                      onClick={() => onOpenNetClasses(highlightedNetName)}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 bg-[#252C38] hover:bg-[#323B4B] border border-[#3A4456] text-[#58A6FF] rounded text-[10px] font-medium shrink-0"
+                    >
+                      <Sliders className="w-3 h-3" />
+                      Třídy
                     </button>
                   )}
                 </div>
-                {isolatedSignals.length > 0 ? (
-                  <div className="flex flex-wrap gap-1">
-                    {isolatedSignals.map((sigName, idx) => {
-                      const dotColor = ISOLATION_DOT_COLORS[idx % ISOLATION_DOT_COLORS.length];
-                      return (
-                        <button
-                          key={sigName}
-                          onClick={() => onToggleIsolatedSignal?.(sigName, 'remove')}
-                          title="Odebrat z izolace"
-                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#141820] border border-[#3B4454] text-[10px] font-mono-cad text-white hover:border-red-400/70"
-                        >
-                          <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: dotColor }} />
-                          <span>{sigName}</span>
-                          <span className="text-[#8B95A5] ml-0.5">×</span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                ) : (
-                  <div className="text-[10px] text-amber-200/80">
-                    Klikněte nebo Ctrl+klikněte na signály níže či na desce.
-                  </div>
-                )}
               </div>
-            )}
 
-            {highlightedNetName && onUpdateNetRuleOverride && (() => {
-              const r = resolveSignalRules(project, highlightedNetName, routeConfig);
-              const sig = project.board.signals.find((s) => s.name === highlightedNetName);
-              const lenMm = computeSignalCopperLengthMm(sig);
-              const isHighlightedIsolated = isolateModeActive && isolatedSignals.includes(highlightedNetName);
-              return (
-                <div className="bg-[#151820] border border-[#344054] rounded p-2.5 space-y-2">
+              {mode === 'board' && isolateModeActive && (
+                <div className="bg-amber-950/30 border border-amber-500/40 rounded px-2 py-1.5 space-y-1.5">
+                  <div className="flex items-center justify-between text-[10px]">
+                    <span className="text-amber-300 font-semibold uppercase tracking-wide flex items-center gap-1">
+                      <Focus className="w-3 h-3" />
+                      Izolovaný režim ({isolatedSignals.length})
+                    </span>
+                    {onClearIsolatedSignals && (
+                      <button
+                        onClick={onClearIsolatedSignals}
+                        className="text-amber-200 hover:text-white underline"
+                      >
+                        Zobrazit vše
+                      </button>
+                    )}
+                  </div>
+                  {isolatedSignals.length > 0 ? (
+                    <div className="flex flex-wrap gap-1">
+                      {isolatedSignals.map((sigName, idx) => {
+                        const dotColor = ISOLATION_DOT_COLORS[idx % ISOLATION_DOT_COLORS.length];
+                        return (
+                          <button
+                            key={sigName}
+                            onClick={() => onToggleIsolatedSignal?.(sigName, 'remove')}
+                            title="Odebrat z izolace"
+                            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#141820] border border-[#3B4454] text-[10px] font-mono-cad text-white hover:border-red-400/70"
+                          >
+                            <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: dotColor }} />
+                            <span>{sigName}</span>
+                            <span className="text-[#8B95A5] ml-0.5">×</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <div className="text-[10px] text-amber-200/80">
+                      Klikněte nebo Ctrl+klikněte na signály níže či na desce.
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {highlightedNetName && onUpdateNetRuleOverride ? (() => {
+                const r = resolveSignalRules(project, highlightedNetName, routeConfig);
+                const sig = project.board.signals.find((s) => s.name === highlightedNetName);
+                const lenMm = computeSignalCopperLengthMm(sig);
+                const isHighlightedIsolated = isolateModeActive && isolatedSignals.includes(highlightedNetName);
+                return (
+                  <div className="bg-[#151820] border border-[#344054] rounded p-2.5 space-y-2">
                   <div className="flex items-center justify-between gap-1.5">
                     <span className="font-mono-cad font-semibold text-amber-300 text-xs truncate">
                       {highlightedNetName}
@@ -1242,106 +1480,148 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   )}
                 </div>
               );
-            })()}
+              })() : (
+                <div className="rounded bg-[#1B2029] border border-[#2B313C] px-2.5 py-2 text-[11px] text-[#8B95A5]">
+                  Vyberte signál v seznamu níže nebo na plátně — okno jeho parametrů zůstane trvale připnuté zde nahoře.
+                </div>
+              )}
+            </div>
 
-            <div className="space-y-0.5">
-              {project.schematic.nets.map((net) => {
-                const sig = project.board.signals.find((s) => s.name === net.name);
-                const isHi = highlightedNetName === net.name;
-                const isoIdx = isolateModeActive ? isolatedSignals.indexOf(net.name) : -1;
-                const isIso = isoIdx >= 0;
-                const isoColor = isIso ? ISOLATION_DOT_COLORS[isoIdx % ISOLATION_DOT_COLORS.length] : undefined;
-                const r = resolveSignalRules(project, net.name, routeConfig);
-                return (
-                  <div
-                    key={net.name}
-                    className={`flex items-center gap-1 rounded transition-colors ${
-                      isIso
-                        ? 'bg-amber-500/15 border border-amber-400/50'
-                        : isHi
-                        ? 'bg-amber-500/20 border border-amber-500/40'
-                        : 'border border-transparent hover:bg-[#262C36]'
-                    }`}
-                  >
-                    <button
-                      onClick={(e) => {
-                        if (mode === 'board' && (e.ctrlKey || e.metaKey) && onToggleIsolatedSignal) {
-                          e.preventDefault();
-                          onToggleIsolatedSignal(net.name, 'toggle');
-                          onSelectNet(net.name);
-                          return;
-                        }
-                        if (mode === 'board' && isolateModeActive && onToggleIsolatedSignal) {
-                          onToggleIsolatedSignal(net.name, 'only');
-                          onSelectNet(net.name);
-                          return;
-                        }
-                        onSelectNet(isHi ? null : net.name);
-                      }}
-                      title={
-                        mode === 'board'
-                          ? 'Klik = zvýraznit signál · Ctrl+klik = přidat/odebrat v izolovaném režimu'
-                          : 'Klik = zvýraznit síť'
-                      }
-                      className={`flex-1 flex items-center justify-between px-2 py-1.5 text-left font-mono-cad min-w-0 ${
-                        isIso || isHi ? 'text-amber-300' : 'text-[#C5CCD6]'
-                      }`}
-                    >
-                      <span className="flex items-center gap-1.5 min-w-0">
-                        {isIso ? (
-                          <span
-                            className="w-2.5 h-2.5 rounded-full shrink-0 ring-1 ring-white/40"
-                            style={{ backgroundColor: isoColor }}
-                          />
-                        ) : (
-                          <Waypoints className="w-3.5 h-3.5 shrink-0 text-emerald-400" />
-                        )}
-                        <span className="truncate">{net.name}</span>
-                        {r.diffPair && (
-                          <span className="px-1 bg-emerald-900/70 text-emerald-300 rounded text-[9px] shrink-0">
-                            DP
-                          </span>
-                        )}
-                        {r.allowedLayers !== 'both' && (
-                          <span className="px-1 bg-red-900/60 text-red-300 rounded text-[9px] shrink-0">
-                            {r.allowedLayers === 'top' ? 'L1' : 'L16'}
-                          </span>
-                        )}
-                      </span>
-                      <span className="text-[10px] text-[#8B95A5] shrink-0 ml-1">
-                        {r.widthMm}mm · {sig?.wires.length ?? 0}tr
-                      </span>
-                    </button>
-                    {mode === 'board' && onToggleIsolatedSignal && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          onToggleIsolatedSignal(net.name, 'toggle');
-                          onSelectNet(net.name);
-                        }}
-                        title={
+            {/* Bottom Independently Scrollable Signal List Panel */}
+            <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
+              <div className="shrink-0 px-3 pt-2.5 pb-1.5 bg-[#1A1E25] border-b border-[#282E3A] space-y-1.5">
+                <div className="flex items-center justify-between text-[11px]">
+                  <span className="font-semibold text-[#C5CCD6]">
+                    Seznam signálů (
+                    {project.hasSchematic === false
+                      ? project.board.signals.length
+                      : project.schematic.nets.length}
+                    )
+                  </span>
+                  <span className="text-[10px] text-[#8B95A5]">
+                    {mode === 'board' ? 'Ctrl+klik = izolovat více' : 'Klik = zvýraznit'}
+                  </span>
+                </div>
+                <div className="relative">
+                  <Search className="w-3 h-3 text-[#8B95A5] absolute left-2 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={signalSearch}
+                    onChange={(e) => setSignalSearch(e.target.value)}
+                    placeholder="Filtrovat signál (GND, +5V, A0, CLK)..."
+                    className="w-full bg-[#13161C] border border-[#313846] rounded pl-6 pr-2 py-1 text-[11px] text-white font-mono-cad focus:outline-none focus:border-[#58A6FF]"
+                  />
+                </div>
+              </div>
+
+              <div className="flex-1 min-h-0 overflow-y-auto p-2.5 space-y-0.5">
+                {(project.hasSchematic === false
+                  ? project.board.signals.map((s) => ({ name: s.name }))
+                  : project.schematic.nets
+                )
+                  .filter((net) => {
+                    const q = signalSearch.trim().toLowerCase();
+                    if (!q) return true;
+                    return net.name.toLowerCase().includes(q);
+                  })
+                  .map((net) => {
+                    const sig = project.board.signals.find((s) => s.name === net.name);
+                    const isHi = highlightedNetName === net.name;
+                    const isoIdx = isolateModeActive ? isolatedSignals.indexOf(net.name) : -1;
+                    const isIso = isoIdx >= 0;
+                    const isoColor = isIso ? ISOLATION_DOT_COLORS[isoIdx % ISOLATION_DOT_COLORS.length] : undefined;
+                    const r = resolveSignalRules(project, net.name, routeConfig);
+                    return (
+                      <div
+                        key={net.name}
+                        className={`flex items-center gap-1 rounded transition-colors ${
                           isIso
-                            ? `Odebrat ${net.name} z izolace`
-                            : `Přidat ${net.name} do izolovaného režimu (stejné jako Ctrl+klik)`
-                        }
-                        className={`p-1 mr-1 rounded shrink-0 transition-colors ${
-                          isIso
-                            ? 'text-amber-300 bg-amber-500/20 hover:bg-amber-500/35'
-                            : 'text-[#64748B] hover:text-amber-300 hover:bg-[#313949]'
+                            ? 'bg-amber-500/15 border border-amber-400/50'
+                            : isHi
+                            ? 'bg-amber-500/20 border border-amber-500/40'
+                            : 'border border-transparent hover:bg-[#262C36]'
                         }`}
                       >
-                        <Focus className="w-3 h-3" />
-                      </button>
-                    )}
-                  </div>
-                );
-              })}
+                        <button
+                          onClick={(e) => {
+                            if (mode === 'board' && (e.ctrlKey || e.metaKey) && onToggleIsolatedSignal) {
+                              e.preventDefault();
+                              onToggleIsolatedSignal(net.name, 'toggle');
+                              onSelectNet(net.name);
+                              return;
+                            }
+                            if (mode === 'board' && isolateModeActive && onToggleIsolatedSignal) {
+                              onToggleIsolatedSignal(net.name, 'only');
+                              onSelectNet(net.name);
+                              return;
+                            }
+                            onSelectNet(isHi ? null : net.name);
+                          }}
+                          title={
+                            mode === 'board'
+                              ? 'Klik = zvýraznit signál · Ctrl+klik = přidat/odebrat v izolovaném režimu'
+                              : 'Klik = zvýraznit síť'
+                          }
+                          className={`flex-1 flex items-center justify-between px-2 py-1.5 text-left font-mono-cad min-w-0 ${
+                            isIso || isHi ? 'text-amber-300' : 'text-[#C5CCD6]'
+                          }`}
+                        >
+                          <span className="flex items-center gap-1.5 min-w-0">
+                            {isIso ? (
+                              <span
+                                className="w-2.5 h-2.5 rounded-full shrink-0 ring-1 ring-white/40"
+                                style={{ backgroundColor: isoColor }}
+                              />
+                            ) : (
+                              <Waypoints className="w-3.5 h-3.5 shrink-0 text-emerald-400" />
+                            )}
+                            <span className="truncate">{net.name}</span>
+                            {r.diffPair && (
+                              <span className="px-1 bg-emerald-900/70 text-emerald-300 rounded text-[9px] shrink-0">
+                                DP
+                              </span>
+                            )}
+                            {r.allowedLayers !== 'both' && (
+                              <span className="px-1 bg-red-900/60 text-red-300 rounded text-[9px] shrink-0">
+                                {r.allowedLayers === 'top' ? 'L1' : 'L16'}
+                              </span>
+                            )}
+                          </span>
+                          <span className="text-[10px] text-[#8B95A5] shrink-0 ml-1">
+                            {r.widthMm}mm · {sig?.wires.length ?? 0}tr
+                          </span>
+                        </button>
+                        {mode === 'board' && onToggleIsolatedSignal && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onToggleIsolatedSignal(net.name, 'toggle');
+                              onSelectNet(net.name);
+                            }}
+                            title={
+                              isIso
+                                ? `Odebrat ${net.name} z izolace`
+                                : `Přidat ${net.name} do izolovaného režimu (stejné jako Ctrl+klik)`
+                            }
+                            className={`p-1 mr-1 rounded shrink-0 transition-colors ${
+                              isIso
+                                ? 'text-amber-300 bg-amber-500/20 hover:bg-amber-500/35'
+                                : 'text-[#64748B] hover:text-amber-300 hover:bg-[#313949]'
+                            }`}
+                          >
+                            <Focus className="w-3 h-3" />
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+              </div>
             </div>
           </div>
         )}
 
         {tab === 'layers' && (
-          <div className="space-y-2">
+          <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-2">
             <div className="flex items-center justify-between gap-1.5">
               <div className="flex items-center gap-1.5 text-[11px] text-[#8B95A5]">
                 <Layers className="w-3.5 h-3.5 text-[#58A6FF]" />
@@ -1551,7 +1831,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
         )}
 
         {tab === 'checks' && (
-          <div className="space-y-2">
+          <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-2">
             {violations.length === 0 ? (
               <div className="flex flex-col items-center justify-center py-8 text-center text-[#94A3B8] space-y-2">
                 <CheckCircle2 className="w-7 h-7 text-emerald-400" />
@@ -1566,7 +1846,10 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   key={v.id}
                   onClick={() => {
                     if (v.targetName) {
-                      if (project.schematic.parts.some((p) => p.name === v.targetName)) {
+                      if (
+                        project.schematic.parts.some((p) => p.name === v.targetName) ||
+                        project.board.elements.some((el) => el.name === v.targetName)
+                      ) {
                         onSelectPart(v.targetName);
                       } else {
                         onSelectNet(v.targetName);

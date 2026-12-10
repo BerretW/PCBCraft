@@ -15,9 +15,15 @@ import type {
 } from '../types/eagle';
 import { runSmartAutorouterSync } from './smartAutorouter';
 import {
+  computeClassCalculatedImpedanceOhm,
+  computeCpwgWidthMm,
+  computeIpc2221WidthMm,
+  computeMicrostripWidthMm,
   computeSignalCopperLengthMm,
   detectSharpCorners,
+  getClassPairClearanceMm,
   getProjectDiffPairs,
+  resolveDrcClearanceMatrix,
   resolveSignalRules,
 } from './netRules';
 
@@ -240,6 +246,8 @@ export function getSchematicPinWorldCoords(
  * while preserving already-placed PCB coordinates and routed copper traces.
  */
 export function syncSchematicToBoard(project: EagleProject, libraries: EagleLibrary[]): EagleProject {
+  // Board-only projects (.brd without .sch) own their elements/signals directly and must NEVER be overwritten by an empty schematic
+  if (project.hasSchematic === false) return project;
   const existingElements = new Map(project.board.elements.map((e) => [e.name, e]));
   const nextElements: EagleElement[] = [];
 
@@ -454,7 +462,10 @@ export function computeAirwires(board: EagleBoard, libraries: EagleLibrary[]): E
 }
 
 export function getNextPartName(project: EagleProject, prefix: string): string {
-  const existing = new Set(project.schematic.parts.map((p) => p.name.toUpperCase()));
+  const existing = new Set<string>([
+    ...project.schematic.parts.map((p) => p.name.toUpperCase()),
+    ...project.board.elements.map((e) => e.name.toUpperCase()),
+  ]);
   let idx = 1;
   while (existing.has(`${prefix.toUpperCase()}${idx}`)) {
     idx += 1;
@@ -551,8 +562,30 @@ export function runDrc(project: EagleProject, libraries: EagleLibrary[]): RuleVi
     });
   }
 
+  const dimWires = board.plainWires.filter((w) => w.layer === 20);
+  let dimMinX = 0;
+  let dimMinY = 0;
+  let dimMaxX = board.widthMm;
+  let dimMaxY = board.heightMm;
+  if (dimWires.length > 0) {
+    dimMinX = Infinity;
+    dimMinY = Infinity;
+    dimMaxX = -Infinity;
+    dimMaxY = -Infinity;
+    for (const dw of dimWires) {
+      if (dw.x1 < dimMinX) dimMinX = dw.x1;
+      if (dw.x2 < dimMinX) dimMinX = dw.x2;
+      if (dw.y1 < dimMinY) dimMinY = dw.y1;
+      if (dw.y2 < dimMinY) dimMinY = dw.y2;
+      if (dw.x1 > dimMaxX) dimMaxX = dw.x1;
+      if (dw.x2 > dimMaxX) dimMaxX = dw.x2;
+      if (dw.y1 > dimMaxY) dimMaxY = dw.y1;
+      if (dw.y2 > dimMaxY) dimMaxY = dw.y2;
+    }
+  }
+
   for (const el of board.elements) {
-    if (el.x < 0 || el.y < 0 || el.x > board.widthMm || el.y > board.heightMm) {
+    if (el.x < dimMinX - 0.5 || el.y < dimMinY - 0.5 || el.x > dimMaxX + 0.5 || el.y > dimMaxY + 0.5) {
       violations.push({
         id: `drc_oob_${el.name}`,
         severity: 'error',
@@ -565,25 +598,106 @@ export function runDrc(project: EagleProject, libraries: EagleLibrary[]): RuleVi
     }
   }
 
+  // Helper for segment-to-segment distance used in RF/Analog isolation DRC
+  const ptToSegDist = (px: number, py: number, x1: number, y1: number, x2: number, y2: number): number => {
+    const dx = x2 - x1;
+    const dy = y2 - y1;
+    const lenSq = dx * dx + dy * dy;
+    if (lenSq < 1e-10) return Math.hypot(px - x1, py - y1);
+    const t = Math.max(0, Math.min(1, ((px - x1) * dx + (py - y1) * dy) / lenSq));
+    return Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy));
+  };
+
+  const segToSegDist = (
+    ax1: number,
+    ay1: number,
+    ax2: number,
+    ay2: number,
+    bx1: number,
+    by1: number,
+    bx2: number,
+    by2: number
+  ): number => {
+    const cross = (ox: number, oy: number, ux: number, uy: number, vx: number, vy: number) =>
+      (ux - ox) * (vy - oy) - (uy - oy) * (vx - ox);
+    const d1 = cross(bx1, by1, bx2, by2, ax1, ay1);
+    const d2 = cross(bx1, by1, bx2, by2, ax2, ay2);
+    const d3 = cross(ax1, ay1, ax2, ay2, bx1, by1);
+    const d4 = cross(ax1, ay1, ax2, ay2, bx2, by2);
+    if (((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0))) {
+      return 0;
+    }
+    return Math.min(
+      ptToSegDist(ax1, ay1, bx1, by1, bx2, by2),
+      ptToSegDist(ax2, ay2, bx1, by1, bx2, by2),
+      ptToSegDist(bx1, by1, ax1, ay1, ax2, ay2),
+      ptToSegDist(bx2, by2, ax1, ay1, ax2, ay2)
+    );
+  };
+
   for (const sig of board.signals) {
     const rules = resolveSignalRules(project, sig.name);
-    const minSignalWidth = Math.max(board.drc.minTraceWidthMm, rules.widthMm);
-    const minSignalDrill = Math.max(board.drc.minDrillMm, rules.viaDrillMm);
+    const hasExplicitClassWidth = Boolean(rules.hasOverride || rules.netClassId !== 0 || rules.diffPair);
+    const minSignalWidth = hasExplicitClassWidth
+      ? Math.max(board.drc.minTraceWidthMm, rules.widthMm)
+      : board.drc.minTraceWidthMm;
+    const minSignalDrill = hasExplicitClassWidth
+      ? Math.max(board.drc.minDrillMm, rules.viaDrillMm)
+      : board.drc.minDrillMm;
+    const isRf = rules.classType === 'rf-microstrip' || rules.classType === 'rf-cpwg';
+    const copperWires = sig.wires.filter((w) => w.layer >= 1 && w.layer <= 16);
 
-    for (const w of sig.wires) {
-      if (w.layer === 19) continue;
-      if (w.width + 0.005 < minSignalWidth) {
+    let rfImpedanceFlagged = false;
+    let ipcCurrentFlagged = false;
+
+    // Collect all board pad coordinates for pad-fanout neckdown checks
+    const sigPadPts: { x: number; y: number }[] = [];
+    for (const ref of sig.contactrefs) {
+      const el = board.elements.find((e) => e.name === ref.element);
+      if (!el) continue;
+      const pt = getElementPadWorldCoords(el, ref.pad, libraries);
+      if (pt) sigPadPts.push(pt);
+    }
+
+    for (const w of copperWires) {
+      const isGuardShieldWire = w.id.startsWith('ar_grd_');
+      const reqWidthForWire = isGuardShieldWire ? board.drc.minTraceWidthMm : minSignalWidth;
+      if (w.width + 0.005 < reqWidthForWire) {
         violations.push({
           id: `drc_width_${w.id}`,
           severity: 'error',
           code: 'DRC-WIDTH',
-          message: `Cesta na signálu '${sig.name}' má šířku ${w.width.toFixed(2)} mm (pravidlo vyžaduje ≥ ${minSignalWidth.toFixed(2)} mm).`,
+          message: `Cesta na signálu '${sig.name}' má šířku ${w.width.toFixed(2)} mm (pravidlo vyžaduje ≥ ${reqWidthForWire.toFixed(2)} mm).`,
           x: (w.x1 + w.x2) / 2,
           y: (w.y1 + w.y2) / 2,
           targetName: sig.name,
         });
       }
-      if (rules.allowedLayers === 'top' && w.layer !== 1) {
+
+      if (rules.routingLayers && rules.routingLayers.length > 0 && !rules.routingLayers.includes(w.layer)) {
+        // Allow short surface SMD pad-to-via fanout stubs (< 6.0 mm) when routingLayers only specifies inner layers
+        const onlyInnerAllowed = rules.routingLayers.every((l) => l > 1 && l < 16);
+        const segLen = Math.hypot(w.x2 - w.x1, w.y2 - w.y1);
+        const isSurfaceFanoutStub =
+          onlyInnerAllowed &&
+          (w.layer === 1 || w.layer === 16) &&
+          (isGuardShieldWire ||
+            (segLen <= 6.0 &&
+              sigPadPts.some(
+                (p) => Math.hypot(p.x - w.x1, p.y - w.y1) <= 3.5 || Math.hypot(p.x - w.x2, p.y - w.y2) <= 3.5
+              )));
+        if (!isSurfaceFanoutStub) {
+          violations.push({
+            id: `drc_layer_${w.id}`,
+            severity: 'error',
+            code: 'DRC-LAYER',
+            message: `Signál '${sig.name}' má povolené vrstvy [${rules.routingLayers.join(', ')}], ale obsahuje segment ve vrstvě ${w.layer}.`,
+            x: (w.x1 + w.x2) / 2,
+            y: (w.y1 + w.y2) / 2,
+            targetName: sig.name,
+          });
+        }
+      } else if (rules.allowedLayers === 'top' && w.layer !== 1) {
         violations.push({
           id: `drc_layer_${w.id}`,
           severity: 'error',
@@ -603,6 +717,71 @@ export function runDrc(project: EagleProject, libraries: EagleLibrary[]): RuleVi
           y: (w.y1 + w.y2) / 2,
           targetName: sig.name,
         });
+      }
+
+      // RF Controlled Impedance (50Ω / 75Ω) check
+      if (isRf && rules.targetImpedanceOhm && !rfImpedanceFlagged) {
+        const calcZ0 = computeClassCalculatedImpedanceOhm({
+          classType: rules.classType,
+          widthMm: w.width,
+          substrateHeightMm: rules.substrateHeightMm,
+          substrateEr: rules.substrateEr,
+          copperThicknessMm: rules.copperThicknessMm,
+          coplanarGapMm: rules.coplanarGapMm,
+        });
+        if (calcZ0 !== null) {
+          const relErr = Math.abs(calcZ0 - rules.targetImpedanceOhm) / rules.targetImpedanceOhm;
+          if (relErr > 0.1) {
+            rfImpedanceFlagged = true;
+            const recW =
+              rules.classType === 'rf-cpwg'
+                ? computeCpwgWidthMm(
+                    rules.targetImpedanceOhm,
+                    rules.coplanarGapMm ?? 0.25,
+                    rules.substrateHeightMm ?? 0.21,
+                    rules.substrateEr ?? 4.4,
+                    rules.copperThicknessMm ?? 0.035
+                  )
+                : computeMicrostripWidthMm(
+                    rules.targetImpedanceOhm,
+                    rules.substrateHeightMm ?? 0.21,
+                    rules.substrateEr ?? 4.4,
+                    rules.copperThicknessMm ?? 0.035
+                  );
+            violations.push({
+              id: `drc_rf_z0_${sig.name}`,
+              severity: 'warning',
+              code: 'DRC-RF-IMPEDANCE',
+              message: `RF signál '${sig.name}' (${rules.netClassName}): šířka ${w.width.toFixed(2)} mm dává Z₀ ≈ ${calcZ0.toFixed(1)} Ω (cíl ${rules.targetImpedanceOhm} Ω ±10 % → doporučeno ${recW.toFixed(2)} mm).`,
+              x: (w.x1 + w.x2) / 2,
+              y: (w.y1 + w.y2) / 2,
+              targetName: sig.name,
+            });
+          }
+        }
+      }
+
+      // Power / Analog-Power IPC-2221 current capacity check (skip passive guard shield wires)
+      if (!isGuardShieldWire && rules.currentCapacityA && rules.currentCapacityA > 0 && !ipcCurrentFlagged) {
+        const isInternal = w.layer > 1 && w.layer < 16;
+        const reqW = computeIpc2221WidthMm(
+          rules.currentCapacityA,
+          10,
+          rules.copperThicknessMm ?? 0.035,
+          isInternal
+        );
+        if (w.width + 0.015 < reqW) {
+          ipcCurrentFlagged = true;
+          violations.push({
+            id: `drc_ipc_curr_${sig.name}`,
+            severity: 'warning',
+            code: 'DRC-IPC-CURRENT',
+            message: `Silový signál '${sig.name}' (I = ${rules.currentCapacityA} A): šířka ${w.width.toFixed(2)} mm je pod limitem IPC-2221 (≥ ${reqW.toFixed(2)} mm pro ΔT=10°C).`,
+            x: (w.x1 + w.x2) / 2,
+            y: (w.y1 + w.y2) / 2,
+            targetName: sig.name,
+          });
+        }
       }
     }
 
@@ -628,6 +807,138 @@ export function runDrc(project: EagleProject, libraries: EagleLibrary[]): RuleVi
           y: v.y,
           targetName: sig.name,
         });
+      }
+    }
+
+    // RF / Analog Max Vias constraint (e.g. 0 vias on 50Ω RF or Hi-Z input)
+    if (rules.maxVias !== undefined && sig.vias.length > rules.maxVias) {
+      const firstVia = sig.vias[0];
+      violations.push({
+        id: `drc_max_vias_${sig.name}`,
+        severity: isRf && rules.maxVias === 0 ? 'error' : 'warning',
+        code: isRf ? 'DRC-RF-MAXVIAS' : 'DRC-ANALOG-MAXVIAS',
+        message: `Signál '${sig.name}' (${rules.netClassName}) má ${sig.vias.length} prokov(ů), pravidlo povoluje max ${rules.maxVias}.`,
+        x: firstVia?.x,
+        y: firstVia?.y,
+        targetName: sig.name,
+      });
+    }
+
+    // RF Reference Ground Plane check
+    if (isRf && rules.referenceLayer && copperWires.length > 0) {
+      const refLayer = rules.referenceLayer;
+      const hasRefPlane = board.signals.some(
+        (s) =>
+          /^(GND|AGND|RF_GND|DGND|VSS)$/i.test(s.name) &&
+          s.polygons.some((p) => p.layer === refLayer)
+      );
+      if (!hasRefPlane) {
+        const w0 = copperWires[0];
+        violations.push({
+          id: `drc_rf_refplane_${sig.name}`,
+          severity: 'warning',
+          code: 'DRC-RF-REFPLANE',
+          message: `RF signál '${sig.name}' vyžaduje souvislou referenční GND plochu ve vrstvě ${refLayer} pro stabilní impedanci ${rules.targetImpedanceOhm ?? 50} Ω.`,
+          x: (w0.x1 + w0.x2) / 2,
+          y: (w0.y1 + w0.y2) / 2,
+          targetName: sig.name,
+        });
+      }
+    }
+
+    // RF CPWG Via Fence Stitching presence check
+    if (rules.viaFenceEnabled && copperWires.length > 0) {
+      const totalRfLen = computeSignalCopperLengthMm(sig);
+      if (totalRfLen >= 3.0) {
+        const fenceSig = board.signals.find(
+          (s) => s.name.toUpperCase() === rules.viaFenceNet.toUpperCase()
+        );
+        const searchRadius = rules.widthMm / 2 + rules.viaFenceOffsetMm + 1.6;
+        let fenceViasNear = 0;
+        if (fenceSig) {
+          for (const fv of fenceSig.vias) {
+            if (copperWires.some((w) => ptToSegDist(fv.x, fv.y, w.x1, w.y1, w.x2, w.y2) <= searchRadius)) {
+              fenceViasNear++;
+            }
+          }
+        }
+        if (fenceViasNear === 0) {
+          const w0 = copperWires[0];
+          violations.push({
+            id: `drc_rf_viafence_${sig.name}`,
+            severity: 'warning',
+            code: 'DRC-RF-VIAFENCE',
+            message: `RF CPWG signál '${sig.name}' má zapnutý Via Fence (${rules.viaFenceNet}), ale podél trasy nebyly nalezeny žádné šicí prokovy.`,
+            x: (w0.x1 + w0.x2) / 2,
+            y: (w0.y1 + w0.y2) / 2,
+            targetName: sig.name,
+          });
+        }
+      }
+    }
+
+    // Analog / XTAL Max Trace Length check
+    if (rules.maxLengthMm && rules.maxLengthMm > 0 && copperWires.length > 0) {
+      const totalLen = computeSignalCopperLengthMm(sig);
+      if (totalLen > rules.maxLengthMm + 0.05) {
+        const w0 = copperWires[0];
+        violations.push({
+          id: `drc_maxlen_${sig.name}`,
+          severity: 'warning',
+          code: 'DRC-MAX-LENGTH',
+          message: `Citlivý signál '${sig.name}' (${rules.netClassName}) má délku ${totalLen.toFixed(1)} mm (limit max ${rules.maxLengthMm.toFixed(1)} mm).`,
+          x: (w0.x1 + w0.x2) / 2,
+          y: (w0.y1 + w0.y2) / 2,
+          targetName: sig.name,
+        });
+      }
+    }
+
+    // RF Keepout / Analog Isolation clearance check against foreign non-shield traces
+    const isGroundOrShieldSig = /^(GND|AGND|RF_GND|DGND|PGND|VSS)$/i.test(sig.name);
+    const isolationReq = Math.max(rules.rfKeepoutClearanceMm || 0, rules.analogIsolationMm || 0);
+    if (!isGroundOrShieldSig && isolationReq > rules.clearanceMm + 0.02 && copperWires.length > 0) {
+      const shieldNetUpper = new Set<string>([
+        rules.viaFenceNet.toUpperCase(),
+        rules.guardTraceNet.toUpperCase(),
+        'GND',
+        'AGND',
+        'RF_GND',
+      ]);
+      let isolationViolationsForSig = 0;
+      for (const otherSig of board.signals) {
+        if (otherSig.name === sig.name) continue;
+        if (shieldNetUpper.has(otherSig.name.toUpperCase())) continue;
+        let hitOther = false;
+        for (const wA of copperWires) {
+          for (const wB of otherSig.wires) {
+            if (wB.layer !== wA.layer) continue;
+            // Skip fanout neckdown segments right next to fine-pitch component pads
+            const nearPadNeckdown = sigPadPts.some(
+              (p) =>
+                ptToSegDist(p.x, p.y, wA.x1, wA.y1, wA.x2, wA.y2) <= 2.4 &&
+                ptToSegDist(p.x, p.y, wB.x1, wB.y1, wB.x2, wB.y2) <= 2.4
+            );
+            if (nearPadNeckdown) continue;
+            const centerDist = segToSegDist(wA.x1, wA.y1, wA.x2, wA.y2, wB.x1, wB.y1, wB.x2, wB.y2);
+            const edgeClearance = centerDist - wA.width / 2 - wB.width / 2;
+            if (edgeClearance + 0.03 < isolationReq) {
+              violations.push({
+                id: `drc_iso_${sig.name}_${otherSig.name}_${isolationViolationsForSig++}`,
+                severity: 'warning',
+                code: isRf ? 'DRC-RF-ISOLATION' : 'DRC-ANALOG-ISOLATION',
+                message: `${isRf ? 'RF' : 'Analog'} izolace na '${sig.name}': cizí trasa '${otherSig.name}' je ve vzdálenosti ${Math.max(0, edgeClearance).toFixed(2)} mm (vyžadováno ≥ ${isolationReq.toFixed(2)} mm).`,
+                x: (wA.x1 + wA.x2) / 2,
+                y: (wA.y1 + wA.y2) / 2,
+                targetName: sig.name,
+              });
+              hitOther = true;
+              break;
+            }
+          }
+          if (hitOther) break;
+        }
+        if (isolationViolationsForSig >= 4) break;
       }
     }
 
@@ -720,6 +1031,533 @@ export function runDrc(project: EagleProject, libraries: EagleLibrary[]): RuleVi
         y: shortest.y,
         targetName: shortest.name,
       });
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Autodesk EAGLE Clearance Matrix (Wire/Pad/Via/SMD/Drill) & CLASS × CLASS DRC
+  // ---------------------------------------------------------------------------
+  const clrMatrix = resolveDrcClearanceMatrix(board.drc);
+  const rulesBySigName = new Map<string, ReturnType<typeof resolveSignalRules>>();
+  for (const sig of board.signals) {
+    rulesBySigName.set(sig.name, resolveSignalRules(project, sig.name));
+  }
+
+  // Helper: distance from point/segment to axis-aligned box
+  const ptToBoxDist = (px: number, py: number, bx: number, by: number, rx: number, ry: number): number => {
+    const dx = Math.max(0, Math.abs(px - bx) - rx);
+    const dy = Math.max(0, Math.abs(py - by) - ry);
+    return Math.hypot(dx, dy);
+  };
+  const segToBoxDistDrc = (
+    x1: number,
+    y1: number,
+    x2: number,
+    y2: number,
+    bx: number,
+    by: number,
+    rx: number,
+    ry: number
+  ): number => {
+    const minBx = bx - rx;
+    const maxBx = bx + rx;
+    const minBy = by - ry;
+    const maxBy = by + ry;
+    if (
+      (x1 >= minBx && x1 <= maxBx && y1 >= minBy && y1 <= maxBy) ||
+      (x2 >= minBx && x2 <= maxBx && y2 >= minBy && y2 <= maxBy)
+    ) {
+      return 0;
+    }
+    const edges: Array<[number, number, number, number]> = [
+      [minBx, minBy, maxBx, minBy],
+      [maxBx, minBy, maxBx, maxBy],
+      [maxBx, maxBy, minBx, maxBy],
+      [minBx, maxBy, minBx, minBy],
+    ];
+    let best = Math.min(ptToBoxDist(x1, y1, bx, by, rx, ry), ptToBoxDist(x2, y2, bx, by, rx, ry));
+    for (const [ex1, ey1, ex2, ey2] of edges) {
+      const d = segToSegDist(x1, y1, x2, y2, ex1, ey1, ex2, ey2);
+      if (d < best) best = d;
+      if (best <= 0) return 0;
+    }
+    return best;
+  };
+
+  // Map every (element::pad) to its owning signal name
+  const padOwnerMap = new Map<string, string>();
+  for (const sig of board.signals) {
+    for (const cr of sig.contactrefs) {
+      padOwnerMap.set(`${cr.element}::${cr.pad}`, sig.name);
+    }
+  }
+
+  // Collect all physical pads, SMDs, and non-plated holes
+  interface DrcPadObj {
+    kind: 'pad' | 'smd' | 'hole';
+    x: number;
+    y: number;
+    rx: number;
+    ry: number;
+    isRound: boolean;
+    layer: number; // 0 = through-hole (all copper layers)
+    sigName: string; // '' = unconnected / mounting hole
+    label: string;
+  }
+  const drcPads: DrcPadObj[] = [];
+  const drcMinAnnular = board.drc?.annularRingMm || 0.24;
+  for (const el of board.elements) {
+    const pkg = findPackage(libraries, el.library, el.packageName);
+    if (!pkg) continue;
+    for (const smd of pkg.smds) {
+      const pt = transformPoint(smd.x, smd.y, el.x, el.y, el.rot, el.mirrored);
+      const totalRot = (((el.rot + (smd.rot || 0)) % 180) + 180) % 180;
+      const swapped = Math.abs(totalRot - 90) < 45;
+      const rx = (swapped ? smd.dy : smd.dx) / 2;
+      const ry = (swapped ? smd.dx : smd.dy) / 2;
+      const effLayer = el.mirrored ? (smd.layer === 1 ? 16 : smd.layer === 16 ? 1 : smd.layer) : smd.layer;
+      drcPads.push({
+        kind: 'smd',
+        x: pt.x,
+        y: pt.y,
+        rx,
+        ry,
+        isRound: (smd.roundness ?? 0) >= 85 && Math.abs(rx - ry) < 0.05,
+        layer: effLayer,
+        sigName: padOwnerMap.get(`${el.name}::${smd.name}`) || '',
+        label: `${el.name}.${smd.name}`,
+      });
+    }
+    for (const pad of pkg.pads) {
+      const pt = transformPoint(pad.x, pad.y, el.x, el.y, el.rot, el.mirrored);
+      const restringAnnular = Math.min(0.45, Math.max(drcMinAnnular, pad.drill * 0.25));
+      const restringDia = pad.drill + 2 * restringAnnular;
+      const isLegacyAuto = Math.abs(pad.diameter - pad.drill * 1.8) < 0.03 || pad.diameter > pad.drill + 0.62;
+      const effDia = isLegacyAuto ? restringDia : pad.diameter;
+      const r = Math.max(effDia, pad.drill) / 2;
+      drcPads.push({
+        kind: 'pad',
+        x: pt.x,
+        y: pt.y,
+        rx: r,
+        ry: r,
+        isRound: pad.shape !== 'square',
+        layer: 0,
+        sigName: padOwnerMap.get(`${el.name}::${pad.name}`) || '',
+        label: `${el.name}.${pad.name}`,
+      });
+    }
+    for (const h of pkg.holes) {
+      const pt = transformPoint(h.x, h.y, el.x, el.y, el.rot, el.mirrored);
+      drcPads.push({
+        kind: 'hole',
+        x: pt.x,
+        y: pt.y,
+        rx: h.drill / 2,
+        ry: h.drill / 2,
+        isRound: true,
+        layer: 0,
+        sigName: '',
+        label: `${el.name} Hole`,
+      });
+    }
+  }
+  for (const h of board.holes) {
+    drcPads.push({
+      kind: 'hole',
+      x: h.x,
+      y: h.y,
+      rx: h.drill / 2,
+      ry: h.drill / 2,
+      isRound: true,
+      layer: 0,
+      sigName: '',
+      label: `Hole Ø${h.drill.toFixed(1)}`,
+    });
+  }
+
+  // Index copper wires by layer and flatten vias for fast AABB-pruned pairwise checks
+  interface DrcWireEntry {
+    sigName: string;
+    classId: number;
+    className: string;
+    w: EagleWire;
+    minX: number;
+    maxX: number;
+    minY: number;
+    maxY: number;
+    isGuard: boolean;
+  }
+  const wiresByLayer = new Map<number, DrcWireEntry[]>();
+  const allDrcVias: Array<{
+    sigName: string;
+    classId: number;
+    className: string;
+    v: EagleBoard['signals'][number]['vias'][number];
+    r: number;
+  }> = [];
+
+  for (const sig of board.signals) {
+    const rls = rulesBySigName.get(sig.name)!;
+    for (const w of sig.wires) {
+      if (w.layer < 1 || w.layer > 16) continue;
+      const hw = (w.width || 0.2) / 2;
+      let list = wiresByLayer.get(w.layer);
+      if (!list) {
+        list = [];
+        wiresByLayer.set(w.layer, list);
+      }
+      if (w.curve && Math.abs(w.curve) > 0.2) {
+        const arcPts = computeEagleArcPoints(w.x1, w.y1, w.x2, w.y2, w.curve, 8);
+        for (let k = 0; k < arcPts.length - 1; k++) {
+          const pA = arcPts[k];
+          const pB = arcPts[k + 1];
+          const subWire: EagleWire = { ...w, x1: pA.x, y1: pA.y, x2: pB.x, y2: pB.y, curve: undefined };
+          list.push({
+            sigName: sig.name,
+            classId: rls.netClassId,
+            className: rls.netClassName,
+            w: subWire,
+            minX: Math.min(pA.x, pB.x) - hw,
+            maxX: Math.max(pA.x, pB.x) + hw,
+            minY: Math.min(pA.y, pB.y) - hw,
+            maxY: Math.max(pA.y, pB.y) + hw,
+            isGuard: w.id.startsWith('ar_grd_'),
+          });
+        }
+      } else {
+        const entry: DrcWireEntry = {
+          sigName: sig.name,
+          classId: rls.netClassId,
+          className: rls.netClassName,
+          w,
+          minX: Math.min(w.x1, w.x2) - hw,
+          maxX: Math.max(w.x1, w.x2) + hw,
+          minY: Math.min(w.y1, w.y2) - hw,
+          maxY: Math.max(w.y1, w.y2) + hw,
+          isGuard: w.id.startsWith('ar_grd_'),
+        };
+        list.push(entry);
+      }
+    }
+    for (const v of sig.vias) {
+      allDrcVias.push({
+        sigName: sig.name,
+        classId: rls.netClassId,
+        className: rls.netClassName,
+        v,
+        r: Math.max(v.diameter || 0.6, v.drill || 0.3) / 2,
+      });
+    }
+  }
+
+  const CLR_TOL = 0.015; // 15 µm numeric rounding tolerance
+  const reportedClrPairs = new Set<string>();
+  let clrViolationCount = 0;
+  const MAX_CLR_VIOLATIONS = 80;
+
+  const getPairReq = (
+    baseObjClr: number,
+    sigA: string,
+    classIdA: number,
+    sigB: string,
+    classIdB: number
+  ): { req: number; fromClassMatrix: boolean } => {
+    if (!sigB) return { req: baseObjClr, fromClassMatrix: false };
+    const rA = rulesBySigName.get(sigA);
+    const rB = rulesBySigName.get(sigB);
+    // Differential pair mates use their configured coupling gap
+    if (rA?.diffPair && rB?.diffPair && rA.diffPair.id === rB.diffPair.id) {
+      return { req: Math.min(baseObjClr, rA.diffPair.gapMm * 0.9), fromClassMatrix: false };
+    }
+    const clsClr = getClassPairClearanceMm(project, classIdA, classIdB, 0);
+    // Respect explicit CLASS × CLASS entry or higher class clearance (only if > baseObjClr)
+    const key = `${Math.min(classIdA, classIdB)}:${Math.max(classIdA, classIdB)}`;
+    const hasExplicitClassPair = project.classClearanceMatrix?.[key] !== undefined;
+    const effective = hasExplicitClassPair
+      ? Math.max(baseObjClr, project.classClearanceMatrix![key])
+      : Math.max(baseObjClr, clsClr);
+    return { req: effective, fromClassMatrix: effective > baseObjClr + 0.005 };
+  };
+
+  // 1) Wire ↔ Wire clearance (same layer, different signals)
+  for (const [layerNum, layerWires] of wiresByLayer.entries()) {
+    if (clrViolationCount >= MAX_CLR_VIOLATIONS) break;
+    for (let i = 0; i < layerWires.length && clrViolationCount < MAX_CLR_VIOLATIONS; i++) {
+      const a = layerWires[i];
+      for (let j = i + 1; j < layerWires.length && clrViolationCount < MAX_CLR_VIOLATIONS; j++) {
+        const b = layerWires[j];
+        if (a.sigName === b.sigName) continue;
+        // Guard traces intentionally run closely alongside the protected net
+        if (a.isGuard || b.isGuard) continue;
+        const { req, fromClassMatrix } = getPairReq(
+          clrMatrix.wireWireMm,
+          a.sigName,
+          a.classId,
+          b.sigName,
+          b.classId
+        );
+        if (
+          a.maxX + req < b.minX ||
+          b.maxX + req < a.minX ||
+          a.maxY + req < b.minY ||
+          b.maxY + req < a.minY
+        ) {
+          continue;
+        }
+        const centerDist = segToSegDist(a.w.x1, a.w.y1, a.w.x2, a.w.y2, b.w.x1, b.w.y1, b.w.x2, b.w.y2);
+        const edgeClr = centerDist - a.w.width / 2 - b.w.width / 2;
+        if (edgeClr + CLR_TOL < req) {
+          const pairKey = `ww:${layerNum}:${a.sigName < b.sigName ? `${a.sigName}|${b.sigName}` : `${b.sigName}|${a.sigName}`}`;
+          if (reportedClrPairs.has(pairKey)) continue;
+          reportedClrPairs.add(pairKey);
+          clrViolationCount++;
+          violations.push({
+            id: `drc_clr_ww_${clrViolationCount}`,
+            severity: 'error',
+            code: fromClassMatrix ? 'DRC-CLASS-CLR' : 'DRC-CLR-WW',
+            message: fromClassMatrix
+              ? `Rozestup tříd (${a.className} ↔ ${b.className}): vodiče '${a.sigName}' a '${b.sigName}' ve vrstvě ${layerNum} mají mezeru ${Math.max(0, edgeClr).toFixed(3)} mm (vyžadováno ≥ ${req.toFixed(3)} mm).`
+              : `Malý rozestup Wire–Wire: '${a.sigName}' ↔ '${b.sigName}' (L${layerNum}) má mezeru ${Math.max(0, edgeClr).toFixed(3)} mm (DRC ≥ ${req.toFixed(3)} mm).`,
+            x: (a.w.x1 + a.w.x2 + b.w.x1 + b.w.x2) / 4,
+            y: (a.w.y1 + a.w.y2 + b.w.y1 + b.w.y2) / 4,
+            targetName: a.sigName,
+          });
+        }
+      }
+    }
+  }
+
+  // 2) Wire ↔ Via clearance (different signals)
+  for (const [layerNum, layerWires] of wiresByLayer.entries()) {
+    if (clrViolationCount >= MAX_CLR_VIOLATIONS) break;
+    for (let i = 0; i < layerWires.length && clrViolationCount < MAX_CLR_VIOLATIONS; i++) {
+      const a = layerWires[i];
+      if (a.isGuard) continue;
+      for (let j = 0; j < allDrcVias.length && clrViolationCount < MAX_CLR_VIOLATIONS; j++) {
+        const vb = allDrcVias[j];
+        if (vb.sigName === a.sigName) continue;
+        const { req, fromClassMatrix } = getPairReq(
+          clrMatrix.wireViaMm,
+          a.sigName,
+          a.classId,
+          vb.sigName,
+          vb.classId
+        );
+        if (
+          vb.v.x + vb.r + req < a.minX ||
+          vb.v.x - vb.r - req > a.maxX ||
+          vb.v.y + vb.r + req < a.minY ||
+          vb.v.y - vb.r - req > a.maxY
+        ) {
+          continue;
+        }
+        const d = ptToSegDist(vb.v.x, vb.v.y, a.w.x1, a.w.y1, a.w.x2, a.w.y2);
+        const edgeClr = d - a.w.width / 2 - vb.r;
+        if (edgeClr + CLR_TOL < req) {
+          const pairKey = `wv:${layerNum}:${a.sigName}:${vb.sigName}:${vb.v.id}`;
+          if (reportedClrPairs.has(pairKey)) continue;
+          reportedClrPairs.add(pairKey);
+          clrViolationCount++;
+          violations.push({
+            id: `drc_clr_wv_${clrViolationCount}`,
+            severity: 'error',
+            code: fromClassMatrix ? 'DRC-CLASS-CLR' : 'DRC-CLR-WV',
+            message: `Malý rozestup Wire–Via: vodič '${a.sigName}' (L${layerNum}) ↔ prokov '${vb.sigName}' má mezeru ${Math.max(0, edgeClr).toFixed(3)} mm (vyžadováno ≥ ${req.toFixed(3)} mm).`,
+            x: vb.v.x,
+            y: vb.v.y,
+            targetName: a.sigName,
+          });
+        }
+      }
+    }
+  }
+
+  // 3) Wire ↔ Pad / SMD / Hole clearance
+  for (const [layerNum, layerWires] of wiresByLayer.entries()) {
+    if (clrViolationCount >= MAX_CLR_VIOLATIONS) break;
+    for (let i = 0; i < layerWires.length && clrViolationCount < MAX_CLR_VIOLATIONS; i++) {
+      const a = layerWires[i];
+      if (a.isGuard) continue;
+      for (let j = 0; j < drcPads.length && clrViolationCount < MAX_CLR_VIOLATIONS; j++) {
+        const p = drcPads[j];
+        if (p.sigName && p.sigName === a.sigName) continue;
+        if (p.layer !== 0 && p.layer !== layerNum) continue;
+        const baseObjClr =
+          p.kind === 'hole'
+            ? clrMatrix.drillClearanceMm
+            : p.kind === 'smd'
+              ? clrMatrix.smdWireMm
+              : clrMatrix.wirePadMm;
+        const pClassId = p.sigName ? (rulesBySigName.get(p.sigName)?.netClassId ?? 0) : 0;
+        const { req, fromClassMatrix } =
+          p.kind === 'hole'
+            ? { req: baseObjClr, fromClassMatrix: false }
+            : getPairReq(baseObjClr, a.sigName, a.classId, p.sigName, pClassId);
+        // For fine-pitch footprints where pad-to-pad spacing is tighter than an elevated inter-class clearance,
+        // still strictly enforce the DRC object clearance (wirePadMm / smdWireMm).
+        const effReq = fromClassMatrix && !project.classClearanceMatrix?.[`${Math.min(a.classId, pClassId)}:${Math.max(a.classId, pClassId)}`]
+          ? baseObjClr
+          : req;
+        if (
+          p.x + p.rx + effReq < a.minX ||
+          p.x - p.rx - effReq > a.maxX ||
+          p.y + p.ry + effReq < a.minY ||
+          p.y - p.ry - effReq > a.maxY
+        ) {
+          continue;
+        }
+        const distFromPad = p.isRound
+          ? Math.max(0, ptToSegDist(p.x, p.y, a.w.x1, a.w.y1, a.w.x2, a.w.y2) - p.rx)
+          : segToBoxDistDrc(a.w.x1, a.w.y1, a.w.x2, a.w.y2, p.x, p.y, p.rx, p.ry);
+        const edgeClr = distFromPad - a.w.width / 2;
+        if (edgeClr + CLR_TOL < effReq) {
+          const pairKey = `wp:${layerNum}:${a.sigName}:${p.label}`;
+          if (reportedClrPairs.has(pairKey)) continue;
+          reportedClrPairs.add(pairKey);
+          clrViolationCount++;
+          violations.push({
+            id: `drc_clr_wp_${clrViolationCount}`,
+            severity: 'error',
+            code:
+              p.kind === 'hole'
+                ? 'DRC-CLR-DRILL'
+                : p.kind === 'smd'
+                  ? 'DRC-CLR-WS'
+                  : 'DRC-CLR-WP',
+            message:
+              p.kind === 'hole'
+                ? `Malý odstup od vrtání (mdDrill): vodič '${a.sigName}' ↔ ${p.label} má mezeru ${Math.max(0, edgeClr).toFixed(3)} mm (DRC ≥ ${effReq.toFixed(3)} mm).`
+                : `Malý rozestup Wire–${p.kind === 'smd' ? 'SMD' : 'Pad'}: vodič '${a.sigName}' ↔ ${p.label}${p.sigName ? ` (${p.sigName})` : ''} má mezeru ${Math.max(0, edgeClr).toFixed(3)} mm (vyžadováno ≥ ${effReq.toFixed(3)} mm).`,
+            x: p.x,
+            y: p.y,
+            targetName: a.sigName,
+          });
+        }
+      }
+    }
+  }
+
+  // 4) Via ↔ Via clearance (different signals + same-signal mdViaViaSameLayer)
+  for (let i = 0; i < allDrcVias.length && clrViolationCount < MAX_CLR_VIOLATIONS; i++) {
+    const a = allDrcVias[i];
+    for (let j = i + 1; j < allDrcVias.length && clrViolationCount < MAX_CLR_VIOLATIONS; j++) {
+      const b = allDrcVias[j];
+      const sameSig = a.sigName === b.sigName;
+      const { req } = sameSig
+        ? { req: clrMatrix.sameSignalViaViaMm }
+        : getPairReq(clrMatrix.viaViaMm, a.sigName, a.classId, b.sigName, b.classId);
+      const dx = Math.abs(a.v.x - b.v.x);
+      const dy = Math.abs(a.v.y - b.v.y);
+      const limit = a.r + b.r + req;
+      if (dx > limit || dy > limit) continue;
+      const edgeClr = Math.hypot(dx, dy) - a.r - b.r;
+      if (edgeClr + CLR_TOL < req) {
+        const pairKey = `vv:${a.v.id}:${b.v.id}`;
+        if (reportedClrPairs.has(pairKey)) continue;
+        reportedClrPairs.add(pairKey);
+        clrViolationCount++;
+        violations.push({
+          id: `drc_clr_vv_${clrViolationCount}`,
+          severity: sameSig ? 'warning' : 'error',
+          code: sameSig ? 'DRC-CLR-VV-SAME' : 'DRC-CLR-VV',
+          message: sameSig
+            ? `Blízké prokovy stejného signálu '${a.sigName}': mezera ${Math.max(0, edgeClr).toFixed(3)} mm (mdViaViaSameLayer ≥ ${req.toFixed(3)} mm).`
+            : `Malý rozestup Via–Via: '${a.sigName}' ↔ '${b.sigName}' má mezeru ${Math.max(0, edgeClr).toFixed(3)} mm (vyžadováno ≥ ${req.toFixed(3)} mm).`,
+          x: (a.v.x + b.v.x) / 2,
+          y: (a.v.y + b.v.y) / 2,
+          targetName: a.sigName,
+        });
+      }
+    }
+  }
+
+  // 5) Via ↔ Pad / SMD / Hole clearance
+  for (let i = 0; i < allDrcVias.length && clrViolationCount < MAX_CLR_VIOLATIONS; i++) {
+    const a = allDrcVias[i];
+    for (let j = 0; j < drcPads.length && clrViolationCount < MAX_CLR_VIOLATIONS; j++) {
+      const p = drcPads[j];
+      if (p.sigName && p.sigName === a.sigName) continue;
+      const baseObjClr =
+        p.kind === 'hole'
+          ? clrMatrix.drillClearanceMm
+          : p.kind === 'smd'
+            ? clrMatrix.smdViaMm
+            : clrMatrix.padViaMm;
+      const pClassId = p.sigName ? (rulesBySigName.get(p.sigName)?.netClassId ?? 0) : 0;
+      const { req } =
+        p.kind === 'hole'
+          ? { req: baseObjClr }
+          : getPairReq(baseObjClr, a.sigName, a.classId, p.sigName, pClassId);
+      if (Math.abs(a.v.x - p.x) > a.r + p.rx + req || Math.abs(a.v.y - p.y) > a.r + p.ry + req) {
+        continue;
+      }
+      const distFromPad = p.isRound
+        ? Math.max(0, Math.hypot(a.v.x - p.x, a.v.y - p.y) - p.rx)
+        : ptToBoxDist(a.v.x, a.v.y, p.x, p.y, p.rx, p.ry);
+      const edgeClr = distFromPad - a.r;
+      if (edgeClr + CLR_TOL < req) {
+        const pairKey = `vp:${a.v.id}:${p.label}`;
+        if (reportedClrPairs.has(pairKey)) continue;
+        reportedClrPairs.add(pairKey);
+        clrViolationCount++;
+        violations.push({
+          id: `drc_clr_vp_${clrViolationCount}`,
+          severity: 'error',
+          code: p.kind === 'hole' ? 'DRC-CLR-DRILL' : 'DRC-CLR-VP',
+          message: `Malý rozestup Via–${p.kind === 'hole' ? 'Hole' : p.kind === 'smd' ? 'SMD' : 'Pad'}: prokov '${a.sigName}' ↔ ${p.label} má mezeru ${Math.max(0, edgeClr).toFixed(3)} mm (vyžadováno ≥ ${req.toFixed(3)} mm).`,
+          x: a.v.x,
+          y: a.v.y,
+          targetName: a.sigName,
+        });
+      }
+    }
+  }
+
+  // 6) Inter-component Pad/SMD ↔ Pad/SMD clearance (detects overlapping or colliding footprints before routing)
+  for (let i = 0; i < drcPads.length && clrViolationCount < MAX_CLR_VIOLATIONS; i++) {
+    const a = drcPads[i];
+    if (a.kind === 'hole') continue;
+    const elA = a.label.split('.')[0];
+    for (let j = i + 1; j < drcPads.length && clrViolationCount < MAX_CLR_VIOLATIONS; j++) {
+      const b = drcPads[j];
+      if (b.kind === 'hole') continue;
+      const elB = b.label.split('.')[0];
+      if (elA === elB) continue; // Internal footprint pin pitch is governed by package library
+      if (a.sigName && b.sigName && a.sigName === b.sigName) continue;
+      if (a.layer !== 0 && b.layer !== 0 && a.layer !== b.layer) continue;
+      const basePadClr =
+        a.kind === 'smd' && b.kind === 'smd'
+          ? clrMatrix.smdSmdMm
+          : a.kind === 'pad' && b.kind === 'pad'
+            ? clrMatrix.padPadMm
+            : clrMatrix.smdPadMm;
+      if (
+        Math.abs(a.x - b.x) > a.rx + b.rx + basePadClr ||
+        Math.abs(a.y - b.y) > a.ry + b.ry + basePadClr
+      ) {
+        continue;
+      }
+      const dx = Math.max(0, Math.abs(a.x - b.x) - a.rx - b.rx);
+      const dy = Math.max(0, Math.abs(a.y - b.y) - a.ry - b.ry);
+      const edgeClr = a.isRound && b.isRound
+        ? Math.hypot(a.x - b.x, a.y - b.y) - a.rx - b.rx
+        : Math.hypot(dx, dy);
+      if (edgeClr + CLR_TOL < basePadClr) {
+        const pairKey = `pp:${a.label}:${b.label}`;
+        if (reportedClrPairs.has(pairKey)) continue;
+        reportedClrPairs.add(pairKey);
+        clrViolationCount++;
+        violations.push({
+          id: `drc_clr_pp_${clrViolationCount}`,
+          severity: 'error',
+          code: a.kind === 'smd' && b.kind === 'smd' ? 'DRC-CLR-SS' : 'DRC-CLR-PP',
+          message: `Kolize plošek součástek (${a.label} ↔ ${b.label}): mezera ${Math.max(0, edgeClr).toFixed(3)} mm (DRC vyžaduje ≥ ${basePadClr.toFixed(3)} mm).`,
+          x: (a.x + b.x) / 2,
+          y: (a.y + b.y) / 2,
+          targetName: elA,
+        });
+      }
     }
   }
 
@@ -1367,10 +2205,16 @@ function csvEscape(v: string): string {
 
 export function generateBomCsv(project: EagleProject): string {
   const header = 'Designator,Value,Device,Package,Library';
-  const rows = project.schematic.parts.map(
-    (p) =>
-      `${csvEscape(p.name)},${csvEscape(p.value)},${csvEscape(p.deviceset)},${csvEscape(p.device)},${csvEscape(p.library)}`
-  );
+  const rows =
+    project.hasSchematic === false
+      ? project.board.elements.map(
+          (el) =>
+            `${csvEscape(el.name)},${csvEscape(el.value)},${csvEscape(el.packageName)},${csvEscape(el.packageName)},${csvEscape(el.library)}`
+        )
+      : project.schematic.parts.map(
+          (p) =>
+            `${csvEscape(p.name)},${csvEscape(p.value)},${csvEscape(p.deviceset)},${csvEscape(p.device)},${csvEscape(p.library)}`
+        );
   return [header, ...rows].join('\n') + '\n';
 }
 
@@ -1576,11 +2420,11 @@ export function computeBendPoints(
   y1: number,
   x2: number,
   y2: number,
-  bendStyle: 0 | 1 | 2 | 3 | 4
+  bendStyle: 0 | 1 | 2 | 3 | 4 | 5 | 6
 ): { x: number; y: number }[] {
   const dx = x2 - x1;
   const dy = y2 - y1;
-  if (Math.hypot(dx, dy) < 0.01 || bendStyle === 2) {
+  if (Math.hypot(dx, dy) < 0.01 || bendStyle === 2 || bendStyle === 5 || bendStyle === 6) {
     return [
       { x: x1, y: y1 },
       { x: x2, y: y2 },
@@ -2110,6 +2954,25 @@ function moveConnectedWireSet<T extends GenericWire>(
   return { wires: result, effDx, effDy, movedSegmentsOld: draggedOrig, movedVertexMap };
 }
 
+export interface SchematicExtraGroupMoves {
+  dx?: number;
+  dy?: number;
+  plainTexts?: (string | { id: string; dx: number; dy: number })[];
+  plainWires?: (string | { id: string; dx: number; dy: number })[];
+  netLabels?: { netName: string; segIdx: number; labelIdx: number; dx?: number; dy?: number }[];
+}
+
+export interface BoardExtraGroupMoves {
+  texts?: { target: SelectedBoardText; dx: number; dy: number }[];
+  signalPolygons?: { signal: string; polygonId: string; dx: number; dy: number }[];
+  plainWires?: { id: string; dx: number; dy: number }[];
+  plainRects?: { id: string; dx: number; dy: number }[];
+  plainCircles?: { id: string; dx: number; dy: number }[];
+  plainPolygons?: { id: string; dx: number; dy: number }[];
+  vias?: { signal: string; viaId: string; dx: number; dy: number }[];
+  holes?: { id: string; dx: number; dy: number }[];
+}
+
 /**
  * Moves schematic instances AND/OR net wire segments continuously without ever breaking a net.
  * Used both for live canvas drag preview and for final state commit on mouse-up.
@@ -2119,11 +2982,35 @@ export function moveSchematicGroupContinuous(
   libraries: EagleLibrary[],
   partMoves: { partName: string; gate?: string; dx: number; dy: number }[],
   wireMoves: { netName: string; wireId: string; dx: number; dy: number }[],
-  isPreview = false
+  isPreview = false,
+  extraMoves?: SchematicExtraGroupMoves
 ): EagleProject {
   const movedPartSet = new Set(partMoves.map((m) => m.partName));
   const getMoveForInstance = (inst: { part: string; gate: string }) =>
     partMoves.find((m) => m.partName === inst.part && (m.gate === undefined || m.gate === inst.gate));
+
+  const defaultExtraDx = extraMoves?.dx ?? 0;
+  const defaultExtraDy = extraMoves?.dy ?? 0;
+  const plainTextMoveMap = new Map(
+    (extraMoves?.plainTexts || []).map((m) =>
+      typeof m === 'string'
+        ? [m, { dx: defaultExtraDx, dy: defaultExtraDy }]
+        : [m.id, { dx: m.dx, dy: m.dy }]
+    )
+  );
+  const plainWireMoveMap = new Map(
+    (extraMoves?.plainWires || []).map((m) =>
+      typeof m === 'string'
+        ? [m, { dx: defaultExtraDx, dy: defaultExtraDy }]
+        : [m.id, { dx: m.dx, dy: m.dy }]
+    )
+  );
+  const netLabelMoveMap = new Map(
+    (extraMoves?.netLabels || []).map((m) => [
+      `${m.netName}::${m.segIdx}::${m.labelIdx}`,
+      { dx: m.dx ?? defaultExtraDx, dy: m.dy ?? defaultExtraDy },
+    ])
+  );
 
   // Collect pins of stationary parts (fixed anchors) AND pins of moved parts (for rubber-banding), scoped by sheet
   const stationaryPins: { x: number; y: number; sheet: number }[] = [];
@@ -2160,6 +3047,24 @@ export function moveSchematicGroupContinuous(
           return mv ? { ...i, x: i.x + mv.dx, y: i.y + mv.dy } : i;
         });
 
+  const nextPlainTexts =
+    plainTextMoveMap.size === 0
+      ? project.schematic.plainTexts
+      : project.schematic.plainTexts.map((t) => {
+          const mv = plainTextMoveMap.get(t.id);
+          return mv ? { ...t, x: t.x + mv.dx, y: t.y + mv.dy } : t;
+        });
+
+  const nextPlainWires =
+    plainWireMoveMap.size === 0
+      ? project.schematic.plainWires
+      : project.schematic.plainWires.map((pw) => {
+          const mv = plainWireMoveMap.get(pw.id);
+          return mv
+            ? { ...pw, x1: pw.x1 + mv.dx, y1: pw.y1 + mv.dy, x2: pw.x2 + mv.dx, y2: pw.y2 + mv.dy }
+            : pw;
+        });
+
   const wiresByNet = new Map<string, { ids: Set<string>; dx: number; dy: number }>();
   for (const wm of wireMoves) {
     const entry = wiresByNet.get(wm.netName) || { ids: new Set<string>(), dx: wm.dx, dy: wm.dy };
@@ -2167,16 +3072,22 @@ export function moveSchematicGroupContinuous(
     wiresByNet.set(wm.netName, entry);
   }
 
-  const singleOrthoSlide = partMoves.length === 0 && wireMoves.length === 1;
+  const singleOrthoSlide =
+    partMoves.length === 0 &&
+    wireMoves.length === 1 &&
+    plainTextMoveMap.size === 0 &&
+    plainWireMoveMap.size === 0 &&
+    netLabelMoveMap.size === 0;
   const idPrefix = isPreview ? 'prev_stub' : `nw_s_${Date.now().toString(36)}`;
 
   const nextNets = project.schematic.nets.map((net) => {
     const netDrag = wiresByNet.get(net.name);
-    if (!netDrag && movedPinShifts.length === 0) return net;
+    const hasExplicitLabelMove = (extraMoves?.netLabels || []).some((m) => m.netName === net.name);
+    if (!netDrag && movedPinShifts.length === 0 && !hasExplicitLabelMove) return net;
 
     return {
       ...net,
-      segments: net.segments.map((seg) => {
+      segments: net.segments.map((seg, segIdx) => {
         const segSheet = seg.sheet || 1;
         const sheetMovedPins = movedPinShifts.filter((pm) => pm.sheet === segSheet);
         const sheetStationaryPins = stationaryPins.filter((sp) => sp.sheet === segSheet);
@@ -2200,6 +3111,7 @@ export function moveSchematicGroupContinuous(
 
         let workingJunctions = seg.junctions;
         let workingLabels = seg.labels;
+        const movedLabelIndices = new Set<number>();
 
         // Step B: Move dragged wires continuously while preserving all pin, corner, and T-junction connections
         if (netDrag && seg.wires.some((w) => netDrag.ids.has(w.id))) {
@@ -2235,17 +3147,26 @@ export function moveSchematicGroupContinuous(
             });
 
             // Keep net labels positioned directly along a moved wire moving cleanly with it
-            workingLabels = seg.labels.map((lbl) => {
+            workingLabels = seg.labels.map((lbl, lIdx) => {
               const nearMovedSeg = movedRes.movedSegmentsOld.some((mw) => {
                 const proj = projectPointOnSegment(lbl.x, lbl.y, mw.x1, mw.y1, mw.x2, mw.y2);
                 return proj.t >= -0.08 && proj.t <= 1.08 && proj.dist <= 2.6;
               });
               if (nearMovedSeg) {
+                movedLabelIndices.add(lIdx);
                 return { ...lbl, x: lbl.x + movedRes.effDx, y: lbl.y + movedRes.effDy };
               }
               return lbl;
             });
           }
+        }
+
+        if (hasExplicitLabelMove) {
+          workingLabels = workingLabels.map((lbl, lIdx) => {
+            if (movedLabelIndices.has(lIdx)) return lbl;
+            const mv = netLabelMoveMap.get(`${net.name}::${segIdx}::${lIdx}`);
+            return mv ? { ...lbl, x: lbl.x + mv.dx, y: lbl.y + mv.dy } : lbl;
+          });
         }
 
         return {
@@ -2266,13 +3187,15 @@ export function moveSchematicGroupContinuous(
     schematic: {
       ...project.schematic,
       instances: nextInstances,
+      plainTexts: nextPlainTexts,
+      plainWires: nextPlainWires,
       nets: nextNets,
     },
   };
 }
 
 /**
- * Moves PCB board elements AND/OR copper trace segments continuously without breaking routed signals.
+ * Moves PCB board elements, copper trace segments, texts, polygons, vias, holes, and plain shapes continuously.
  * Anchors trace ends to pads & vias, stretches adjacent segments on the same layer, and keeps T-junctions intact.
  */
 export function moveBoardGroupContinuous(
@@ -2281,18 +3204,42 @@ export function moveBoardGroupContinuous(
   elementMoves: { name: string; dx: number; dy: number }[],
   traceMoves: { signal: string; wireId: string; dx: number; dy: number }[],
   isPreview = false,
-  textMoves: { target: SelectedBoardText; dx: number; dy: number }[] = []
+  textMoves: { target: SelectedBoardText; dx: number; dy: number }[] = [],
+  extraMoves?: BoardExtraGroupMoves
 ): EagleBoard {
   const elMoveMap = new Map(elementMoves.map((m) => [m.name, m]));
   const plainTextMoveMap = new Map<string, { dx: number; dy: number }>();
   const attrTextMoveMap = new Map<string, { dx: number; dy: number }>();
-  for (const tm of textMoves) {
+  const allTextMoves = [...textMoves, ...(extraMoves?.texts || [])];
+  for (const tm of allTextMoves) {
     if (tm.target.kind === 'plain') {
       plainTextMoveMap.set(tm.target.textId, { dx: tm.dx, dy: tm.dy });
     } else {
       attrTextMoveMap.set(`${tm.target.elementName}::${tm.target.attrName}`, { dx: tm.dx, dy: tm.dy });
     }
   }
+
+  const sigPolyMoveMap = new Map(
+    (extraMoves?.signalPolygons || []).map((m) => [`${m.signal}::${m.polygonId}`, { dx: m.dx, dy: m.dy }])
+  );
+  const viaMoveMap = new Map(
+    (extraMoves?.vias || []).map((m) => [`${m.signal}::${m.viaId}`, { dx: m.dx, dy: m.dy }])
+  );
+  const plainWireMoveMap = new Map(
+    (extraMoves?.plainWires || []).map((m) => [m.id, { dx: m.dx, dy: m.dy }])
+  );
+  const plainRectMoveMap = new Map(
+    (extraMoves?.plainRects || []).map((m) => [m.id, { dx: m.dx, dy: m.dy }])
+  );
+  const plainCircleMoveMap = new Map(
+    (extraMoves?.plainCircles || []).map((m) => [m.id, { dx: m.dx, dy: m.dy }])
+  );
+  const plainPolyMoveMap = new Map(
+    (extraMoves?.plainPolygons || []).map((m) => [m.id, { dx: m.dx, dy: m.dy }])
+  );
+  const holeMoveMap = new Map(
+    (extraMoves?.holes || []).map((m) => [m.id, { dx: m.dx, dy: m.dy }])
+  );
 
   const nextElements =
     elementMoves.length === 0 && attrTextMoveMap.size === 0
@@ -2303,13 +3250,19 @@ export function moveBoardGroupContinuous(
           if (mv && !e.locked) {
             updated = { ...updated, x: updated.x + mv.dx, y: updated.y + mv.dy };
           }
-          if (updated.smashed && updated.attributes && attrTextMoveMap.size > 0) {
+          if (updated.smashed && updated.attributes) {
             let attrChanged = false;
             const nextAttrs = updated.attributes.map((a) => {
               const amv = attrTextMoveMap.get(`${e.name}::${a.name}`);
-              if (!amv) return a;
-              attrChanged = true;
-              return { ...a, x: a.x + amv.dx, y: a.y + amv.dy };
+              if (amv) {
+                attrChanged = true;
+                return { ...a, x: a.x + amv.dx, y: a.y + amv.dy };
+              }
+              if (mv && !e.locked) {
+                attrChanged = true;
+                return { ...a, x: a.x + mv.dx, y: a.y + mv.dy };
+              }
+              return a;
             });
             if (attrChanged) {
               updated = { ...updated, attributes: nextAttrs };
@@ -2326,8 +3279,63 @@ export function moveBoardGroupContinuous(
           return mv ? { ...t, x: t.x + mv.dx, y: t.y + mv.dy } : t;
         });
 
-  if (traceMoves.length === 0) {
-    return { ...board, elements: nextElements, plainTexts: nextPlainTexts };
+  const nextPlainWires =
+    plainWireMoveMap.size === 0
+      ? board.plainWires
+      : board.plainWires.map((pw) => {
+          const mv = plainWireMoveMap.get(pw.id);
+          return mv
+            ? { ...pw, x1: pw.x1 + mv.dx, y1: pw.y1 + mv.dy, x2: pw.x2 + mv.dx, y2: pw.y2 + mv.dy }
+            : pw;
+        });
+
+  const nextPlainRects =
+    plainRectMoveMap.size === 0 || !board.plainRects
+      ? board.plainRects
+      : board.plainRects.map((pr) => {
+          const mv = pr.id ? plainRectMoveMap.get(pr.id) : undefined;
+          return mv
+            ? { ...pr, x1: pr.x1 + mv.dx, y1: pr.y1 + mv.dy, x2: pr.x2 + mv.dx, y2: pr.y2 + mv.dy }
+            : pr;
+        });
+
+  const nextPlainCircles =
+    plainCircleMoveMap.size === 0 || !board.plainCircles
+      ? board.plainCircles
+      : board.plainCircles.map((pc) => {
+          const mv = pc.id ? plainCircleMoveMap.get(pc.id) : undefined;
+          return mv ? { ...pc, x: pc.x + mv.dx, y: pc.y + mv.dy } : pc;
+        });
+
+  const nextPlainPolygons =
+    plainPolyMoveMap.size === 0 || !board.plainPolygons
+      ? board.plainPolygons
+      : board.plainPolygons.map((pp) => {
+          const mv = plainPolyMoveMap.get(pp.id);
+          return mv
+            ? { ...pp, vertices: pp.vertices.map((v) => ({ x: v.x + mv.dx, y: v.y + mv.dy })) }
+            : pp;
+        });
+
+  const nextHoles =
+    holeMoveMap.size === 0
+      ? board.holes
+      : board.holes.map((h) => {
+          const mv = holeMoveMap.get(h.id);
+          return mv ? { ...h, x: h.x + mv.dx, y: h.y + mv.dy } : h;
+        });
+
+  if (traceMoves.length === 0 && sigPolyMoveMap.size === 0 && viaMoveMap.size === 0) {
+    return {
+      ...board,
+      elements: nextElements,
+      plainTexts: nextPlainTexts,
+      plainWires: nextPlainWires,
+      plainRects: nextPlainRects,
+      plainCircles: nextPlainCircles,
+      plainPolygons: nextPlainPolygons,
+      holes: nextHoles,
+    };
   }
 
   const tracesBySig = new Map<string, { ids: Set<string>; dx: number; dy: number }>();
@@ -2337,14 +3345,50 @@ export function moveBoardGroupContinuous(
     tracesBySig.set(tm.signal, entry);
   }
 
-  const singleOrthoSlide = elementMoves.length === 0 && traceMoves.length === 1;
+  const singleOrthoSlide =
+    elementMoves.length === 0 &&
+    traceMoves.length === 1 &&
+    sigPolyMoveMap.size === 0 &&
+    viaMoveMap.size === 0 &&
+    plainWireMoveMap.size === 0 &&
+    plainRectMoveMap.size === 0 &&
+    plainCircleMoveMap.size === 0 &&
+    plainPolyMoveMap.size === 0 &&
+    holeMoveMap.size === 0 &&
+    allTextMoves.length === 0;
   const idPrefix = isPreview ? 'prev_tr_stub' : `tr_s_${Date.now().toString(36)}`;
 
   const nextSignals = board.signals.map((sig) => {
     const sigDrag = tracesBySig.get(sig.name);
-    if (!sigDrag) return sig;
+    const hasPolyMove = sig.polygons.some((p) => sigPolyMoveMap.has(`${sig.name}::${p.id}`));
+    const hasViaMove = sig.vias.some((v) => viaMoveMap.has(`${sig.name}::${v.id}`));
+    if (!sigDrag && !hasPolyMove && !hasViaMove) return sig;
 
-    // Collect fixed anchors for this signal: pads of stationary elements + all vias on this signal
+    const nextPolygons = !hasPolyMove
+      ? sig.polygons
+      : sig.polygons.map((p) => {
+          const mv = sigPolyMoveMap.get(`${sig.name}::${p.id}`);
+          return mv
+            ? { ...p, vertices: p.vertices.map((v) => ({ x: v.x + mv.dx, y: v.y + mv.dy })) }
+            : p;
+        });
+
+    const nextVias = !hasViaMove
+      ? sig.vias
+      : sig.vias.map((v) => {
+          const mv = viaMoveMap.get(`${sig.name}::${v.id}`);
+          return mv ? { ...v, x: v.x + mv.dx, y: v.y + mv.dy } : v;
+        });
+
+    if (!sigDrag) {
+      return {
+        ...sig,
+        polygons: nextPolygons,
+        vias: nextVias,
+      };
+    }
+
+    // Collect fixed anchors for this signal: pads of stationary elements + stationary vias on this signal
     const anchors: { x: number; y: number }[] = [];
     for (const ref of sig.contactrefs) {
       if (elMoveMap.has(ref.element)) continue; // element moved with group
@@ -2354,6 +3398,7 @@ export function moveBoardGroupContinuous(
       if (pt) anchors.push(pt);
     }
     for (const v of sig.vias) {
+      if (viaMoveMap.has(`${sig.name}::${v.id}`)) continue;
       anchors.push({ x: v.x, y: v.y });
     }
 
@@ -2374,6 +3419,8 @@ export function moveBoardGroupContinuous(
     return {
       ...sig,
       wires: movedRes.wires,
+      polygons: nextPolygons,
+      vias: nextVias,
     };
   });
 
@@ -2381,6 +3428,11 @@ export function moveBoardGroupContinuous(
     ...board,
     elements: nextElements,
     plainTexts: nextPlainTexts,
+    plainWires: nextPlainWires,
+    plainRects: nextPlainRects,
+    plainCircles: nextPlainCircles,
+    plainPolygons: nextPlainPolygons,
+    holes: nextHoles,
     signals: nextSignals,
   };
 }

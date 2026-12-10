@@ -124,6 +124,7 @@ service cloud.firestore {
           'gridUnit',
           'partCount',
           'netCount',
+          'hasSchematic',
           'gitRepo',
           'gitBranch',
           'gitPath',
@@ -139,6 +140,7 @@ service cloud.firestore {
         && data.gridUnit is string && data.gridUnit in ['mm', 'inch', 'mil']
         && data.partCount is number && data.partCount >= 0 && data.partCount <= 50000
         && data.netCount is number && data.netCount >= 0 && data.netCount <= 50000
+        && (!('hasSchematic' in data) || data.hasSchematic is bool)
         && isOptionalString(data, 'gitRepo', 200)
         && isOptionalString(data, 'gitBranch', 100)
         && isOptionalString(data, 'gitPath', 200)
@@ -340,7 +342,7 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && (
           incoming().diff(existing()).affectedKeys().hasOnly([
-            'name', 'description', 'gridUnit', 'partCount', 'netCount', 'lastEditedByDevice', 'updatedAt'
+            'name', 'description', 'gridUnit', 'partCount', 'netCount', 'hasSchematic', 'lastEditedByDevice', 'updatedAt'
           ])
           ||
           incoming().diff(existing()).affectedKeys().hasOnly([

@@ -172,7 +172,11 @@
         },
         "netCount": {
           "type": "number",
-          "description": "Total schematic nets."
+          "description": "Total schematic nets or board signals."
+        },
+        "hasSchematic": {
+          "type": "boolean",
+          "description": "Whether the project contains a paired .sch schematic linked to .brd (false for standalone Board-only projects)."
         },
         "gitRepo": {
           "type": "string",

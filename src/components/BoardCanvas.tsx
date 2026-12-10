@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   Ban,
   BoxSelect,
+  Cable,
   Circle,
   CircleDot,
   Cpu,
@@ -19,6 +20,7 @@ import {
   Move,
   Pencil,
   Pentagon,
+  PlusCircle,
   RotateCw,
   Ruler,
   ScanSearch,
@@ -38,6 +40,7 @@ import {
 import {
   BOARD_DRAW_LAYER_OPTIONS,
   type BoardTool,
+  type EagleDeviceSet,
   type EagleLayer,
   type EagleLibrary,
   type EaglePolygonConfig,
@@ -58,11 +61,19 @@ import {
   getBoardElementBBox,
   moveBoardGroupContinuous,
   normalizeRect,
+  pointInRect,
   segmentInsideRect,
   segmentIntersectsRect,
   snapToGrid,
   transformPoint,
+  type BoardExtraGroupMoves,
 } from '../engine/eagleCadOps';
+import {
+  computeCurvedBendSegments,
+  fitFreehandStrokeToArcs,
+  getWireEndTangent,
+  type CurvedSegmentSpec,
+} from '../engine/handDrawnTraces';
 import { computeSignalCopperLengthMm, resolveSignalRules } from '../engine/netRules';
 import {
   ALL_COPPER_LAYERS,
@@ -104,14 +115,28 @@ interface BoardCanvasProps {
   onSelectSignal: (signal: string | null) => void;
   onMoveElementsAndTracesGroup: (
     elementMoves: { name: string; dx: number; dy: number }[],
-    traceMoves: { signal: string; wireId: string; dx: number; dy: number }[]
+    traceMoves: { signal: string; wireId: string; dx: number; dy: number }[],
+    extraMoves?: BoardExtraGroupMoves
   ) => void;
   onUpdateTraceProp: (
     signal: string,
     wireId: string,
     updates: { layer?: number; width?: number; x1?: number; y1?: number; x2?: number; y2?: number }
   ) => void;
-  onDeleteTracesGroup: (traces: SelectedBoardTrace[]) => void;
+  onDeleteTracesGroup: (
+    traces: SelectedBoardTrace[],
+    extraDeletes?: {
+      elementNames?: string[];
+      plainTextIds?: string[];
+      signalPolygons?: { signal: string; polygonId: string }[];
+      plainWires?: string[];
+      plainRects?: string[];
+      plainCircles?: string[];
+      plainPolygons?: string[];
+      vias?: { signal: string; viaId: string }[];
+      holes?: string[];
+    }
+  ) => void;
   onRotateElement: (name: string) => void;
   onMirrorElement: (name: string) => void;
   onToggleElementLock: (name: string) => void;
@@ -122,8 +147,16 @@ interface BoardCanvasProps {
     x2: number,
     y2: number,
     layer: number,
+    width: number,
+    curve?: number
+  ) => void;
+  onAddTraceSegmentsBatch?: (
+    signalName: string,
+    segments: CurvedSegmentSpec[],
+    layer: number,
     width: number
   ) => void;
+  onConvertBoardToHandDrawn?: (style: 'rounded' | 'hand_drawn') => void;
   onAddVia: (signalName: string, x: number, y: number) => void;
   onAddPolygonPour: (vertices: { x: number; y: number }[], layer: number) => void;
   onAddBoardPlainWire: (x1: number, y1: number, x2: number, y2: number, layer: number, width?: number) => void;
@@ -140,6 +173,8 @@ interface BoardCanvasProps {
   onMoveBoardText?: (target: SelectedBoardText, dx: number, dy: number) => void;
   onRotateBoardText?: (target: SelectedBoardText) => void;
   onDeleteBoardPlainText?: (textId: string) => void;
+  onDeleteBoardText?: (target: SelectedBoardText) => void;
+  onToggleBoardGridUnit?: () => void;
   onSmashElement?: (elementName: string) => void;
   onRenameElementPrompt?: (elementName: string) => void;
   onEditElementValuePrompt?: (elementName: string) => void;
@@ -152,12 +187,23 @@ interface BoardCanvasProps {
   onToggleIsolateMode?: () => void;
   onToggleIsolatedSignal?: (signalName: string, mode?: 'toggle' | 'only' | 'remove') => void;
   onClearIsolatedSignals?: () => void;
+  pendingAddPart?: { library: EagleLibrary; deviceset: EagleDeviceSet } | null;
+  onOpenAddDialog?: () => void;
+  onPlaceBoardElement?: (x: number, y: number, rot: number) => void;
+  onCancelPendingPart?: () => void;
+  onDeleteBoardElement?: (elementName: string) => void;
+  onConnectBoardPads?: (
+    padA: { element: string; pad: string },
+    padB: { element: string; pad: string },
+    preferredSignalName?: string
+  ) => void;
   onOpenLayerDialog: () => void;
   onOpenDrcDialog: () => void;
   onRunRatsnest: () => void;
   onRunAutorouter: () => void;
   onOpenAutorouterModal: () => void;
   onOpenNetClasses?: (focusSignal?: string | null) => void;
+  onOpenPartAttachments?: (partName: string) => void;
   drcViolations: RuleViolation[];
   onCursorMove: (x: number, y: number) => void;
   zoomCommand: { action: 'in' | 'out' | 'fit'; seq: number };
@@ -170,8 +216,53 @@ interface ContextMenuState {
   trace?: SelectedBoardTrace & { layer: number; width: number };
   plainShape?: { kind: 'wire' | 'rect' | 'circle' | 'polygon'; id: string; layer: number };
   plainTextId?: string;
+  boardText?: SelectedBoardText;
+  boardTextLabel?: string;
   isLocked?: boolean;
 }
+
+interface GroupedBoardExtra {
+  texts: SelectedBoardText[];
+  signalPolygons: { signal: string; polygonId: string }[];
+  plainWires: string[];
+  plainRects: string[];
+  plainCircles: string[];
+  plainPolygons: string[];
+  vias: { signal: string; viaId: string }[];
+  holes: string[];
+}
+
+const EMPTY_GROUPED_BOARD_EXTRA: GroupedBoardExtra = {
+  texts: [],
+  signalPolygons: [],
+  plainWires: [],
+  plainRects: [],
+  plainCircles: [],
+  plainPolygons: [],
+  vias: [],
+  holes: [],
+};
+
+const countBoardExtra = (extra: GroupedBoardExtra): number =>
+  extra.texts.length +
+  extra.signalPolygons.length +
+  extra.plainWires.length +
+  extra.plainRects.length +
+  extra.plainCircles.length +
+  extra.plainPolygons.length +
+  extra.vias.length +
+  extra.holes.length;
+
+const buildBoardExtraMoves = (extra: GroupedBoardExtra, dx: number, dy: number): BoardExtraGroupMoves => ({
+  texts: extra.texts.map((target) => ({ target, dx, dy })),
+  signalPolygons: extra.signalPolygons.map((p) => ({ ...p, dx, dy })),
+  plainWires: extra.plainWires.map((id) => ({ id, dx, dy })),
+  plainRects: extra.plainRects.map((id) => ({ id, dx, dy })),
+  plainCircles: extra.plainCircles.map((id) => ({ id, dx, dy })),
+  plainPolygons: extra.plainPolygons.map((id) => ({ id, dx, dy })),
+  vias: extra.vias.map((v) => ({ ...v, dx, dy })),
+  holes: extra.holes.map((id) => ({ id, dx, dy })),
+});
 
 const BOARD_TOOLS: {
   id: BoardTool;
@@ -243,15 +334,23 @@ const getBoardPlainLayerStyle = (layer: number): { stroke: string; fill: string;
   }
 };
 
-const BEND_STYLES: { style: WireBendStyle; title: string; path: string }[] = [
+const BEND_STYLES: { style: WireBendStyle; title: string; path: string; label?: string }[] = [
   { style: 0, title: 'Bend 0: 90° H→V', path: 'M2 12 H12 V2' },
   { style: 1, title: 'Bend 1: 45° Miter (EAGLE Default)', path: 'M2 12 L8 6 H13' },
   { style: 2, title: 'Bend 2: Přímý spoj', path: 'M2 12 L13 2' },
   { style: 3, title: 'Bend 3: Ortho → 45°', path: 'M2 12 H7 L13 6' },
   { style: 4, title: 'Bend 4: 90° V→H', path: 'M2 12 V2 H12' },
+  { style: 5, title: 'Bend 5: Zaoblený oblouk (Curved Arc)', path: 'M2 12 H6 Q12 12 12 6 V2' },
+  {
+    style: 6,
+    title: 'Bend 6: Hand-Drawn (Ručně kreslené — klik nebo táhnutí myší volnou rukou!)',
+    path: 'M2 12 C6 13 6 7 9 6 C12 5 11 2 14 3',
+    label: 'Hand-Drawn',
+  },
 ];
 
 const TRACE_WIDTH_PRESETS = [
+  { mm: 0.1, label: '0.10 mm (4 mil — USB-C)' },
   { mm: 0.127, label: '0.127 mm (5 mil)' },
   { mm: 0.15, label: '0.15 mm (6 mil)' },
   { mm: 0.2, label: '0.20 mm (8 mil)' },
@@ -301,6 +400,8 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
   onMirrorElement,
   onToggleElementLock,
   onAddTraceSegment,
+  onAddTraceSegmentsBatch,
+  onConvertBoardToHandDrawn,
   onAddVia,
   onAddPolygonPour,
   onAddBoardPlainWire,
@@ -317,6 +418,8 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
   onMoveBoardText,
   onRotateBoardText,
   onDeleteBoardPlainText,
+  onDeleteBoardText,
+  onToggleBoardGridUnit,
   onSmashElement,
   onRenameElementPrompt,
   onEditElementValuePrompt,
@@ -329,22 +432,37 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
   onToggleIsolateMode,
   onToggleIsolatedSignal,
   onClearIsolatedSignals,
+  pendingAddPart = null,
+  onOpenAddDialog,
+  onPlaceBoardElement,
+  onCancelPendingPart,
+  onDeleteBoardElement,
+  onConnectBoardPads,
   onOpenLayerDialog,
   onOpenDrcDialog,
   onRunRatsnest,
   onRunAutorouter,
   onOpenAutorouterModal,
   onOpenNetClasses,
+  onOpenPartAttachments,
   drcViolations,
   onCursorMove,
   zoomCommand,
 }) => {
+  const isBoardOnly = project.hasSchematic === false;
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [camera, setCamera] = useState({ offsetX: 140, offsetY: 500, scale: 11.5 });
   const [mouseWorld, setMouseWorld] = useState({ x: 0, y: 0 });
   const [realisticPreview, setRealisticPreview] = useState(false);
   const [bendStyle, setBendStyle] = useState<WireBendStyle>(1);
+  const [pendingAddRot, setPendingAddRot] = useState<number>(0);
+  const [signalStartPad, setSignalStartPad] = useState<{
+    element: string;
+    pad: string;
+    x: number;
+    y: number;
+  } | null>(null);
 
   // Popover panels for Ground Plane (Polygon), Dimension/Keepout Drawing Layers & AutoRouter Setup
   const [showGroundPlanePanel, setShowGroundPlanePanel] = useState(false);
@@ -356,23 +474,36 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
   const [drawLineWidthMm, setDrawLineWidthMm] = useState<number>(0.15);
   const [polygonDrawMode, setPolygonDrawMode] = useState<'copper' | 'zone'>('copper');
 
-  // Dragging elements, traces & texts/smashed attributes
+  // Dragging elements, traces, texts/smashed attributes, polygons, plain shapes, vias & holes
   const [draggingEls, setDraggingEls] = useState<string[]>([]);
   const [draggingTraces, setDraggingTraces] = useState<SelectedBoardTrace[]>([]);
   const [draggingBoardText, setDraggingBoardText] = useState<SelectedBoardText | null>(null);
+  const [selectedBoardText, setSelectedBoardText] = useState<SelectedBoardText | null>(null);
+  const [draggingExtra, setDraggingExtra] = useState<GroupedBoardExtra>(EMPTY_GROUPED_BOARD_EXTRA);
   const [dragOriginWorld, setDragOriginWorld] = useState<{ x: number; y: number } | null>(null);
   const [dragDelta, setDragDelta] = useState<{ dx: number; dy: number }>({ dx: 0, dy: 0 });
+  const justCommittedDragRef = useRef(false);
   const [hoveredAnchor, setHoveredAnchor] = useState<{
     x: number;
     y: number;
     label: string;
     kind: 'element' | 'text' | 'attribute';
+    elementName?: string;
   } | null>(null);
   const [hoverCard, setHoverCard] = useState<HoverCardInfo | null>(null);
 
-  // Group selection (BOTH components AND traces!)
+  const deleteBoardTextTarget = (target: SelectedBoardText) => {
+    if (onDeleteBoardText) {
+      onDeleteBoardText(target);
+    } else if (target.kind === 'plain') {
+      onDeleteBoardPlainText?.(target.textId);
+    }
+  };
+
+  // Group selection (ALL elements: components, traces, texts, copper/plain polygons, shapes, vias, holes!)
   const [groupedEls, setGroupedEls] = useState<string[]>([]);
   const [groupedTraces, setGroupedTraces] = useState<SelectedBoardTrace[]>([]);
+  const [groupedExtra, setGroupedExtra] = useState<GroupedBoardExtra>(EMPTY_GROUPED_BOARD_EXTRA);
   const [groupBoxStart, setGroupBoxStart] = useState<{ x: number; y: number } | null>(null);
   const [groupBoxEnd, setGroupBoxEnd] = useState<{ x: number; y: number } | null>(null);
 
@@ -381,6 +512,16 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
   const [zoomBoxStart, setZoomBoxStart] = useState<{ x: number; y: number } | null>(null);
   const [zoomBoxEnd, setZoomBoxEnd] = useState<{ x: number; y: number } | null>(null);
   const [routeStart, setRouteStart] = useState<{ x: number; y: number; signal: string } | null>(null);
+  const [routeTangent, setRouteTangent] = useState<{ tx: number; ty: number } | null>(null);
+  const [freehandDraw, setFreehandDraw] = useState<{
+    signal: string;
+    layer: number;
+    width: number;
+    rawPts: { x: number; y: number }[];
+    isDragging: boolean;
+    startClientX: number;
+    startClientY: number;
+  } | null>(null);
   const [polyPoints, setPolyPoints] = useState<{ x: number; y: number }[]>([]);
   const [wireStart, setWireStart] = useState<{ x: number; y: number } | null>(null);
   const [rectStart, setRectStart] = useState<{ x: number; y: number } | null>(null);
@@ -444,10 +585,11 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
     return 0.15;
   };
 
-  // Live board state including dragged elements AND continuously rubber-banded traces
+  // Live board state including dragged elements, rubber-banded traces, texts, polygons, shapes, vias & holes
   const liveBoard = useMemo(() => {
+    const extraCount = countBoardExtra(draggingExtra);
     if (
-      (draggingEls.length === 0 && draggingTraces.length === 0) ||
+      (draggingEls.length === 0 && draggingTraces.length === 0 && extraCount === 0) ||
       (Math.abs(dragDelta.dx) < 0.001 && Math.abs(dragDelta.dy) < 0.001)
     ) {
       return project.board;
@@ -457,9 +599,11 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
       libraries,
       draggingEls.map((name) => ({ name, dx: dragDelta.dx, dy: dragDelta.dy })),
       draggingTraces.map((t) => ({ signal: t.signal, wireId: t.wireId, dx: dragDelta.dx, dy: dragDelta.dy })),
-      true
+      true,
+      [],
+      extraCount > 0 ? buildBoardExtraMoves(draggingExtra, dragDelta.dx, dragDelta.dy) : undefined
     );
-  }, [project.board, libraries, draggingEls, draggingTraces, dragDelta]);
+  }, [project.board, libraries, draggingEls, draggingTraces, draggingExtra, dragDelta]);
 
   const airwires = useMemo(() => computeAirwires(liveBoard, libraries), [liveBoard, libraries]);
 
@@ -670,9 +814,11 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
       if (e.key === 'Escape') {
         const hadActiveOp = Boolean(
           routeStart ||
+            freehandDraw ||
             draggingEls.length > 0 ||
             draggingTraces.length > 0 ||
             draggingBoardText ||
+            countBoardExtra(draggingExtra) > 0 ||
             polyPoints.length > 0 ||
             wireStart ||
             rectStart ||
@@ -680,12 +826,20 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
             measurePts ||
             groupBoxStart ||
             zoomBoxStart ||
-            contextMenu
+            contextMenu ||
+            signalStartPad ||
+            pendingAddPart
         );
         setRouteStart(null);
+        setRouteTangent(null);
+        setFreehandDraw(null);
+        setSignalStartPad(null);
+        if (pendingAddPart) onCancelPendingPart?.();
         setDraggingEls([]);
         setDraggingTraces([]);
         setDraggingBoardText(null);
+        setSelectedBoardText(null);
+        setDraggingExtra(EMPTY_GROUPED_BOARD_EXTRA);
         setDragOriginWorld(null);
         setDragDelta({ dx: 0, dy: 0 });
         setPolyPoints([]);
@@ -699,6 +853,7 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
         setZoomBoxEnd(null);
         setGroupedEls([]);
         setGroupedTraces([]);
+        setGroupedExtra(EMPTY_GROUPED_BOARD_EXTRA);
         setContextMenu(null);
         setShowGroundPlanePanel(false);
         setShowDrawLayersPanel(false);
@@ -708,10 +863,38 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
         }
         onSelectTrace(null);
       } else if (e.key === 'Delete' || e.key === 'Backspace') {
-        if (groupedTraces.length > 0) {
+        if (draggingBoardText) {
           e.preventDefault();
-          onDeleteTracesGroup(groupedTraces);
+          deleteBoardTextTarget(draggingBoardText);
+          setDraggingBoardText(null);
+          setSelectedBoardText(null);
+          setDragOriginWorld(null);
+          setDragDelta({ dx: 0, dy: 0 });
+        } else if (selectedBoardText) {
+          e.preventDefault();
+          deleteBoardTextTarget(selectedBoardText);
+          setSelectedBoardText(null);
+        } else if (groupedTraces.length > 0 || countBoardExtra(groupedExtra) > 0 || (isBoardOnly && groupedEls.length > 0)) {
+          e.preventDefault();
+          for (const attrText of groupedExtra.texts.filter((t) => t.kind === 'attribute')) {
+            deleteBoardTextTarget(attrText);
+          }
+          onDeleteTracesGroup(groupedTraces, {
+            elementNames: isBoardOnly ? groupedEls : undefined,
+            plainTextIds: groupedExtra.texts
+              .filter((t): t is { kind: 'plain'; textId: string } => t.kind === 'plain')
+              .map((t) => t.textId),
+            signalPolygons: groupedExtra.signalPolygons,
+            plainWires: groupedExtra.plainWires,
+            plainRects: groupedExtra.plainRects,
+            plainCircles: groupedExtra.plainCircles,
+            plainPolygons: groupedExtra.plainPolygons,
+            vias: groupedExtra.vias,
+            holes: groupedExtra.holes,
+          });
           setGroupedTraces([]);
+          setGroupedExtra(EMPTY_GROUPED_BOARD_EXTRA);
+          if (isBoardOnly) setGroupedEls([]);
         } else if (selectedTrace) {
           e.preventDefault();
           onRipupTrace(selectedTrace.signal, selectedTrace.wireId);
@@ -737,18 +920,21 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
         const effBend: WireBendStyle =
           sigRules.noRightAngles && (bendStyle === 0 || bendStyle === 4) ? 1 : bendStyle;
 
-        const pts = computeBendPoints(routeStart.x, routeStart.y, mouseWorld.x, mouseWorld.y, effBend);
-        for (let i = 0; i < pts.length - 1; i++) {
-          if (Math.hypot(pts[i + 1].x - pts[i].x, pts[i + 1].y - pts[i].y) > 0.02) {
-            onAddTraceSegment(
-              routeStart.signal,
-              pts[i].x,
-              pts[i].y,
-              pts[i + 1].x,
-              pts[i + 1].y,
-              effLayer,
-              effWidth
-            );
+        const segs = computeCurvedBendSegments(
+          routeStart.x,
+          routeStart.y,
+          mouseWorld.x,
+          mouseWorld.y,
+          effBend,
+          routeTangent
+        );
+        if (onAddTraceSegmentsBatch && segs.length > 0) {
+          onAddTraceSegmentsBatch(routeStart.signal, segs, effLayer, effWidth);
+        } else {
+          for (const seg of segs) {
+            if (Math.hypot(seg.x2 - seg.x1, seg.y2 - seg.y1) > 0.02) {
+              onAddTraceSegment(routeStart.signal, seg.x1, seg.y1, seg.x2, seg.y2, effLayer, effWidth, seg.curve);
+            }
           }
         }
         // Cycle through allowed copper layers (or toggle active layer between Top & Bottom)
@@ -767,6 +953,7 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
           onChangeRoutingLayer(nextLayer);
         }
         setRouteStart({ x: mouseWorld.x, y: mouseWorld.y, signal: routeStart.signal });
+        setRouteTangent(segs.length > 0 ? getWireEndTangent(segs[segs.length - 1]) : null);
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -1130,6 +1317,9 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
 
           ctx.restore();
 
+          const isPolyGrouped = groupedExtra.signalPolygons.some(
+            (gp) => gp.signal === sig.name && gp.polygonId === poly.id
+          );
           ctx.beginPath();
           poly.vertices.forEach((v, idx) => {
             const sv = worldToScreen(v.x, v.y);
@@ -1137,8 +1327,8 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
             else ctx.lineTo(sv.sx, sv.sy);
           });
           ctx.closePath();
-          ctx.strokeStyle = pourStrokeColor;
-          ctx.lineWidth = 1.2;
+          ctx.strokeStyle = isPolyGrouped ? '#38BDF8' : pourStrokeColor;
+          ctx.lineWidth = isPolyGrouped ? 2.4 : 1.2;
           ctx.setLineDash([5, 3]);
           ctx.stroke();
           ctx.setLineDash([]);
@@ -1279,10 +1469,29 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
     };
 
     const groupedSet = new Set(groupedEls);
+    const activeAttrParentElementName =
+      draggingBoardText?.kind === 'attribute'
+        ? draggingBoardText.elementName
+        : selectedBoardText?.kind === 'attribute'
+        ? selectedBoardText.elementName
+        : hoveredAnchor?.kind === 'attribute'
+        ? hoveredAnchor.elementName || null
+        : null;
+    const attrLeaderLinks: {
+      elementName: string;
+      attrName: string;
+      elX: number;
+      elY: number;
+      tx: number;
+      ty: number;
+      isDragging: boolean;
+    }[] = [];
+
     for (const el of liveBoard.elements) {
       const pkg = findPackage(libraries, el.library, el.packageName);
       const isSelected = selectedElementName === el.name;
       const isGrouped = groupedSet.has(el.name);
+      const isAttrParentHighlight = activeAttrParentElementName === el.name;
       const elConnectedToIso = isIsolating && isolatedElementSet.has(el.name);
       const elNonPadAlpha = isIsolating ? (elConnectedToIso ? 0.34 : 0.08) : 1;
 
@@ -1317,10 +1526,35 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
               ? topCopperHex
               : botCopperHex;
             ctx.fillRect(-rw / 2, -rh / 2, rw, rh);
-            if (smdIsoColor || smdHi || isSelected || isGrouped) {
-              ctx.strokeStyle = smdIsoColor ? '#FFFFFF' : smdHi ? '#FACC15' : isSelected ? '#60A5FA' : '#38BDF8';
-              ctx.lineWidth = smdIsoColor ? 1.8 : 1.5;
+            if (smdIsoColor || smdHi || isSelected || isGrouped || isAttrParentHighlight) {
+              ctx.strokeStyle = smdIsoColor
+                ? '#FFFFFF'
+                : smdHi || isAttrParentHighlight
+                ? '#FACC15'
+                : isSelected
+                ? '#60A5FA'
+                : '#38BDF8';
+              ctx.lineWidth = smdIsoColor || isAttrParentHighlight ? 1.8 : 1.5;
               ctx.strokeRect(-rw / 2 - 1, -rh / 2 - 1, rw + 2, rh + 2);
+            }
+            // Render net/signal name directly on SMD pad so signals are legible even on unrouted boards
+            if (!realisticPreview && smdSig && Math.max(rw, rh) >= 12 && Math.min(rw, rh) >= 4.2) {
+              ctx.save();
+              if (rh > rw * 1.12) {
+                ctx.rotate(-Math.PI / 2);
+              }
+              const longSpan = Math.max(rw, rh);
+              const shortSpan = Math.min(rw, rh);
+              const fontPx = Math.min(10.5, Math.max(6.2, Math.min(shortSpan * 0.64, (longSpan * 1.45) / Math.max(2, smdSig.length))));
+              ctx.font = `700 ${fontPx}px "IBM Plex Mono", monospace`;
+              ctx.textAlign = 'center';
+              ctx.textBaseline = 'middle';
+              ctx.lineWidth = 2.4;
+              ctx.strokeStyle = 'rgba(8, 11, 15, 0.92)';
+              ctx.strokeText(smdSig, 0, 0, Math.max(8, longSpan - 2));
+              ctx.fillStyle = smdHi ? '#FEF08A' : '#FFFFFF';
+              ctx.fillText(smdSig, 0, 0, Math.max(8, longSpan - 2));
+              ctx.restore();
             }
             ctx.restore();
           }
@@ -1370,18 +1604,23 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
             const padHi = !isIsolating && highlightedSignalName && padSig === highlightedSignalName;
             const pt = transformPoint(pad.x, pad.y, el.x, el.y, el.rot, el.mirrored);
             const sc = worldToScreen(pt.x, pt.y);
-            const rOuter = (pad.diameter / 2) * camera.scale;
+            const restringDia = pad.drill + 2 * Math.max(0.254, Math.min(0.508, pad.drill * 0.25));
+            const effPadDia =
+              Math.abs(pad.diameter - pad.drill * 1.8) < 0.03 || pad.diameter > pad.drill + 0.62
+                ? restringDia
+                : pad.diameter;
+            const rOuter = (effPadDia / 2) * camera.scale;
             const rDrill = (pad.drill / 2) * camera.scale;
             const padRot = el.rot + (el.mirrored ? -(pad.rot || 0) : pad.rot || 0);
             ctx.save();
             ctx.globalAlpha = isIsolating ? (padIsoColor ? 1 : 0.09) : getLayerRenderAlpha(17);
             ctx.translate(sc.sx, sc.sy);
             ctx.rotate((-padRot * Math.PI) / 180);
-            if (padIsoColor) {
-              ctx.strokeStyle = hexToRgba(padIsoColor, 0.65);
-              ctx.lineWidth = 3;
+            if (padIsoColor || isAttrParentHighlight) {
+              ctx.strokeStyle = padIsoColor ? hexToRgba(padIsoColor, 0.65) : '#FACC15';
+              ctx.lineWidth = padIsoColor ? 3 : 2;
               ctx.beginPath();
-              ctx.arc(0, 0, rOuter + 3, 0, Math.PI * 2);
+              ctx.arc(0, 0, rOuter + 2.5, 0, Math.PI * 2);
               ctx.stroke();
             }
             ctx.fillStyle = padIsoColor ? padIsoColor : padHi ? '#FACC15' : realisticPreview ? '#D4AF37' : padColorHex;
@@ -1404,6 +1643,22 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
             ctx.arc(0, 0, Math.max(1.1, rDrill), 0, Math.PI * 2);
             ctx.fill();
             ctx.restore();
+
+            // Render signal name badge on THT pad so net names are clearly visible on unrouted & routed boards
+            if (!realisticPreview && padSig && rOuter >= 5.2 && (!isIsolating || padIsoColor)) {
+              ctx.save();
+              const fontPx = Math.min(10, Math.max(6.8, rOuter * 0.72));
+              ctx.font = `700 ${fontPx}px "IBM Plex Mono", monospace`;
+              ctx.textAlign = 'center';
+              ctx.textBaseline = 'bottom';
+              const ly = sc.sy - rOuter - 1.5;
+              ctx.lineWidth = 2.6;
+              ctx.strokeStyle = 'rgba(8, 11, 15, 0.94)';
+              ctx.strokeText(padSig, sc.sx, ly);
+              ctx.fillStyle = padHi ? '#FEF08A' : '#E2E8F0';
+              ctx.fillText(padSig, sc.sx, ly);
+              ctx.restore();
+            }
           }
         }
 
@@ -1415,7 +1670,9 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
           const localPts = computeEagleArcPoints(pw.x1, pw.y1, pw.x2, pw.y2, pw.curve);
           ctx.save();
           ctx.globalAlpha = isIsolating ? elNonPadAlpha : getLayerRenderAlpha(effLayer);
-          ctx.strokeStyle = isSelected
+          ctx.strokeStyle = isAttrParentHighlight
+            ? '#FACC15'
+            : isSelected
             ? '#60A5FA'
             : isGrouped
             ? '#38BDF8'
@@ -1428,7 +1685,9 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
             : effLayer === 51 || effLayer === 52
             ? getLayerColor(layerMap, effLayer, '#7C8798')
             : tPlaceHex;
-          ctx.lineWidth = Math.max(1, pw.width * camera.scale);
+          ctx.lineWidth = isAttrParentHighlight
+            ? Math.max(2.2, pw.width * camera.scale + 0.8)
+            : Math.max(1, pw.width * camera.scale);
           ctx.beginPath();
           localPts.forEach((lp, idx) => {
             const wp = transformPoint(lp.x, lp.y, el.x, el.y, el.rot, el.mirrored);
@@ -1447,7 +1706,9 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
           const sc = worldToScreen(pt.x, pt.y);
           ctx.save();
           ctx.globalAlpha = isIsolating ? elNonPadAlpha : getLayerRenderAlpha(effLayer);
-          ctx.strokeStyle = realisticPreview
+          ctx.strokeStyle = isAttrParentHighlight
+            ? '#FACC15'
+            : realisticPreview
             ? '#F8FAFC'
             : effLayer === 22
             ? '#5EA3B8'
@@ -1461,37 +1722,61 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
           ctx.restore();
         }
 
-        // Package Silkscreen, Documentation, >NAME and >VALUE Texts (FRONT, BACK, P65_EDGE, HDF15 CONEC, etc.)
-        const hasSmashedName = Boolean(el.smashed && el.attributes?.some((a) => a.name === 'NAME'));
-        const hasSmashedValue = Boolean(el.smashed && el.attributes?.some((a) => a.name === 'VALUE'));
+        // Package Silkscreen, Documentation, >NAME and >VALUE Texts (case-insensitive >Name / >NAME / >Value / >VALUE)
+        const smashedNameAttr = el.smashed ? el.attributes?.find((a) => a.name === 'NAME') : undefined;
+        const smashedValueAttr = el.smashed ? el.attributes?.find((a) => a.name === 'VALUE') : undefined;
+        const hasSmashedName = Boolean(smashedNameAttr);
+        const hasSmashedValue = Boolean(smashedValueAttr);
         let drewNamePlaceholder = false;
 
         for (const t of pkg.texts || []) {
-          if (t.value === '>NAME') {
+          const upperTVal = (t.value || '').trim().toUpperCase();
+          const isNamePh = upperTVal === '>NAME';
+          const isValuePh = upperTVal === '>VALUE';
+          if (isNamePh) {
             drewNamePlaceholder = true;
             if (hasSmashedName) continue;
           }
-          if (t.value === '>VALUE' && hasSmashedValue) continue;
+          if (isValuePh && hasSmashedValue) continue;
 
           const effLayer = flipBoardLayer(t.layer, el.mirrored);
           if (!isLayerVisible(effLayer)) continue;
 
-          const renderedText =
-            t.value === '>NAME'
-              ? el.locked
-                ? `${el.name} [L]`
-                : el.name
-              : t.value === '>VALUE'
-              ? el.value
-              : t.value;
+          const renderedText = isNamePh
+            ? el.locked
+              ? `${el.name} [L]`
+              : el.name
+            : isValuePh
+            ? el.value
+            : t.value;
           if (!renderedText) continue;
 
-          const tw = transformPoint(t.x, t.y, el.x, el.y, el.rot, el.mirrored);
+          const phAttrName = isNamePh ? 'NAME' : isValuePh ? 'VALUE' : null;
+          const isDraggingPh =
+            phAttrName !== null &&
+            draggingBoardText?.kind === 'attribute' &&
+            draggingBoardText.elementName === el.name &&
+            draggingBoardText.attrName === phAttrName;
+          const isSelectedPh =
+            phAttrName !== null &&
+            selectedBoardText?.kind === 'attribute' &&
+            selectedBoardText.elementName === el.name &&
+            selectedBoardText.attrName === phAttrName;
+
+          const baseTw = transformPoint(t.x, t.y, el.x, el.y, el.rot, el.mirrored);
+          const tw = {
+            x: baseTw.x + (isDraggingPh ? dragDelta.dx : 0),
+            y: baseTw.y + (isDraggingPh ? dragDelta.dy : 0),
+          };
           const textRot = el.rot + (el.mirrored ? -(t.rot || 0) : t.rot || 0);
           const isMirroredText = Boolean(el.mirrored) !== Boolean(t.mirrored);
           const textColor =
-            t.value === '>NAME' && (isSelected || isGrouped)
-              ? isSelected
+            isDraggingPh || isSelectedPh
+              ? '#FACC15'
+              : isNamePh && (isSelected || isGrouped || isAttrParentHighlight)
+              ? isAttrParentHighlight
+                ? '#FACC15'
+                : isSelected
                 ? '#60A5FA'
                 : '#38BDF8'
               : realisticPreview
@@ -1512,11 +1797,31 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
             textRot,
             isMirroredText,
             textColor,
-            t.value === '>NAME'
+            isNamePh
           );
-          if (!realisticPreview && !isIsolating && camera.scale >= 4.2 && (t.value === '>NAME' || t.value === '>VALUE')) {
+          if (!realisticPreview && !isIsolating && (isNamePh || isValuePh)) {
             const tsc = worldToScreen(tw.x, tw.y);
-            drawAnchorHandle(tsc.sx, tsc.sy, 'rgba(148, 163, 184, 0.6)', { size: 2.8, subtle: true });
+            const isHovPh =
+              hoveredAnchor?.kind === 'attribute' &&
+              hoveredAnchor.elementName === el.name &&
+              Math.hypot(hoveredAnchor.x - tw.x, hoveredAnchor.y - tw.y) < 0.15;
+            drawAnchorHandle(tsc.sx, tsc.sy, isDraggingPh || isSelectedPh ? '#FACC15' : 'rgba(245, 158, 11, 0.78)', {
+              selected: isDraggingPh || isSelectedPh,
+              hovered: isHovPh,
+              size: isDraggingPh || isSelectedPh || isHovPh ? 4.5 : 3.2,
+              subtle: !isDraggingPh && !isSelectedPh && !isHovPh,
+            });
+            if (isDraggingPh || isSelectedPh || isHovPh) {
+              attrLeaderLinks.push({
+                elementName: el.name,
+                attrName: phAttrName || 'NAME',
+                elX: el.x,
+                elY: el.y,
+                tx: tw.x,
+                ty: tw.y,
+                isDragging: isDraggingPh,
+              });
+            }
           }
           ctx.restore();
         }
@@ -1524,7 +1829,7 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
         // Render smashed attributes (e.g., independently positioned NAME / VALUE) with crisp movable anchor crosshairs!
         if (el.smashed && el.attributes) {
           for (const attr of el.attributes) {
-            if (!isLayerVisible(attr.layer)) continue;
+            if (attr.display === 'off' || !isLayerVisible(attr.layer)) continue;
             const renderedText =
               attr.name === 'NAME'
                 ? el.locked
@@ -1538,19 +1843,26 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
               draggingBoardText?.kind === 'attribute' &&
               draggingBoardText.elementName === el.name &&
               draggingBoardText.attrName === attr.name;
+            const isSelectedAttr =
+              selectedBoardText?.kind === 'attribute' &&
+              selectedBoardText.elementName === el.name &&
+              selectedBoardText.attrName === attr.name;
             const ax = attr.x + (isDraggingAttr ? dragDelta.dx : 0);
             const ay = attr.y + (isDraggingAttr ? dragDelta.dy : 0);
-            const attrColor = isDraggingAttr
-              ? '#38BDF8'
-              : attr.name === 'NAME' && (isSelected || isGrouped)
-              ? isSelected
-                ? '#60A5FA'
-                : '#38BDF8'
-              : realisticPreview
-              ? '#F8FAFC'
-              : attr.layer === 22 || attr.layer === 26 || attr.layer === 28
-              ? '#5EA3B8'
-              : '#D4D8DF';
+            const attrColor =
+              isDraggingAttr || isSelectedAttr
+                ? '#FACC15'
+                : attr.name === 'NAME' && (isSelected || isGrouped || isAttrParentHighlight)
+                ? isAttrParentHighlight
+                  ? '#FACC15'
+                  : isSelected
+                  ? '#60A5FA'
+                  : '#38BDF8'
+                : realisticPreview
+                ? '#F8FAFC'
+                : attr.layer === 22 || attr.layer === 26 || attr.layer === 28
+                ? '#5EA3B8'
+                : '#D4D8DF';
             ctx.save();
             ctx.globalAlpha = isIsolating ? elNonPadAlpha : getLayerRenderAlpha(attr.layer);
             drawBoardText(
@@ -1568,12 +1880,24 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
               const asc = worldToScreen(ax, ay);
               const isHovAttr =
                 hoveredAnchor?.kind === 'attribute' &&
+                hoveredAnchor.elementName === el.name &&
                 Math.hypot(hoveredAnchor.x - ax, hoveredAnchor.y - ay) < 0.15;
-              drawAnchorHandle(asc.sx, asc.sy, isDraggingAttr ? '#38BDF8' : '#F59E0B', {
-                selected: isDraggingAttr,
+              drawAnchorHandle(asc.sx, asc.sy, isDraggingAttr || isSelectedAttr ? '#FACC15' : '#F59E0B', {
+                selected: isDraggingAttr || isSelectedAttr,
                 hovered: isHovAttr,
                 size: 4.5,
               });
+              if (isDraggingAttr || isSelectedAttr || isHovAttr) {
+                attrLeaderLinks.push({
+                  elementName: el.name,
+                  attrName: attr.name,
+                  elX: el.x,
+                  elY: el.y,
+                  tx: ax,
+                  ty: ay,
+                  isDragging: isDraggingAttr,
+                });
+              }
             }
           }
         }
@@ -1582,22 +1906,76 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
         if (!drewNamePlaceholder && !hasSmashedName) {
           const nameLayer = el.mirrored ? 26 : 25;
           if (isLayerVisible(nameLayer)) {
-            const orig = worldToScreen(el.x, el.y);
+            const isDraggingFallback =
+              draggingBoardText?.kind === 'attribute' &&
+              draggingBoardText.elementName === el.name &&
+              draggingBoardText.attrName === 'NAME';
+            const isSelectedFallback =
+              selectedBoardText?.kind === 'attribute' &&
+              selectedBoardText.elementName === el.name &&
+              selectedBoardText.attrName === 'NAME';
+            const fx = el.x + (isDraggingFallback ? dragDelta.dx : 0);
+            const fy = el.y + (isDraggingFallback ? dragDelta.dy : 0);
+            const orig = worldToScreen(fx, fy);
             ctx.save();
             ctx.globalAlpha = isIsolating ? elNonPadAlpha : getLayerRenderAlpha(nameLayer);
-            ctx.fillStyle = isSelected
-              ? '#60A5FA'
-              : isGrouped
-              ? '#38BDF8'
-              : realisticPreview
-              ? '#F8FAFC'
-              : el.mirrored
-              ? '#7DD3FC'
-              : '#CBD5E1';
+            ctx.fillStyle =
+              isDraggingFallback || isSelectedFallback || isAttrParentHighlight
+                ? '#FACC15'
+                : isSelected
+                ? '#60A5FA'
+                : isGrouped
+                ? '#38BDF8'
+                : realisticPreview
+                ? '#F8FAFC'
+                : el.mirrored
+                ? '#7DD3FC'
+                : '#CBD5E1';
             ctx.font = `600 ${Math.max(8, 1.05 * camera.scale)}px "IBM Plex Mono", monospace`;
             ctx.fillText(el.locked ? `${el.name} [L]` : el.name, orig.sx - 6, orig.sy - 4);
             ctx.restore();
+            if (isDraggingFallback || isSelectedFallback) {
+              attrLeaderLinks.push({
+                elementName: el.name,
+                attrName: 'NAME',
+                elX: el.x,
+                elY: el.y,
+                tx: fx,
+                ty: fy,
+                isDragging: isDraggingFallback,
+              });
+            }
           }
+        }
+
+        // Parent component highlight frame when dragging, selecting, or hovering its >NAME / >VALUE text!
+        if (isAttrParentHighlight && !realisticPreview) {
+          const bbox = getBoardElementBBox(el, libraries);
+          const s0 = worldToScreen(bbox.minX - 0.55, bbox.maxY + 0.55);
+          const s1 = worldToScreen(bbox.maxX + 0.55, bbox.minY - 0.55);
+          const bx = Math.min(s0.sx, s1.sx);
+          const by = Math.min(s0.sy, s1.sy);
+          const bw = Math.max(12, Math.abs(s1.sx - s0.sx));
+          const bh = Math.max(12, Math.abs(s1.sy - s0.sy));
+          ctx.save();
+          ctx.fillStyle = 'rgba(250, 204, 21, 0.10)';
+          ctx.fillRect(bx, by, bw, bh);
+          ctx.strokeStyle = '#FACC15';
+          ctx.lineWidth = 2;
+          ctx.setLineDash([5, 3]);
+          ctx.strokeRect(bx, by, bw, bh);
+          ctx.setLineDash([]);
+          const tagText = `Součástka: ${el.name}${el.value ? ` (${el.value})` : ''}`;
+          ctx.font = '700 10px "IBM Plex Mono", monospace';
+          const tw = ctx.measureText(tagText).width;
+          ctx.fillStyle = 'rgba(15, 23, 42, 0.94)';
+          ctx.fillRect(bx, by - 16, tw + 10, 14);
+          ctx.strokeStyle = '#FACC15';
+          ctx.lineWidth = 1.2;
+          ctx.strokeRect(bx, by - 16, tw + 10, 14);
+          ctx.fillStyle = '#FEF08A';
+          ctx.fillText(tagText, bx + 5, by - 5.5);
+          ctx.restore();
         }
       }
 
@@ -1616,6 +1994,66 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
             alpha: isIsolating ? (elConnectedToIso ? 0.5 : 0.12) : 0.9,
           }
         );
+
+        // Draw attached ROM/GAL file badge on PCB component
+        const partAtts = project.schematic.parts.find((p) => p.name === el.name)?.attachments;
+        if (partAtts && partAtts.length > 0 && camera.scale >= 3.2 && !isIsolating) {
+          const firstAtt = partAtts[0];
+          const tag =
+            firstAtt.kind === 'rom_bin'
+              ? 'BIN'
+              : firstAtt.kind === 'gal_jed'
+              ? 'JED'
+              : firstAtt.kind === 'pld_logic'
+              ? 'PLD'
+              : firstAtt.kind === 'firmware_hex'
+              ? 'HEX'
+              : 'FILE';
+          const badgeText = `${tag}: ${firstAtt.fileName}`;
+          ctx.save();
+          ctx.font = '600 9.5px "IBM Plex Mono", monospace';
+          const tw = ctx.measureText(badgeText).width;
+          const bx = orig.sx + 7;
+          const by = orig.sy - 14;
+          ctx.fillStyle = 'rgba(245, 158, 11, 0.24)';
+          ctx.strokeStyle = 'rgba(245, 158, 11, 0.8)';
+          ctx.lineWidth = 1;
+          ctx.fillRect(bx, by - 10, tw + 8, 13);
+          ctx.strokeRect(bx, by - 10, tw + 8, 13);
+          ctx.fillStyle = '#FCD34D';
+          ctx.fillText(badgeText, bx + 4, by);
+          ctx.restore();
+        }
+      }
+    }
+
+    // 6b. Dashed Leader Line connecting any dragged/selected/hovered component text (>NAME / >VALUE) to its parent component origin
+    if (attrLeaderLinks.length > 0 && !realisticPreview) {
+      for (const link of attrLeaderLinks) {
+        const sEl = worldToScreen(link.elX, link.elY);
+        const sTx = worldToScreen(link.tx, link.ty);
+        ctx.save();
+        ctx.strokeStyle = 'rgba(6, 9, 14, 0.9)';
+        ctx.lineWidth = 3.5;
+        ctx.beginPath();
+        ctx.moveTo(sTx.sx, sTx.sy);
+        ctx.lineTo(sEl.sx, sEl.sy);
+        ctx.stroke();
+
+        ctx.strokeStyle = link.isDragging ? '#38BDF8' : '#FACC15';
+        ctx.lineWidth = 1.8;
+        ctx.setLineDash([4, 3]);
+        ctx.beginPath();
+        ctx.moveTo(sTx.sx, sTx.sy);
+        ctx.lineTo(sEl.sx, sEl.sy);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        ctx.fillStyle = link.isDragging ? '#38BDF8' : '#FACC15';
+        ctx.beginPath();
+        ctx.arc(sEl.sx, sEl.sy, 4.2, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
       }
     }
 
@@ -1819,9 +2257,11 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
     }
 
     // 9d. Plain Wires (Layer 20 Dimension, 46 Milling, 41/42/43 Restrict, 39/40 Keepout, 21/22 Silkscreen, Custom layers)
+    const groupedPlainWireSet = new Set(groupedExtra.plainWires);
     for (const pw of liveBoard.plainWires) {
       if (!isLayerVisible(pw.layer)) continue;
       if (realisticPreview && [39, 40, 41, 42, 43, 48, 49, 51, 52].includes(pw.layer)) continue;
+      const isGroupedPw = groupedPlainWireSet.has(pw.id);
       const pts = computeEagleArcPoints(pw.x1, pw.y1, pw.x2, pw.y2, pw.curve);
       const st = resolvePlainLayerStyle(pw.layer);
       ctx.save();
@@ -1830,11 +2270,16 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
           ? 0.42
           : 0.08
         : getLayerRenderAlpha(pw.layer);
-      ctx.strokeStyle = realisticPreview && (pw.layer === 21 || pw.layer === 22) ? '#F8FAFC' : st.stroke;
-      ctx.lineWidth =
-        pw.layer === 20 || pw.layer === 46
-          ? Math.max(1.6, pw.width * camera.scale)
-          : Math.max(1.2, pw.width * camera.scale);
+      ctx.strokeStyle = isGroupedPw
+        ? '#38BDF8'
+        : realisticPreview && (pw.layer === 21 || pw.layer === 22)
+        ? '#F8FAFC'
+        : st.stroke;
+      ctx.lineWidth = isGroupedPw
+        ? Math.max(2.6, pw.width * camera.scale + 1.2)
+        : pw.layer === 20 || pw.layer === 46
+        ? Math.max(1.6, pw.width * camera.scale)
+        : Math.max(1.2, pw.width * camera.scale);
       if (st.dashed) ctx.setLineDash([5, 3]);
       ctx.beginPath();
       pts.forEach((pt, idx) => {
@@ -1847,17 +2292,24 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
       ctx.restore();
     }
 
+    const groupedPlainTextSet = new Set(
+      groupedExtra.texts
+        .filter((t): t is { kind: 'plain'; textId: string } => t.kind === 'plain')
+        .map((t) => t.textId)
+    );
     for (const pt of liveBoard.plainTexts) {
       if (!isLayerVisible(pt.layer)) continue;
       const isDraggingPt = draggingBoardText?.kind === 'plain' && draggingBoardText.textId === pt.id;
+      const isGroupedPt = groupedPlainTextSet.has(pt.id);
       const ptx = pt.x + (isDraggingPt ? dragDelta.dx : 0);
       const pty = pt.y + (isDraggingPt ? dragDelta.dy : 0);
-      const color = isDraggingPt
-        ? '#38BDF8'
-        : realisticPreview
-        ? '#F8FAFC'
-        : pt.color ||
-          getLayerColor(layerMap, pt.layer, pt.layer === 22 || pt.layer === 26 || pt.layer === 28 ? '#5EA3B8' : '#D4D8DF');
+      const color =
+        isDraggingPt || isGroupedPt
+          ? '#38BDF8'
+          : realisticPreview
+          ? '#F8FAFC'
+          : pt.color ||
+            getLayerColor(layerMap, pt.layer, pt.layer === 22 || pt.layer === 26 || pt.layer === 28 ? '#5EA3B8' : '#D4D8DF');
       const ptSc = worldToScreen(ptx, pty);
       ctx.save();
       ctx.globalAlpha = isIsolating ? 0.1 : getLayerRenderAlpha(pt.layer);
@@ -1870,15 +2322,15 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
       ctx.restore();
       if (!realisticPreview && !isIsolating) {
         const isHovPt = hoveredAnchor?.kind === 'text' && Math.hypot(hoveredAnchor.x - ptx, hoveredAnchor.y - pty) < 0.15;
-        drawAnchorHandle(ptSc.sx, ptSc.sy, isDraggingPt ? '#38BDF8' : '#F59E0B', {
-          selected: isDraggingPt,
+        drawAnchorHandle(ptSc.sx, ptSc.sy, isDraggingPt || isGroupedPt ? '#38BDF8' : '#F59E0B', {
+          selected: isDraggingPt || isGroupedPt,
           hovered: isHovPt,
           size: 4.8,
         });
       }
     }
 
-    // 10. Golden Unrouted Airwires
+    // 10. Golden Unrouted Airwires + Signal Name Pills
     if (isLayerVisible(19) && !realisticPreview) {
       const baseAirAlpha = getLayerRenderAlpha(19);
       for (const aw of airwires) {
@@ -1886,6 +2338,7 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
         const isHi = highlightedSignalName === aw.signal;
         const a = worldToScreen(aw.x1, aw.y1);
         const b = worldToScreen(aw.x2, aw.y2);
+        const screenLen = Math.hypot(b.sx - a.sx, b.sy - a.sy);
         ctx.save();
         ctx.globalAlpha = isIsolating ? (isoColor ? 1 : 0.05) : baseAirAlpha;
         ctx.strokeStyle = isoColor ? isoColor : isHi ? '#FEF08A' : airwireColorHex;
@@ -1894,25 +2347,184 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
         ctx.moveTo(a.sx, a.sy);
         ctx.lineTo(b.sx, b.sy);
         ctx.stroke();
+
+        // Render signal name pill at midpoint of airwire so unrouted nets are always readable
+        if (aw.signal && screenLen >= 24 && (!isIsolating || isoColor)) {
+          const mx = (a.sx + b.sx) / 2;
+          const my = (a.sy + b.sy) / 2;
+          let ang = Math.atan2(b.sy - a.sy, b.sx - a.sx);
+          if (ang > Math.PI / 2) ang -= Math.PI;
+          else if (ang < -Math.PI / 2) ang += Math.PI;
+          ctx.translate(mx, my);
+          ctx.rotate(ang);
+          const fontPx = isHi ? 10 : 8.5;
+          ctx.font = `700 ${fontPx}px "IBM Plex Mono", monospace`;
+          const tw = ctx.measureText(aw.signal).width;
+          if (tw + 8 <= screenLen * 0.92 || isHi || camera.scale >= 6.5) {
+            const pw = tw + 6;
+            const ph = fontPx + 3.5;
+            ctx.fillStyle = 'rgba(11, 15, 22, 0.90)';
+            ctx.fillRect(-pw / 2, -ph / 2, pw, ph);
+            ctx.strokeStyle = isoColor ? isoColor : isHi ? '#FEF08A' : 'rgba(234, 179, 8, 0.65)';
+            ctx.lineWidth = isHi ? 1.4 : 0.9;
+            ctx.strokeRect(-pw / 2, -ph / 2, pw, ph);
+            ctx.fillStyle = isoColor ? '#FFFFFF' : isHi ? '#FEF08A' : '#FDE047';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(aw.signal, 0, 0.5);
+          }
+        }
         ctx.restore();
       }
     }
 
-    // 11. Live Bend-Aware Copper Route Preview
+    // 11. Live Bend-Aware & Hand-Drawn Copper Route Preview
     const activeRouteColor = getLayerColor(layerMap, routingLayer, routingLayer === 1 ? '#EF4444' : '#3B82F6');
-    if (activeTool === 'route' && routeStart) {
-      const pts = computeBendPoints(routeStart.x, routeStart.y, mouseWorld.x, mouseWorld.y, bendStyle);
+    if (activeTool === 'route' && freehandDraw && freehandDraw.isDragging && freehandDraw.rawPts.length >= 2) {
+      const fittedSegs = fitFreehandStrokeToArcs(freehandDraw.rawPts, 0.24);
+      const drawColor = getLayerColor(layerMap, freehandDraw.layer, freehandDraw.layer === 1 ? '#EF4444' : '#3B82F6');
+      ctx.save();
+      // Subtle amber hand-drawn halo
+      ctx.strokeStyle = 'rgba(251, 191, 36, 0.35)';
+      ctx.lineWidth = Math.max(4, freehandDraw.width * camera.scale + 4);
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      for (const seg of fittedSegs) {
+        const pts = seg.curve && Math.abs(seg.curve) > 0.1
+          ? computeEagleArcPoints(seg.x1, seg.y1, seg.x2, seg.y2, seg.curve, 16)
+          : [{ x: seg.x1, y: seg.y1 }, { x: seg.x2, y: seg.y2 }];
+        ctx.beginPath();
+        pts.forEach((p, idx) => {
+          const sp = worldToScreen(p.x, p.y);
+          if (idx === 0) ctx.moveTo(sp.sx, sp.sy);
+          else ctx.lineTo(sp.sx, sp.sy);
+        });
+        ctx.stroke();
+      }
+      ctx.strokeStyle = drawColor;
+      ctx.lineWidth = Math.max(2.2, freehandDraw.width * camera.scale);
+      for (const seg of fittedSegs) {
+        const pts = seg.curve && Math.abs(seg.curve) > 0.1
+          ? computeEagleArcPoints(seg.x1, seg.y1, seg.x2, seg.y2, seg.curve, 16)
+          : [{ x: seg.x1, y: seg.y1 }, { x: seg.x2, y: seg.y2 }];
+        ctx.beginPath();
+        pts.forEach((p, idx) => {
+          const sp = worldToScreen(p.x, p.y);
+          if (idx === 0) ctx.moveTo(sp.sx, sp.sy);
+          else ctx.lineTo(sp.sx, sp.sy);
+        });
+        ctx.stroke();
+      }
+      ctx.restore();
+    } else if (activeTool === 'route' && routeStart) {
+      const segs = computeCurvedBendSegments(
+        routeStart.x,
+        routeStart.y,
+        mouseWorld.x,
+        mouseWorld.y,
+        bendStyle,
+        routeTangent
+      );
+      ctx.save();
+      if (bendStyle === 6) {
+        ctx.strokeStyle = 'rgba(251, 191, 36, 0.28)';
+        ctx.lineWidth = Math.max(4, traceWidthMm * camera.scale + 3.5);
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        for (const seg of segs) {
+          const pts = seg.curve && Math.abs(seg.curve) > 0.1
+            ? computeEagleArcPoints(seg.x1, seg.y1, seg.x2, seg.y2, seg.curve, 18)
+            : [{ x: seg.x1, y: seg.y1 }, { x: seg.x2, y: seg.y2 }];
+          ctx.beginPath();
+          pts.forEach((p, idx) => {
+            const sp = worldToScreen(p.x, p.y);
+            if (idx === 0) ctx.moveTo(sp.sx, sp.sy);
+            else ctx.lineTo(sp.sx, sp.sy);
+          });
+          ctx.stroke();
+        }
+      }
       ctx.strokeStyle = activeRouteColor;
       ctx.lineWidth = Math.max(2.2, traceWidthMm * camera.scale);
       ctx.lineCap = 'round';
       ctx.lineJoin = 'round';
+      for (const seg of segs) {
+        const pts = seg.curve && Math.abs(seg.curve) > 0.1
+          ? computeEagleArcPoints(seg.x1, seg.y1, seg.x2, seg.y2, seg.curve, 18)
+          : [{ x: seg.x1, y: seg.y1 }, { x: seg.x2, y: seg.y2 }];
+        ctx.beginPath();
+        pts.forEach((p, idx) => {
+          const sp = worldToScreen(p.x, p.y);
+          if (idx === 0) ctx.moveTo(sp.sx, sp.sy);
+          else ctx.lineTo(sp.sx, sp.sy);
+        });
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    // 11b. Live Board-Only SIGNAL (Airwire) Rubber-Band Preview
+    if (isBoardOnly && activeTool === 'signal' && signalStartPad) {
+      const a = worldToScreen(signalStartPad.x, signalStartPad.y);
+      const b = worldToScreen(mouseWorld.x, mouseWorld.y);
+      ctx.save();
+      ctx.strokeStyle = '#FACC15';
+      ctx.lineWidth = 2;
+      ctx.setLineDash([5, 4]);
       ctx.beginPath();
-      pts.forEach((p, idx) => {
-        const sp = worldToScreen(p.x, p.y);
-        if (idx === 0) ctx.moveTo(sp.sx, sp.sy);
-        else ctx.lineTo(sp.sx, sp.sy);
-      });
+      ctx.moveTo(a.sx, a.sy);
+      ctx.lineTo(b.sx, b.sy);
       ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = '#FACC15';
+      ctx.beginPath();
+      ctx.arc(a.sx, a.sy, 4.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // 11c. Live Board-Only ADD Footprint Ghost Preview
+    if (isBoardOnly && activeTool === 'add' && pendingAddPart) {
+      const pkgName = pendingAddPart.deviceset.packageName || pendingAddPart.deviceset.variants?.[0]?.packageName || '';
+      const ghostPkg = pkgName
+        ? pendingAddPart.library.packages[pkgName] || findPackage(libraries, pendingAddPart.library.name, pkgName)
+        : null;
+      if (ghostPkg) {
+        const gx = snapToGrid(mouseWorld.x, effectiveGrid);
+        const gy = snapToGrid(mouseWorld.y, effectiveGrid);
+        ctx.save();
+        ctx.globalAlpha = 0.72;
+        ctx.strokeStyle = '#38BDF8';
+        ctx.lineWidth = 1.4;
+        for (const w of ghostPkg.wires) {
+          const p1 = transformPoint(w.x1, w.y1, gx, gy, pendingAddRot, false);
+          const p2 = transformPoint(w.x2, w.y2, gx, gy, pendingAddRot, false);
+          const s1 = worldToScreen(p1.x, p1.y);
+          const s2 = worldToScreen(p2.x, p2.y);
+          ctx.beginPath();
+          ctx.moveTo(s1.sx, s1.sy);
+          ctx.lineTo(s2.sx, s2.sy);
+          ctx.stroke();
+        }
+        ctx.fillStyle = '#EF4444';
+        for (const smd of ghostPkg.smds) {
+          const c = transformPoint(smd.x, smd.y, gx, gy, pendingAddRot, false);
+          const sc = worldToScreen(c.x, c.y);
+          const swap = pendingAddRot % 180 !== 0;
+          const rw = (swap ? smd.dy : smd.dx) * camera.scale;
+          const rh = (swap ? smd.dx : smd.dy) * camera.scale;
+          ctx.fillRect(sc.sx - rw / 2, sc.sy - rh / 2, rw, rh);
+        }
+        for (const pad of ghostPkg.pads) {
+          const c = transformPoint(pad.x, pad.y, gx, gy, pendingAddRot, false);
+          const sc = worldToScreen(c.x, c.y);
+          ctx.fillStyle = '#22C55E';
+          ctx.beginPath();
+          ctx.arc(sc.sx, sc.sy, Math.max(2.5, (pad.diameter / 2) * camera.scale), 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.restore();
+      }
     }
 
     // 12. Live Polygon Pour OR Keepout/Restrict Polygon Preview
@@ -2151,6 +2763,8 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
     padSignals,
     activeTool,
     routeStart,
+    routeTangent,
+    freehandDraw,
     polyPoints,
     wireStart,
     rectStart,
@@ -2219,13 +2833,30 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
     for (const sig of liveBoard.signals) {
       for (const w of sig.wires) {
         if (!isLayerVisible(w.layer)) continue;
-        const dx = w.x2 - w.x1;
-        const dy = w.y2 - w.y1;
-        const lenSq = dx * dx + dy * dy || 1;
-        const t = Math.max(0, Math.min(1, ((wx - w.x1) * dx + (wy - w.y1) * dy) / lenSq));
-        const px = w.x1 + t * dx;
-        const py = w.y1 + t * dy;
-        const d = Math.hypot(wx - px, wy - py);
+        let d = Infinity;
+        if (w.curve && Math.abs(w.curve) > 0.1) {
+          const arcPts = computeEagleArcPoints(w.x1, w.y1, w.x2, w.y2, w.curve, 12);
+          for (let k = 0; k < arcPts.length - 1; k++) {
+            const ax = arcPts[k].x;
+            const ay = arcPts[k].y;
+            const bx = arcPts[k + 1].x;
+            const by = arcPts[k + 1].y;
+            const dx = bx - ax;
+            const dy = by - ay;
+            const lenSq = dx * dx + dy * dy || 1;
+            const t = Math.max(0, Math.min(1, ((wx - ax) * dx + (wy - ay) * dy) / lenSq));
+            const sd = Math.hypot(wx - (ax + t * dx), wy - (ay + t * dy));
+            if (sd < d) d = sd;
+          }
+        } else {
+          const dx = w.x2 - w.x1;
+          const dy = w.y2 - w.y1;
+          const lenSq = dx * dx + dy * dy || 1;
+          const t = Math.max(0, Math.min(1, ((wx - w.x1) * dx + (wy - w.y1) * dy) / lenSq));
+          const px = w.x1 + t * dx;
+          const py = w.y1 + t * dy;
+          d = Math.hypot(wx - px, wy - py);
+        }
         if (d < Math.max(tol, w.width * 0.75) && (!best || d < best.dist)) {
           best = {
             signal: sig.name,
@@ -2316,21 +2947,56 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
   const findNearestBoardText = (
     wx: number,
     wy: number
-  ): { target: SelectedBoardText; x: number; y: number; label: string; layer: number; dist: number } | null => {
-    const tol = Math.max(1.2, 13 / camera.scale);
-    let best: { target: SelectedBoardText; x: number; y: number; label: string; layer: number; dist: number } | null =
-      null;
+  ): {
+    target: SelectedBoardText;
+    x: number;
+    y: number;
+    label: string;
+    layer: number;
+    dist: number;
+    elementName?: string;
+  } | null => {
+    const tol = Math.max(1.25, 13 / camera.scale);
+    const pad = Math.max(0.55, 6 / camera.scale);
+    let best: {
+      target: SelectedBoardText;
+      x: number;
+      y: number;
+      label: string;
+      layer: number;
+      dist: number;
+      elementName?: string;
+    } | null = null;
+
+    const pointInsideRotatedText = (
+      tx: number,
+      ty: number,
+      rotDeg: number,
+      mirrored: boolean,
+      box: { minX: number; maxX: number; minY: number; maxY: number }
+    ): boolean => {
+      const dx = wx - tx;
+      const dy = wy - ty;
+      const rad = ((-rotDeg || 0) * Math.PI) / 180;
+      const cos = Math.cos(rad);
+      const sin = Math.sin(rad);
+      let lx = dx * cos - dy * sin;
+      const ly = dx * sin + dy * cos;
+      if (mirrored) lx = -lx;
+      return (
+        lx >= box.minX - pad &&
+        lx <= box.maxX + pad &&
+        ly >= box.minY - pad &&
+        ly <= box.maxY + pad
+      );
+    };
 
     for (const pt of liveBoard.plainTexts) {
       if (!isLayerVisible(pt.layer)) continue;
       const dAnchor = Math.hypot(pt.x - wx, pt.y - wy);
       const box = estimateRichTextHitBoxMm(pt);
-      const inside =
-        wx >= pt.x + box.minX - 0.8 &&
-        wx <= pt.x + box.maxX + 0.8 &&
-        wy >= pt.y + box.minY - 0.8 &&
-        wy <= pt.y + box.maxY + 0.8;
-      const d = inside ? Math.min(dAnchor, tol * 0.45) : dAnchor;
+      const inside = pointInsideRotatedText(pt.x, pt.y, pt.rot || 0, Boolean(pt.mirrored), box);
+      const d = inside ? Math.min(dAnchor, tol * 0.35) : dAnchor;
       if ((d < tol || inside) && (!best || d < best.dist)) {
         const firstLine = (pt.value || '').split('\n')[0] || '';
         const lineCount = (pt.value || '').split('\n').length;
@@ -2345,20 +3011,100 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
       }
     }
 
+    const flipBoardLayerLocal = (layer: number, mirrored?: boolean): number => {
+      if (!mirrored) return layer;
+      if (layer === 21) return 22;
+      if (layer === 22) return 21;
+      if (layer === 25) return 26;
+      if (layer === 26) return 25;
+      if (layer === 27) return 28;
+      if (layer === 28) return 27;
+      return layer;
+    };
+
     for (const el of liveBoard.elements) {
-      if (!el.smashed || !el.attributes) continue;
-      for (const attr of el.attributes) {
-        if (!isLayerVisible(attr.layer)) continue;
-        const d = Math.hypot(attr.x - wx, attr.y - wy);
-        if (d < tol && (!best || d < best.dist)) {
-          best = {
-            target: { kind: 'attribute', elementName: el.name, attrName: attr.name },
-            x: attr.x,
-            y: attr.y,
-            label: `${el.name} >${attr.name}`,
-            layer: attr.layer,
-            dist: d,
-          };
+      const hasSmashedName = Boolean(el.smashed && el.attributes?.some((a) => a.name === 'NAME'));
+      const hasSmashedValue = Boolean(el.smashed && el.attributes?.some((a) => a.name === 'VALUE'));
+
+      if (el.smashed && el.attributes) {
+        for (const attr of el.attributes) {
+          if (attr.display === 'off' || !isLayerVisible(attr.layer)) continue;
+          const renderedText = attr.name === 'NAME' ? el.name : attr.name === 'VALUE' ? el.value : '';
+          if (!renderedText) continue;
+          const dAnchor = Math.hypot(attr.x - wx, attr.y - wy);
+          const box = estimateRichTextHitBoxMm({ value: renderedText, size: attr.size || 1.27 });
+          const inside = pointInsideRotatedText(attr.x, attr.y, attr.rot || 0, Boolean(attr.mirrored), box);
+          const d = inside ? Math.min(dAnchor, tol * 0.38) : dAnchor;
+          if ((d < tol || inside) && (!best || d < best.dist)) {
+            best = {
+              target: { kind: 'attribute', elementName: el.name, attrName: attr.name },
+              x: attr.x,
+              y: attr.y,
+              label: `${el.name} >${attr.name}`,
+              layer: attr.layer,
+              dist: d,
+              elementName: el.name,
+            };
+          }
+        }
+      }
+
+      // Also hit-test un-smashed >NAME / >VALUE package placeholders so they can be moved, rotated, or deleted directly!
+      const pkg = findPackage(libraries, el.library, el.packageName);
+      let drewNamePh = false;
+      if (pkg) {
+        for (const t of pkg.texts || []) {
+          const upperT = (t.value || '').trim().toUpperCase();
+          const isNamePh = upperT === '>NAME';
+          const isValuePh = upperT === '>VALUE';
+          if (isNamePh) drewNamePh = true;
+          if (!isNamePh && !isValuePh) continue;
+          if (isNamePh && hasSmashedName) continue;
+          if (isValuePh && hasSmashedValue) continue;
+          const effLayer = flipBoardLayerLocal(t.layer, el.mirrored);
+          if (!isLayerVisible(effLayer)) continue;
+          const renderedText = isNamePh ? el.name : el.value;
+          if (!renderedText) continue;
+          const tw = transformPoint(t.x, t.y, el.x, el.y, el.rot, el.mirrored);
+          const textRot = el.rot + (el.mirrored ? -(t.rot || 0) : t.rot || 0);
+          const isMirroredText = Boolean(el.mirrored) !== Boolean(t.mirrored);
+          const dAnchor = Math.hypot(tw.x - wx, tw.y - wy);
+          const box = estimateRichTextHitBoxMm({ value: renderedText, size: t.size || 1.27 });
+          const inside = pointInsideRotatedText(tw.x, tw.y, textRot, isMirroredText, box);
+          const d = inside ? Math.min(dAnchor, tol * 0.4) : dAnchor;
+          if ((d < tol || inside) && (!best || d < best.dist)) {
+            const attrName = isNamePh ? 'NAME' : 'VALUE';
+            best = {
+              target: { kind: 'attribute', elementName: el.name, attrName },
+              x: tw.x,
+              y: tw.y,
+              label: `${el.name} >${attrName}`,
+              layer: effLayer,
+              dist: d,
+              elementName: el.name,
+            };
+          }
+        }
+      }
+
+      if (!drewNamePh && !hasSmashedName) {
+        const nameLayer = el.mirrored ? 26 : 25;
+        if (isLayerVisible(nameLayer)) {
+          const dAnchor = Math.hypot(el.x - wx, el.y - wy);
+          const box = estimateRichTextHitBoxMm({ value: el.name, size: 1.05 });
+          const inside = pointInsideRotatedText(el.x, el.y, 0, false, box);
+          const d = inside ? Math.min(dAnchor, tol * 0.45) : dAnchor;
+          if ((d < tol || inside) && (!best || d < best.dist)) {
+            best = {
+              target: { kind: 'attribute', elementName: el.name, attrName: 'NAME' },
+              x: el.x,
+              y: el.y,
+              label: `${el.name} >NAME`,
+              layer: nameLayer,
+              dist: d,
+              elementName: el.name,
+            };
+          }
         }
       }
     }
@@ -2368,13 +3114,23 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
 
   const findNearestVia = (wx: number, wy: number) => {
     const tol = Math.max(1.0, 10 / camera.scale);
-    let best: { signal: string; x: number; y: number; drill: number; diameter: number; extent: string; dist: number } | null = null;
+    let best: {
+      signal: string;
+      viaId: string;
+      x: number;
+      y: number;
+      drill: number;
+      diameter: number;
+      extent: string;
+      dist: number;
+    } | null = null;
     for (const sig of liveBoard.signals) {
       for (const v of sig.vias) {
         const d = Math.hypot(v.x - wx, v.y - wy);
         if (d < Math.max(tol, v.diameter * 0.75) && (!best || d < best.dist)) {
           best = {
             signal: sig.name,
+            viaId: v.id,
             x: v.x,
             y: v.y,
             drill: v.drill,
@@ -2382,6 +3138,33 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
             extent: v.extent || '1-16',
             dist: d,
           };
+        }
+      }
+    }
+    return best;
+  };
+
+  const findNearestSignalPolygon = (
+    wx: number,
+    wy: number
+  ): { signal: string; polygonId: string; layer: number; dist: number } | null => {
+    const tol = Math.max(1.1, 10 / camera.scale);
+    let best: { signal: string; polygonId: string; layer: number; dist: number } | null = null;
+    for (const sig of liveBoard.signals) {
+      for (const poly of sig.polygons) {
+        if (!isLayerVisible(poly.layer) || isLayerLocked(poly.layer) || poly.vertices.length < 3) continue;
+        // Check proximity to polygon edges first
+        for (let i = 0; i < poly.vertices.length; i++) {
+          const a = poly.vertices[i];
+          const b = poly.vertices[(i + 1) % poly.vertices.length];
+          const dx = b.x - a.x;
+          const dy = b.y - a.y;
+          const lenSq = dx * dx + dy * dy || 1;
+          const t = Math.max(0, Math.min(1, ((wx - a.x) * dx + (wy - a.y) * dy) / lenSq));
+          const d = Math.hypot(wx - (a.x + t * dx), wy - (a.y + t * dy));
+          if (d < tol && (!best || d < best.dist)) {
+            best = { signal: sig.name, polygonId: poly.id, layer: poly.layer, dist: d };
+          }
         }
       }
     }
@@ -2407,24 +3190,33 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
   const findNearestAnchor = (wx: number, wy: number) => {
     const textHit = findNearestBoardText(wx, wy);
     const tol = Math.max(1.4, 14 / camera.scale);
-    let best: { x: number; y: number; label: string; kind: 'element' | 'text' | 'attribute'; dist: number } | null =
-      textHit
-        ? {
-            x: textHit.x,
-            y: textHit.y,
-            label: textHit.label,
-            kind: textHit.target.kind === 'plain' ? 'text' : 'attribute',
-            dist: textHit.dist,
-          }
-        : null;
+    let best: {
+      x: number;
+      y: number;
+      label: string;
+      kind: 'element' | 'text' | 'attribute';
+      elementName?: string;
+      dist: number;
+    } | null = textHit
+      ? {
+          x: textHit.x,
+          y: textHit.y,
+          label: textHit.label,
+          kind: textHit.target.kind === 'plain' ? 'text' : 'attribute',
+          elementName: textHit.elementName,
+          dist: textHit.dist,
+        }
+      : null;
 
     for (const el of liveBoard.elements) {
       const d = Math.hypot(el.x - wx, el.y - wy);
       if (d < tol && (!best || d < best.dist)) {
-        best = { x: el.x, y: el.y, label: el.name, kind: 'element', dist: d };
+        best = { x: el.x, y: el.y, label: el.name, kind: 'element', elementName: el.name, dist: d };
       }
     }
-    return best ? { x: best.x, y: best.y, label: best.label, kind: best.kind } : null;
+    return best
+      ? { x: best.x, y: best.y, label: best.label, kind: best.kind, elementName: best.elementName }
+      : null;
   };
 
   const handleMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
@@ -2457,7 +3249,39 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
     setMouseWorld({ x: snappedX, y: snappedY });
     onCursorMove(snappedX, snappedY);
 
-    if ((draggingEls.length > 0 || draggingTraces.length > 0 || draggingBoardText) && dragOriginWorld) {
+    // Freehand Hand-Drawn Pen Drag Capture (Bend 6 + Hold Left Mouse Button)
+    if (freehandDraw && activeTool === 'route') {
+      if ((e.buttons & 1) === 0) {
+        setFreehandDraw(null);
+      } else {
+        const dragPx = Math.hypot(e.clientX - freehandDraw.startClientX, e.clientY - freehandDraw.startClientY);
+        const targetPt = padSnap ? { x: padSnap.x, y: padSnap.y } : { x: raw.wx, y: raw.wy };
+        if (freehandDraw.isDragging || dragPx >= 7) {
+          setFreehandDraw((prev) => {
+            if (!prev) return null;
+            const last = prev.rawPts[prev.rawPts.length - 1];
+            if (Math.hypot(targetPt.x - last.x, targetPt.y - last.y) < 0.14 && prev.isDragging) {
+              return prev;
+            }
+            return {
+              ...prev,
+              isDragging: true,
+              rawPts: [...prev.rawPts, targetPt],
+            };
+          });
+          setHoverCard(null);
+          return;
+        }
+      }
+    }
+
+    if (
+      (draggingEls.length > 0 ||
+        draggingTraces.length > 0 ||
+        draggingBoardText ||
+        countBoardExtra(draggingExtra) > 0) &&
+      dragOriginWorld
+    ) {
       setDragDelta({
         dx: snappedX - dragOriginWorld.x,
         dy: snappedY - dragOriginWorld.y,
@@ -2608,6 +3432,29 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
           ];
           if (elObj.locked) tags.push({ text: 'Zamčeno', tone: 'amber' });
           if (elObj.smashed) tags.push({ text: 'Smashed', tone: 'sky' });
+          const schPart = project.schematic.parts.find((p) => p.name === elObj.name);
+          if (schPart?.attachments && schPart.attachments.length > 0) {
+            tags.push({
+              text: `Soubor: ${schPart.attachments[0].fileName}`,
+              tone: 'amber',
+            });
+          }
+          const rows = [
+            { label: 'Hodnota (VALUE)', value: elObj.value || '—', accent: true },
+            { label: 'Pouzdro', value: elObj.packageName },
+            { label: 'Knihovna', value: `${elObj.library}.lbr` },
+            { label: 'Pozice', value: `X ${elObj.x.toFixed(2)}, Y ${elObj.y.toFixed(2)} mm` },
+            { label: `Pady (${padCount})`, value: sigPreview },
+          ];
+          if (schPart?.attachments && schPart.attachments.length > 0) {
+            for (const att of schPart.attachments) {
+              rows.push({
+                label: `ROM/GAL (${att.checksum16})`,
+                value: `${att.fileName}${att.targetNote ? ` · ${att.targetNote}` : ''}`,
+                accent: true,
+              });
+            }
+          }
           nextCard = {
             sx,
             sy,
@@ -2616,14 +3463,8 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
             title: elObj.name,
             subtitle: elObj.value || elObj.packageName,
             tags,
-            rows: [
-              { label: 'Hodnota (VALUE)', value: elObj.value || '—', accent: true },
-              { label: 'Pouzdro', value: elObj.packageName },
-              { label: 'Knihovna', value: `${elObj.library}.lbr` },
-              { label: 'Pozice', value: `X ${elObj.x.toFixed(2)}, Y ${elObj.y.toFixed(2)} mm` },
-              { label: `Pady (${padCount})`, value: sigPreview },
-            ],
-            footerHint: 'Klik = Inspector · Pravý klik = Name / Value / Smash / Mirror',
+            rows,
+            footerHint: 'Klik = Inspector · Pravý klik = Soubory (.bin/.jed) / Name / Value / Smash',
           };
         }
       } else if (hAirwire) {
@@ -2728,12 +3569,17 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
 
     if (e.button === 2) {
       e.preventDefault();
-      if (draggingBoardText) {
+      if (isBoardOnly && activeTool === 'add' && pendingAddPart) {
+        setPendingAddRot((r) => (r + 90) % 360);
+      } else if (signalStartPad) {
+        setSignalStartPad(null);
+      } else if (draggingBoardText) {
         onRotateBoardText?.(draggingBoardText);
-      } else if (draggingEls.length > 0) {
+      } else if (draggingEls.length > 0 || draggingExtra.texts.length > 0) {
         draggingEls.forEach((name) => onRotateElement(name));
+        draggingExtra.texts.forEach((t) => onRotateBoardText?.(t));
       } else if (routeStart || wireStart) {
-        setBendStyle((b) => ((b + 1) % 5) as WireBendStyle);
+        setBendStyle((b) => ((b + 1) % 7) as WireBendStyle);
       } else if (rectStart || circleCenter) {
         setRectStart(null);
         setCircleCenter(null);
@@ -2744,12 +3590,16 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
         const hitTrace = findNearestTrace(raw.wx, raw.wy);
         const hitEl = findNearestElement(raw.wx, raw.wy);
         const hitPlain = findNearestPlainShape(raw.wx, raw.wy);
-        if (hitText && hitText.target.kind === 'plain') {
+        if (hitText && (!hitTrace || hitText.dist <= hitTrace.dist)) {
           setHoverCard(null);
+          setSelectedBoardText(hitText.target);
           setContextMenu({
             sx: Math.min(sx, rect.width - 230),
-            sy: Math.min(sy, rect.height - 200),
-            plainTextId: hitText.target.textId,
+            sy: Math.min(sy, rect.height - 230),
+            plainTextId: hitText.target.kind === 'plain' ? hitText.target.textId : undefined,
+            boardText: hitText.target,
+            boardTextLabel: hitText.label,
+            elementName: hitText.elementName,
           });
         } else if (hitTrace || hitEl || hitPlain) {
           setHoverCard(null);
@@ -2855,26 +3705,66 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
     }
 
     if (activeTool === 'move') {
-      if (draggingBoardText || draggingEls.length > 0 || draggingTraces.length > 0) {
+      const startDraggingFullGroup = () => {
+        setDraggingEls(
+          groupedEls.filter((n) => !project.board.elements.find((el) => el.name === n)?.locked)
+        );
+        setDraggingTraces(groupedTraces);
+        setDraggingExtra(groupedExtra);
+        setDragOriginWorld({ x: snappedX, y: snappedY });
+        setDragDelta({ dx: 0, dy: 0 });
+      };
+
+      const isTextInGroup = (target: SelectedBoardText) =>
+        groupedExtra.texts.some((gt) =>
+          gt.kind === 'plain' && target.kind === 'plain'
+            ? gt.textId === target.textId
+            : gt.kind === 'attribute' &&
+              target.kind === 'attribute' &&
+              gt.elementName === target.elementName &&
+              gt.attrName === target.attrName
+        );
+
+      const hitPlain = findNearestPlainShape(raw.wx, raw.wy);
+      const hitSignalPoly = findNearestSignalPolygon(raw.wx, raw.wy);
+
+      if (
+        draggingBoardText ||
+        draggingEls.length > 0 ||
+        draggingTraces.length > 0 ||
+        countBoardExtra(draggingExtra) > 0
+      ) {
         if (Math.abs(dragDelta.dx) > 0.001 || Math.abs(dragDelta.dy) > 0.001) {
           if (draggingBoardText) {
             onMoveBoardText?.(draggingBoardText, dragDelta.dx, dragDelta.dy);
           } else {
+            const extraCount = countBoardExtra(draggingExtra);
             onMoveElementsAndTracesGroup(
               draggingEls.map((name) => ({ name, dx: dragDelta.dx, dy: dragDelta.dy })),
-              draggingTraces.map((t) => ({ signal: t.signal, wireId: t.wireId, dx: dragDelta.dx, dy: dragDelta.dy }))
+              draggingTraces.map((t) => ({ signal: t.signal, wireId: t.wireId, dx: dragDelta.dx, dy: dragDelta.dy })),
+              extraCount > 0 ? buildBoardExtraMoves(draggingExtra, dragDelta.dx, dragDelta.dy) : undefined
             );
           }
         }
+        justCommittedDragRef.current = true;
         setDraggingBoardText(null);
         setDraggingEls([]);
         setDraggingTraces([]);
+        setDraggingExtra(EMPTY_GROUPED_BOARD_EXTRA);
         setDragOriginWorld(null);
         setDragDelta({ dx: 0, dy: 0 });
       } else if (hitBoardText && !isLayerLocked(hitBoardText.layer)) {
-        setDraggingBoardText(hitBoardText.target);
-        setDragOriginWorld({ x: snappedX, y: snappedY });
-        setDragDelta({ dx: 0, dy: 0 });
+        setSelectedBoardText(hitBoardText.target);
+        if (hitBoardText.elementName) {
+          onSelectElement(hitBoardText.elementName);
+        }
+        if (isTextInGroup(hitBoardText.target)) {
+          startDraggingFullGroup();
+        } else {
+          setDraggingBoardText(hitBoardText.target);
+          setDragOriginWorld({ x: snappedX, y: snappedY });
+          setDragDelta({ dx: 0, dy: 0 });
+        }
       } else if (hitTrace && (!hitEl || hitTrace.dist < 0.7)) {
         // Select and move trace (respecting layer lock!)
         onSelectTrace({ signal: hitTrace.signal, wireId: hitTrace.wireId });
@@ -2883,32 +3773,79 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
         if (isLayerLocked(hitTrace.layer)) return;
         const inGroup = groupedTraces.some((gt) => gt.signal === hitTrace.signal && gt.wireId === hitTrace.wireId);
         if (inGroup) {
-          setDraggingEls(
-            groupedEls.filter((n) => !project.board.elements.find((el) => el.name === n)?.locked)
-          );
-          setDraggingTraces(groupedTraces);
+          startDraggingFullGroup();
         } else {
           setDraggingEls([]);
           setDraggingTraces([{ signal: hitTrace.signal, wireId: hitTrace.wireId }]);
+          setDraggingExtra(EMPTY_GROUPED_BOARD_EXTRA);
+          setDragOriginWorld({ x: snappedX, y: snappedY });
+          setDragDelta({ dx: 0, dy: 0 });
         }
-        setDragOriginWorld({ x: snappedX, y: snappedY });
-        setDragDelta({ dx: 0, dy: 0 });
       } else if (hitEl) {
         onSelectElement(hitEl.name);
         onSelectTrace(null);
         if (hitEl.locked) return;
         const inGroup = groupedEls.includes(hitEl.name);
         if (inGroup) {
-          setDraggingEls(
-            groupedEls.filter((n) => !project.board.elements.find((el) => el.name === n)?.locked)
-          );
-          setDraggingTraces(groupedTraces);
+          startDraggingFullGroup();
         } else {
           setDraggingEls([hitEl.name]);
           setDraggingTraces([]);
+          setDraggingExtra(EMPTY_GROUPED_BOARD_EXTRA);
+          setDragOriginWorld({ x: snappedX, y: snappedY });
+          setDragDelta({ dx: 0, dy: 0 });
         }
-        setDragOriginWorld({ x: snappedX, y: snappedY });
-        setDragDelta({ dx: 0, dy: 0 });
+      } else if (hitVia && !isLayerLocked(18)) {
+        const inGroup = groupedExtra.vias.some((gv) => gv.signal === hitVia.signal && gv.viaId === hitVia.viaId);
+        if (inGroup) {
+          startDraggingFullGroup();
+        } else {
+          setDraggingEls([]);
+          setDraggingTraces([]);
+          setDraggingExtra({
+            ...EMPTY_GROUPED_BOARD_EXTRA,
+            vias: [{ signal: hitVia.signal, viaId: hitVia.viaId }],
+          });
+          setDragOriginWorld({ x: snappedX, y: snappedY });
+          setDragDelta({ dx: 0, dy: 0 });
+        }
+      } else if (hitSignalPoly) {
+        const inGroup = groupedExtra.signalPolygons.some(
+          (gp) => gp.signal === hitSignalPoly.signal && gp.polygonId === hitSignalPoly.polygonId
+        );
+        if (inGroup) {
+          startDraggingFullGroup();
+        } else {
+          setDraggingEls([]);
+          setDraggingTraces([]);
+          setDraggingExtra({
+            ...EMPTY_GROUPED_BOARD_EXTRA,
+            signalPolygons: [{ signal: hitSignalPoly.signal, polygonId: hitSignalPoly.polygonId }],
+          });
+          setDragOriginWorld({ x: snappedX, y: snappedY });
+          setDragDelta({ dx: 0, dy: 0 });
+        }
+      } else if (hitPlain && !isLayerLocked(hitPlain.layer)) {
+        const inGroup =
+          (hitPlain.kind === 'wire' && groupedExtra.plainWires.includes(hitPlain.id)) ||
+          (hitPlain.kind === 'rect' && groupedExtra.plainRects.includes(hitPlain.id)) ||
+          (hitPlain.kind === 'circle' && groupedExtra.plainCircles.includes(hitPlain.id)) ||
+          (hitPlain.kind === 'polygon' && groupedExtra.plainPolygons.includes(hitPlain.id));
+        if (inGroup) {
+          startDraggingFullGroup();
+        } else {
+          setDraggingEls([]);
+          setDraggingTraces([]);
+          setDraggingExtra({
+            ...EMPTY_GROUPED_BOARD_EXTRA,
+            plainWires: hitPlain.kind === 'wire' ? [hitPlain.id] : [],
+            plainRects: hitPlain.kind === 'rect' ? [hitPlain.id] : [],
+            plainCircles: hitPlain.kind === 'circle' ? [hitPlain.id] : [],
+            plainPolygons: hitPlain.kind === 'polygon' ? [hitPlain.id] : [],
+          });
+          setDragOriginWorld({ x: snappedX, y: snappedY });
+          setDragDelta({ dx: 0, dy: 0 });
+        }
       } else {
         // Dragging on empty space starts AutoCAD Window/Crossing selection box!
         setGroupBoxStart({ x: raw.wx, y: raw.wy });
@@ -2955,27 +3892,41 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
         if (isolateModeActive && onToggleIsolatedSignal) {
           onToggleIsolatedSignal(hitPad.signal, 'only');
         }
+      } else if (hitBoardText) {
+        setSelectedBoardText(hitBoardText.target);
+        if (hitBoardText.elementName) {
+          onSelectElement(hitBoardText.elementName);
+        } else {
+          onSelectElement(null);
+        }
+        onSelectTrace(null);
+        onSelectSignal(null);
       } else if (hitEl) {
+        setSelectedBoardText(null);
         onSelectElement(hitEl.name);
         onSelectTrace(null);
         onSelectSignal(null);
         setGroupedEls([]);
         setGroupedTraces([]);
       } else if (hitPad && hitPad.signal) {
+        setSelectedBoardText(null);
         onSelectSignal(hitPad.signal);
         onSelectElement(hitPad.element);
         onSelectTrace(null);
       } else if (hitVia && hitVia.signal) {
+        setSelectedBoardText(null);
         onSelectSignal(hitVia.signal);
         if (isolateModeActive && onToggleIsolatedSignal) {
           onToggleIsolatedSignal(hitVia.signal, 'only');
         }
       } else if (hitAirwire && hitAirwire.signal) {
+        setSelectedBoardText(null);
         onSelectSignal(hitAirwire.signal);
         if (isolateModeActive && onToggleIsolatedSignal) {
           onToggleIsolatedSignal(hitAirwire.signal, 'only');
         }
       } else {
+        setSelectedBoardText(null);
         // Click-drag on empty canvas opens AutoCAD Window/Crossing box!
         setGroupBoxStart({ x: raw.wx, y: raw.wy });
         setGroupBoxEnd({ x: raw.wx, y: raw.wy });
@@ -2984,8 +3935,8 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
     }
 
     if (activeTool === 'route') {
-      const tx = hitPad ? hitPad.x : snappedX;
-      const ty = hitPad ? hitPad.y : snappedY;
+      const tx = hitPad ? hitPad.x : bendStyle === 6 ? raw.wx : snappedX;
+      const ty = hitPad ? hitPad.y : bendStyle === 6 ? raw.wy : snappedY;
       if (!routeStart) {
         const sigName = hitPad?.signal || hitTrace?.signal || highlightedSignalName || 'GND';
         const sigRules = resolveSignalRules(project, sigName, routeConfig);
@@ -2993,18 +3944,39 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
         if (sigRules.hasOverride || sigRules.netClassId !== 0 || sigRules.diffPair) {
           onChangeTraceWidth(sigRules.widthMm);
         }
+        let nextLayer = routingLayer;
         if (sigRules.routingLayers && sigRules.routingLayers.length > 0 && !sigRules.routingLayers.includes(routingLayer)) {
-          onChangeRoutingLayer(sigRules.routingLayers[0]);
+          nextLayer = sigRules.routingLayers[0];
+          onChangeRoutingLayer(nextLayer);
         } else if (sigRules.allowedLayers === 'top' && routingLayer !== 1) {
+          nextLayer = 1;
           onChangeRoutingLayer(1);
         } else if (sigRules.allowedLayers === 'bottom' && routingLayer !== 16) {
+          nextLayer = 16;
           onChangeRoutingLayer(16);
         }
         if (sigRules.noRightAngles && (bendStyle === 0 || bendStyle === 4)) {
           setBendStyle(1);
         }
+        const effWidth =
+          sigRules.hasOverride || sigRules.netClassId !== 0 || sigRules.diffPair
+            ? sigRules.widthMm
+            : traceWidthMm;
         onSelectSignal(sigName);
         setRouteStart({ x: tx, y: ty, signal: sigName });
+        setRouteTangent(null);
+        // In Bend 6 (Hand-Drawn), arm freehand pen drawing in case user drags!
+        if (bendStyle === 6) {
+          setFreehandDraw({
+            signal: sigName,
+            layer: nextLayer,
+            width: effWidth,
+            rawPts: [{ x: tx, y: ty }],
+            isDragging: false,
+            startClientX: e.clientX,
+            startClientY: e.clientY,
+          });
+        }
       } else {
         const sigRules = resolveSignalRules(project, routeStart.signal, routeConfig);
         const effLayer: number =
@@ -3024,18 +3996,34 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
         const effBend: WireBendStyle =
           sigRules.noRightAngles && (bendStyle === 0 || bendStyle === 4) ? 1 : bendStyle;
 
-        const pts = computeBendPoints(routeStart.x, routeStart.y, tx, ty, effBend);
-        for (let i = 0; i < pts.length - 1; i++) {
-          const a = pts[i];
-          const b = pts[i + 1];
-          if (Math.hypot(b.x - a.x, b.y - a.y) > 0.02) {
-            onAddTraceSegment(routeStart.signal, a.x, a.y, b.x, b.y, effLayer, effWidth);
+        const segs = computeCurvedBendSegments(routeStart.x, routeStart.y, tx, ty, effBend, routeTangent);
+        if (onAddTraceSegmentsBatch && segs.length > 0) {
+          onAddTraceSegmentsBatch(routeStart.signal, segs, effLayer, effWidth);
+        } else {
+          for (const seg of segs) {
+            if (Math.hypot(seg.x2 - seg.x1, seg.y2 - seg.y1) > 0.02) {
+              onAddTraceSegment(routeStart.signal, seg.x1, seg.y1, seg.x2, seg.y2, effLayer, effWidth, seg.curve);
+            }
           }
         }
         if (hitPad && hitPad.signal === routeStart.signal) {
           setRouteStart(null);
+          setRouteTangent(null);
+          setFreehandDraw(null);
         } else {
           setRouteStart({ x: tx, y: ty, signal: routeStart.signal });
+          setRouteTangent(segs.length > 0 ? getWireEndTangent(segs[segs.length - 1]) : null);
+          if (effBend === 6) {
+            setFreehandDraw({
+              signal: routeStart.signal,
+              layer: effLayer,
+              width: effWidth,
+              rawPts: [{ x: tx, y: ty }],
+              isDragging: false,
+              startClientX: e.clientX,
+              startClientY: e.clientY,
+            });
+          }
         }
       }
       return;
@@ -3098,6 +4086,42 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
       return;
     }
 
+    if (activeTool === 'add') {
+      if (isBoardOnly) {
+        if (pendingAddPart) {
+          onPlaceBoardElement?.(snappedX, snappedY, pendingAddRot);
+        } else {
+          onOpenAddDialog?.();
+        }
+      }
+      return;
+    }
+
+    if (activeTool === 'signal') {
+      if (isBoardOnly && hitPad) {
+        if (!signalStartPad) {
+          setSignalStartPad({ element: hitPad.element, pad: hitPad.pad, x: hitPad.x, y: hitPad.y });
+        } else {
+          if (signalStartPad.element !== hitPad.element || signalStartPad.pad !== hitPad.pad) {
+            onConnectBoardPads?.(
+              { element: signalStartPad.element, pad: signalStartPad.pad },
+              { element: hitPad.element, pad: hitPad.pad }
+            );
+          }
+          setSignalStartPad(null);
+        }
+      } else if (!hitPad) {
+        setSignalStartPad(null);
+      }
+      return;
+    }
+
+    if (activeTool === 'delete' && hitBoardText && !isLayerLocked(hitBoardText.layer)) {
+      deleteBoardTextTarget(hitBoardText.target);
+      setSelectedBoardText(null);
+      return;
+    }
+
     if ((activeTool === 'ripup' || activeTool === 'delete') && hitTrace) {
       if (isLayerLocked(hitTrace.layer)) return;
       onRipupTrace(hitTrace.signal, hitTrace.wireId);
@@ -3106,13 +4130,13 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
     }
 
     if (activeTool === 'delete') {
-      if (hitBoardText && hitBoardText.target.kind === 'plain' && !isLayerLocked(hitBoardText.layer)) {
-        onDeleteBoardPlainText?.(hitBoardText.target.textId);
-        return;
-      }
       const hitPlain = findNearestPlainShape(raw.wx, raw.wy);
       if (hitPlain && !isLayerLocked(hitPlain.layer) && onDeleteBoardPlainShape) {
         onDeleteBoardPlainShape(hitPlain.kind, hitPlain.id);
+        return;
+      }
+      if (hitEl && onDeleteBoardElement) {
+        onDeleteBoardElement(hitEl.name);
         return;
       }
     }
@@ -3141,7 +4165,61 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
     }
   };
 
-  const handleMouseUp = () => {
+  const handleMouseUp = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    // CRITICAL: Releasing right mouse button (e.button === 2, e.g. after rotating a component)
+    // or middle mouse button must NEVER interrupt or drop an active drag!
+    if (e.button === 1 && isPanning) {
+      setIsPanning(false);
+      panStartRef.current = null;
+      return;
+    }
+    if (e.button !== 0) {
+      return;
+    }
+    if (justCommittedDragRef.current) {
+      justCommittedDragRef.current = false;
+      return;
+    }
+
+    if (freehandDraw) {
+      if (freehandDraw.isDragging && freehandDraw.rawPts.length >= 2) {
+        const lastRaw = freehandDraw.rawPts[freehandDraw.rawPts.length - 1];
+        const endPad = findNearestPad(lastRaw.x, lastRaw.y);
+        const finalPts =
+          endPad && Math.hypot(endPad.x - lastRaw.x, endPad.y - lastRaw.y) < 1.2
+            ? [...freehandDraw.rawPts, { x: endPad.x, y: endPad.y }]
+            : freehandDraw.rawPts;
+        const segs = fitFreehandStrokeToArcs(finalPts, 0.24);
+        if (segs.length > 0) {
+          if (onAddTraceSegmentsBatch) {
+            onAddTraceSegmentsBatch(freehandDraw.signal, segs, freehandDraw.layer, freehandDraw.width);
+          } else {
+            for (const seg of segs) {
+              onAddTraceSegment(
+                freehandDraw.signal,
+                seg.x1,
+                seg.y1,
+                seg.x2,
+                seg.y2,
+                freehandDraw.layer,
+                freehandDraw.width,
+                seg.curve
+              );
+            }
+          }
+          const lastSeg = segs[segs.length - 1];
+          if (endPad && endPad.signal === freehandDraw.signal) {
+            setRouteStart(null);
+            setRouteTangent(null);
+          } else {
+            setRouteStart({ x: lastSeg.x2, y: lastSeg.y2, signal: freehandDraw.signal });
+            setRouteTangent(getWireEndTangent(lastSeg));
+          }
+        }
+      }
+      setFreehandDraw(null);
+      return;
+    }
     if (isPanning) {
       setIsPanning(false);
       panStartRef.current = null;
@@ -3192,6 +4270,7 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
         // Simple click on empty space clears selection
         setGroupedEls([]);
         setGroupedTraces([]);
+        setGroupedExtra(EMPTY_GROUPED_BOARD_EXTRA);
         onSelectElement(null);
         onSelectTrace(null);
         onSelectSignal(null);
@@ -3206,29 +4285,166 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
             return isCrossing ? boxIntersectsRect(bbox, selRect) : boxInsideRect(bbox, selRect);
           })
           .map((el) => el.name);
+        const matchedElSet = new Set(matchedEls);
 
         const matchedTraces: SelectedBoardTrace[] = [];
+        const matchedSignalPolygons: { signal: string; polygonId: string }[] = [];
+        const matchedVias: { signal: string; viaId: string }[] = [];
+
+        const polygonMatchesRect = (vertices: { x: number; y: number }[]) => {
+          if (vertices.length < 3) return false;
+          let minX = Infinity;
+          let maxX = -Infinity;
+          let minY = Infinity;
+          let maxY = -Infinity;
+          for (const v of vertices) {
+            if (v.x < minX) minX = v.x;
+            if (v.x > maxX) maxX = v.x;
+            if (v.y < minY) minY = v.y;
+            if (v.y > maxY) maxY = v.y;
+          }
+          const pBox = { minX, minY, maxX, maxY };
+          if (!isCrossing) return boxInsideRect(pBox, selRect);
+          if (boxInsideRect(pBox, selRect)) return true;
+          for (let i = 0; i < vertices.length; i++) {
+            const a = vertices[i];
+            const b = vertices[(i + 1) % vertices.length];
+            if (segmentIntersectsRect(a.x, a.y, b.x, b.y, selRect)) return true;
+          }
+          return false;
+        };
+
         for (const sig of project.board.signals) {
           for (const w of sig.wires) {
-            if (!isLayerVisible(w.layer)) continue;
+            if (!isLayerVisible(w.layer) || isLayerLocked(w.layer)) continue;
             const hit = isCrossing
               ? segmentIntersectsRect(w.x1, w.y1, w.x2, w.y2, selRect)
               : segmentInsideRect(w.x1, w.y1, w.x2, w.y2, selRect);
             if (hit) matchedTraces.push({ signal: sig.name, wireId: w.id });
           }
+          for (const poly of sig.polygons) {
+            if (!isLayerVisible(poly.layer) || isLayerLocked(poly.layer)) continue;
+            if (polygonMatchesRect(poly.vertices)) {
+              matchedSignalPolygons.push({ signal: sig.name, polygonId: poly.id });
+            }
+          }
+          if (isLayerVisible(18) && !isLayerLocked(18)) {
+            for (const v of sig.vias) {
+              const r = v.diameter / 2;
+              const vBox = { minX: v.x - r, maxX: v.x + r, minY: v.y - r, maxY: v.y + r };
+              if (isCrossing ? boxIntersectsRect(vBox, selRect) : boxInsideRect(vBox, selRect)) {
+                matchedVias.push({ signal: sig.name, viaId: v.id });
+              }
+            }
+          }
         }
+
+        // Plain texts + smashed attributes
+        const matchedTexts: SelectedBoardText[] = [];
+        for (const pt of project.board.plainTexts) {
+          if (!isLayerVisible(pt.layer) || isLayerLocked(pt.layer)) continue;
+          const localBox = estimateRichTextHitBoxMm(pt);
+          const tBox = {
+            minX: pt.x + localBox.minX,
+            maxX: pt.x + localBox.maxX,
+            minY: pt.y + localBox.minY,
+            maxY: pt.y + localBox.maxY,
+          };
+          if (isCrossing ? boxIntersectsRect(tBox, selRect) : boxInsideRect(tBox, selRect)) {
+            matchedTexts.push({ kind: 'plain', textId: pt.id });
+          }
+        }
+        for (const el of project.board.elements) {
+          if (matchedElSet.has(el.name) || !el.smashed || !el.attributes) continue;
+          for (const attr of el.attributes) {
+            if (!isLayerVisible(attr.layer) || isLayerLocked(attr.layer)) continue;
+            if (pointInRect(attr.x, attr.y, selRect)) {
+              matchedTexts.push({ kind: 'attribute', elementName: el.name, attrName: attr.name });
+            }
+          }
+        }
+
+        // Plain wires, rects, circles, polygons, holes
+        const matchedPlainWires: string[] = [];
+        for (const pw of project.board.plainWires) {
+          if (!isLayerVisible(pw.layer) || isLayerLocked(pw.layer)) continue;
+          // Don't accidentally grab the outer board Dimension (layer 20) boundary unless fully inside the selection box
+          const isOuterDim =
+            pw.layer === 20 &&
+            Math.hypot(pw.x2 - pw.x1, pw.y2 - pw.y1) >= Math.min(project.board.widthMm, project.board.heightMm) * 0.75;
+          const hit =
+            isCrossing && !isOuterDim
+              ? segmentIntersectsRect(pw.x1, pw.y1, pw.x2, pw.y2, selRect)
+              : segmentInsideRect(pw.x1, pw.y1, pw.x2, pw.y2, selRect);
+          if (hit) matchedPlainWires.push(pw.id);
+        }
+
+        const matchedPlainRects: string[] = [];
+        for (const pr of project.board.plainRects || []) {
+          if (!pr.id || !isLayerVisible(pr.layer) || isLayerLocked(pr.layer)) continue;
+          const rBox = normalizeRect(pr.x1, pr.y1, pr.x2, pr.y2);
+          if (isCrossing ? boxIntersectsRect(rBox, selRect) : boxInsideRect(rBox, selRect)) {
+            matchedPlainRects.push(pr.id);
+          }
+        }
+
+        const matchedPlainCircles: string[] = [];
+        for (const pc of project.board.plainCircles || []) {
+          if (!pc.id || !isLayerVisible(pc.layer) || isLayerLocked(pc.layer)) continue;
+          const cBox = {
+            minX: pc.x - pc.radius,
+            maxX: pc.x + pc.radius,
+            minY: pc.y - pc.radius,
+            maxY: pc.y + pc.radius,
+          };
+          if (isCrossing ? boxIntersectsRect(cBox, selRect) : boxInsideRect(cBox, selRect)) {
+            matchedPlainCircles.push(pc.id);
+          }
+        }
+
+        const matchedPlainPolygons: string[] = [];
+        for (const pp of project.board.plainPolygons || []) {
+          if (!isLayerVisible(pp.layer) || isLayerLocked(pp.layer)) continue;
+          if (polygonMatchesRect(pp.vertices)) {
+            matchedPlainPolygons.push(pp.id);
+          }
+        }
+
+        const matchedHoles: string[] = [];
+        if (isLayerVisible(45) && !isLayerLocked(45)) {
+          for (const h of project.board.holes) {
+            const r = h.drill / 2;
+            const hBox = { minX: h.x - r, maxX: h.x + r, minY: h.y - r, maxY: h.y + r };
+            if (isCrossing ? boxIntersectsRect(hBox, selRect) : boxInsideRect(hBox, selRect)) {
+              matchedHoles.push(h.id);
+            }
+          }
+        }
+
+        const nextExtra: GroupedBoardExtra = {
+          texts: matchedTexts,
+          signalPolygons: matchedSignalPolygons,
+          plainWires: matchedPlainWires,
+          plainRects: matchedPlainRects,
+          plainCircles: matchedPlainCircles,
+          plainPolygons: matchedPlainPolygons,
+          vias: matchedVias,
+          holes: matchedHoles,
+        };
+        const extraTotal = countBoardExtra(nextExtra);
 
         setGroupedEls(matchedEls);
         setGroupedTraces(matchedTraces);
+        setGroupedExtra(nextExtra);
 
-        if (matchedEls.length === 1 && matchedTraces.length === 0) {
+        if (matchedEls.length === 1 && matchedTraces.length === 0 && extraTotal === 0) {
           onSelectElement(matchedEls[0]);
           onSelectTrace(null);
-        } else if (matchedEls.length === 0 && matchedTraces.length === 1) {
+        } else if (matchedEls.length === 0 && matchedTraces.length === 1 && extraTotal === 0) {
           onSelectTrace(matchedTraces[0]);
           onSelectSignal(matchedTraces[0].signal);
           onSelectElement(null);
-        } else if (matchedEls.length > 0 || matchedTraces.length > 0) {
+        } else if (matchedEls.length > 0 || matchedTraces.length > 0 || extraTotal > 0) {
           if (activeTool === 'group') onSelectTool('move');
         }
       }
@@ -3238,26 +4454,31 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
     }
 
     if (draggingBoardText) {
+      // Only commit and drop on mouseUp if user actually dragged (allows click-move-click with right-click rotate!)
       if (Math.abs(dragDelta.dx) > 0.001 || Math.abs(dragDelta.dy) > 0.001) {
         onMoveBoardText?.(draggingBoardText, dragDelta.dx, dragDelta.dy);
+        setDraggingBoardText(null);
+        setDragOriginWorld(null);
+        setDragDelta({ dx: 0, dy: 0 });
       }
-      setDraggingBoardText(null);
-      setDragOriginWorld(null);
-      setDragDelta({ dx: 0, dy: 0 });
       return;
     }
 
-    if (draggingEls.length > 0 || draggingTraces.length > 0) {
+    if (draggingEls.length > 0 || draggingTraces.length > 0 || countBoardExtra(draggingExtra) > 0) {
+      // Only commit and drop on mouseUp if user actually dragged (allows click-move-click with right-click rotate!)
       if (Math.abs(dragDelta.dx) > 0.001 || Math.abs(dragDelta.dy) > 0.001) {
+        const extraCount = countBoardExtra(draggingExtra);
         onMoveElementsAndTracesGroup(
           draggingEls.map((name) => ({ name, dx: dragDelta.dx, dy: dragDelta.dy })),
-          draggingTraces.map((t) => ({ signal: t.signal, wireId: t.wireId, dx: dragDelta.dx, dy: dragDelta.dy }))
+          draggingTraces.map((t) => ({ signal: t.signal, wireId: t.wireId, dx: dragDelta.dx, dy: dragDelta.dy })),
+          extraCount > 0 ? buildBoardExtraMoves(draggingExtra, dragDelta.dx, dragDelta.dy) : undefined
         );
+        setDraggingEls([]);
+        setDraggingTraces([]);
+        setDraggingExtra(EMPTY_GROUPED_BOARD_EXTRA);
+        setDragOriginWorld(null);
+        setDragDelta({ dx: 0, dy: 0 });
       }
-      setDraggingEls([]);
-      setDraggingTraces([]);
-      setDragOriginWorld(null);
-      setDragDelta({ dx: 0, dy: 0 });
     }
   };
 
@@ -3276,7 +4497,8 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
     });
   };
 
-  const hasGroupSelection = groupedEls.length > 0 || groupedTraces.length > 0;
+  const groupedExtraCount = countBoardExtra(groupedExtra);
+  const hasGroupSelection = groupedEls.length > 0 || groupedTraces.length > 0 || groupedExtraCount > 0;
   const availableSignalNames = useMemo(() => {
     const names = new Set<string>(['GND', '+3V3', '+5V', 'VCC']);
     for (const s of project.board.signals) names.add(s.name);
@@ -3287,6 +4509,45 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
     <div className="flex flex-1 min-h-0 overflow-hidden">
       {/* Left 2-Column EAGLE Classic PCB Tool Palette (No Scrolling!) */}
       <aside className="w-[78px] bg-[#1E2229] border-r border-[#2E3440] p-1.5 flex flex-col gap-1.5 overflow-y-auto shrink-0 select-none">
+        {isBoardOnly && (
+          <>
+            <div className="grid grid-cols-2 gap-1">
+              <button
+                onClick={() => {
+                  setSignalStartPad(null);
+                  setRouteStart(null);
+                  onSelectTool('add');
+                  onOpenAddDialog?.();
+                }}
+                title="ADD (A) — Vložit součástku (pouzdro) přímo na desku bez schématu"
+                className={`w-8 h-8 rounded flex items-center justify-center transition-colors shrink-0 border ${
+                  activeTool === 'add'
+                    ? 'bg-amber-500 border-amber-300 text-black'
+                    : 'bg-amber-500/15 border-amber-500/40 text-amber-300 hover:bg-amber-500/30 hover:text-white'
+                }`}
+              >
+                <PlusCircle className="w-4 h-4" />
+              </button>
+              <button
+                onClick={() => {
+                  setRouteStart(null);
+                  onCancelPendingPart?.();
+                  onSelectTool('signal');
+                }}
+                title="SIGNAL — Propojit dva pady elektrickým signálem (Airwire) přímo na desce"
+                className={`w-8 h-8 rounded flex items-center justify-center transition-colors shrink-0 border ${
+                  activeTool === 'signal'
+                    ? 'bg-amber-500 border-amber-300 text-black'
+                    : 'bg-amber-500/15 border-amber-500/40 text-amber-300 hover:bg-amber-500/30 hover:text-white'
+                }`}
+              >
+                <Cable className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="h-px bg-amber-500/30 my-0.5 shrink-0" />
+          </>
+        )}
+
         <div className="grid grid-cols-2 gap-1">
           {BOARD_TOOLS.map((tool) => {
             const Icon = tool.icon;
@@ -3296,6 +4557,7 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
                 key={tool.id}
                 onClick={() => {
                   setRouteStart(null);
+                  setSignalStartPad(null);
                   setPolyPoints([]);
                   setWireStart(null);
                   setRectStart(null);
@@ -3383,294 +4645,209 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
 
       {/* PCB Viewport + Contextual Parameter Bar */}
       <div className="flex-1 flex flex-col min-w-0 min-h-0">
-        {/* Main Top Parameter Bar (EAGLE Route / Via / Clearance / Ground Plane / AutoRouter controls) */}
-        <div className="h-9 bg-[#1B1F26] border-b border-[#2E3440] px-3 flex items-center justify-between gap-2.5 text-xs shrink-0 overflow-x-auto select-none">
-          <div className="flex items-center gap-2">
-            {/* Full 1–16 Copper Layers (Quick 1 Top / 16 Bot + L1..L16 selector) + Dim + Isolate + Solo */}
-            <div className="flex items-center gap-1">
-              <button
-                onClick={() => {
-                  onChangeRoutingLayer(1);
-                  if (activeTool === 'polygon') onChangePolygonConfig({ layer: 1 });
-                }}
-                title={isLayerLocked(1) ? '1 Top (Vrstva je zamčena)' : 'Aktivní vrstva 1 Top'}
-                className={`px-2 py-0.5 rounded font-mono-cad whitespace-nowrap transition-colors inline-flex items-center gap-1 ${
-                  routingLayer === 1
-                    ? 'text-white font-semibold'
-                    : 'bg-[#252A34] text-[#A5AEBD] hover:text-white'
-                }`}
-                style={routingLayer === 1 ? { backgroundColor: getLayerColor(layerMap, 1, '#CC2929') } : undefined}
-              >
-                <span>1 Top</span>
-                {isLayerLocked(1) && <Lock className="w-2.5 h-2.5 text-amber-200" />}
-              </button>
-              <button
-                onClick={() => {
-                  onChangeRoutingLayer(16);
-                  if (activeTool === 'polygon') onChangePolygonConfig({ layer: 16 });
-                }}
-                title={isLayerLocked(16) ? '16 Bottom (Vrstva je zamčena)' : 'Aktivní vrstva 16 Bottom'}
-                className={`px-2 py-0.5 rounded font-mono-cad whitespace-nowrap transition-colors inline-flex items-center gap-1 ${
-                  routingLayer === 16
-                    ? 'text-white font-semibold'
-                    : 'bg-[#252A34] text-[#A5AEBD] hover:text-white'
-                }`}
-                style={routingLayer === 16 ? { backgroundColor: getLayerColor(layerMap, 16, '#2952CC') } : undefined}
-              >
-                <span>16 Bot</span>
-                {isLayerLocked(16) && <Lock className="w-2.5 h-2.5 text-amber-200" />}
-              </button>
-              <div
-                className="flex items-center gap-1 bg-[#252A34] border rounded px-1.5 py-0.5"
-                style={{
-                  borderColor:
-                    routingLayer !== 1 && routingLayer !== 16
-                      ? getLayerColor(layerMap, routingLayer, '#22C55E')
-                      : '#343B47',
-                }}
-                title="Výběr aktivní měděné vrstvy v plném rozsahu 1–16 (1 Top, 2–15 vnitřní Route2..Route15, 16 Bottom)"
-              >
-                <span
-                  className="w-2.5 h-2.5 rounded-full shrink-0"
-                  style={{ backgroundColor: getLayerColor(layerMap, routingLayer, '#CC2929') }}
-                />
-                <select
-                  value={routingLayer}
-                  onChange={(e) => {
-                    const nextL = parseInt(e.target.value, 10);
-                    if (nextL >= 1 && nextL <= 16) {
-                      onChangeRoutingLayer(nextL);
-                      if (activeTool === 'polygon') onChangePolygonConfig({ layer: nextL });
-                    }
+        {/* Main 2-Row Top Parameter Bar (EAGLE Route / Via / Clearance / Ground Plane / AutoRouter controls — No horizontal scrollbar!) */}
+        <div className="bg-[#1B1F26] border-b border-[#2E3440] px-3 py-1.5 flex flex-col gap-1.5 text-xs shrink-0 select-none">
+          {/* ROW 1: Copper Layers (1–16) + Dim/Isolate/Solo + Bend Styles (0..6 Hand-Drawn) + Unit (mm/mil) + Airwires + Group Selection */}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              {/* Full 1–16 Copper Layers (Quick 1 Top / 16 Bot + L1..L16 selector) + Dim + Isolate + Solo */}
+              <div className="flex items-center gap-1">
+                <button
+                  onClick={() => {
+                    onChangeRoutingLayer(1);
+                    if (activeTool === 'polygon') onChangePolygonConfig({ layer: 1 });
                   }}
-                  className="bg-transparent text-white font-mono-cad text-[11px] focus:outline-none cursor-pointer"
-                >
-                  {ALL_COPPER_LAYERS.map((lNum) => (
-                    <option key={lNum} value={lNum} className="bg-[#16191F] text-white">
-                      {getCopperLayerName(lNum)}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              {onToggleDimInactiveLayers && (
-                <button
-                  onClick={onToggleDimInactiveLayers}
-                  title="Single-Layer Dim režim — ztlumí ostatní vrstvy na 15 % pro čisté routování aktivní vrstvy"
-                  className={`px-2 py-0.5 rounded font-mono-cad text-[11px] whitespace-nowrap border transition-colors inline-flex items-center gap-1 ${
-                    dimInactiveLayers
-                      ? 'bg-amber-600/30 border-amber-400 text-amber-200 font-semibold'
-                      : 'bg-[#252A34] border-[#343B47] text-[#9AA5B4] hover:text-white'
+                  title={isLayerLocked(1) ? '1 Top (Vrstva je zamčena)' : 'Aktivní vrstva 1 Top'}
+                  className={`px-2 py-0.5 rounded font-mono-cad whitespace-nowrap transition-colors inline-flex items-center gap-1 ${
+                    routingLayer === 1
+                      ? 'text-white font-semibold'
+                      : 'bg-[#252A34] text-[#A5AEBD] hover:text-white'
                   }`}
+                  style={routingLayer === 1 ? { backgroundColor: getLayerColor(layerMap, 1, '#CC2929') } : undefined}
                 >
-                  <Layers className="w-3 h-3" />
-                  <span>{dimInactiveLayers ? 'Dim ON' : 'Dim'}</span>
+                  <span>1 Top</span>
+                  {isLayerLocked(1) && <Lock className="w-2.5 h-2.5 text-amber-200" />}
                 </button>
-              )}
-              {onToggleIsolateMode && (
                 <button
-                  onClick={onToggleIsolateMode}
-                  title="Izolovat vybraný signál na desce — potlačí vše ostatní · Přes Ctrl+klik přidáte nebo odeberete další signály"
-                  className={`px-2 py-0.5 rounded font-mono-cad text-[11px] whitespace-nowrap border transition-colors inline-flex items-center gap-1 ${
-                    isolateModeActive
-                      ? 'bg-amber-500 border-amber-300 text-black font-bold shadow'
-                      : 'bg-[#252A34] border-[#343B47] text-amber-300 hover:text-amber-100 hover:border-amber-500/60'
+                  onClick={() => {
+                    onChangeRoutingLayer(16);
+                    if (activeTool === 'polygon') onChangePolygonConfig({ layer: 16 });
+                  }}
+                  title={isLayerLocked(16) ? '16 Bottom (Vrstva je zamčena)' : 'Aktivní vrstva 16 Bottom'}
+                  className={`px-2 py-0.5 rounded font-mono-cad whitespace-nowrap transition-colors inline-flex items-center gap-1 ${
+                    routingLayer === 16
+                      ? 'text-white font-semibold'
+                      : 'bg-[#252A34] text-[#A5AEBD] hover:text-white'
                   }`}
+                  style={routingLayer === 16 ? { backgroundColor: getLayerColor(layerMap, 16, '#2952CC') } : undefined}
                 >
-                  <Focus className="w-3 h-3" />
-                  <span>
-                    {isolateModeActive
-                      ? `Izolace (${isolatedSignals.length})`
-                      : highlightedSignalName
-                      ? `Izolovat ${highlightedSignalName}`
-                      : 'Izolovat'}
-                  </span>
+                  <span>16 Bot</span>
+                  {isLayerLocked(16) && <Lock className="w-2.5 h-2.5 text-amber-200" />}
                 </button>
-              )}
-              {soloLayerNum !== null && onToggleSoloLayer && (
-                <button
-                  onClick={() => onToggleSoloLayer(soloLayerNum)}
-                  title="Ukončit Solo režim a obnovit předchozí vrstvy"
-                  className="px-2 py-0.5 rounded bg-amber-500 text-black font-mono-cad text-[10px] font-bold whitespace-nowrap hover:bg-amber-400"
+                <div
+                  className="flex items-center gap-1 bg-[#252A34] border rounded px-1.5 py-0.5"
+                  style={{
+                    borderColor:
+                      routingLayer !== 1 && routingLayer !== 16
+                        ? getLayerColor(layerMap, routingLayer, '#22C55E')
+                        : '#343B47',
+                  }}
+                  title="Výběr aktivní měděné vrstvy v plném rozsahu 1–16 (1 Top, 2–15 vnitřní Route2..Route15, 16 Bottom)"
                 >
-                  SOLO {soloLayerNum} ×
-                </button>
-              )}
-            </div>
-
-            <div className="h-4 w-px bg-[#2E3440]" />
-
-            {/* Bend Style */}
-            <div className="flex items-center gap-1">
-              {BEND_STYLES.map((b) => (
-                <button
-                  key={b.style}
-                  onClick={() => setBendStyle(b.style)}
-                  title={`${b.title} (Pravý klik při routování)`}
-                  className={`w-6 h-6 rounded flex items-center justify-center border transition-colors ${
-                    bendStyle === b.style
-                      ? 'bg-[#2E7DDF] border-[#58A6FF] text-white'
-                      : 'bg-[#252A34] border-[#343B47] text-[#A5AEBD] hover:text-white'
-                  }`}
-                >
-                  <svg viewBox="0 0 15 15" className="w-3.5 h-3.5" fill="none" stroke="currentColor" strokeWidth="1.8">
-                    <path d={b.path} />
-                  </svg>
-                </button>
-              ))}
-            </div>
-
-            <div className="h-4 w-px bg-[#2E3440]" />
-
-            {/* EAGLE Trace Width (Preset + Custom Input used by Manual Route & AutoRouter) */}
-            <div className="flex items-center gap-1" title="Šířka měděné trasy (Width) pro ruční routování i AutoRouter">
-              <span className="text-[#8B95A5] whitespace-nowrap">Width:</span>
-              <select
-                value={
-                  TRACE_WIDTH_PRESETS.some((p) => Math.abs(p.mm - traceWidthMm) < 0.002)
-                    ? TRACE_WIDTH_PRESETS.find((p) => Math.abs(p.mm - traceWidthMm) < 0.002)!.mm
-                    : 'custom'
-                }
-                onChange={(e) => {
-                  if (e.target.value === 'custom') return;
-                  const val = parseFloat(e.target.value);
-                  onChangeTraceWidth(val);
-                  onChangeRouteConfig({ traceWidthMm: val });
-                }}
-                className="bg-[#14171D] border border-[#343B47] rounded px-1.5 py-0.5 text-[#E6E9EF] font-mono-cad text-[11px] focus:outline-none focus:border-[#2E7DDF]"
-              >
-                {TRACE_WIDTH_PRESETS.map((p) => (
-                  <option key={p.mm} value={p.mm}>
-                    {p.label}
-                  </option>
-                ))}
-                {!TRACE_WIDTH_PRESETS.some((p) => Math.abs(p.mm - traceWidthMm) < 0.002) && (
-                  <option value="custom">Vlastní ({traceWidthMm} mm)</option>
+                  <span
+                    className="w-2.5 h-2.5 rounded-full shrink-0"
+                    style={{ backgroundColor: getLayerColor(layerMap, routingLayer, '#CC2929') }}
+                  />
+                  <select
+                    value={routingLayer}
+                    onChange={(e) => {
+                      const nextL = parseInt(e.target.value, 10);
+                      if (nextL >= 1 && nextL <= 16) {
+                        onChangeRoutingLayer(nextL);
+                        if (activeTool === 'polygon') onChangePolygonConfig({ layer: nextL });
+                      }
+                    }}
+                    className="bg-transparent text-white font-mono-cad text-[11px] focus:outline-none cursor-pointer"
+                  >
+                    {ALL_COPPER_LAYERS.map((lNum) => (
+                      <option key={lNum} value={lNum} className="bg-[#16191F] text-white">
+                        {getCopperLayerName(lNum)}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                {onToggleDimInactiveLayers && (
+                  <button
+                    onClick={onToggleDimInactiveLayers}
+                    title="Single-Layer Dim režim — ztlumí ostatní vrstvy na 15 % pro čisté routování aktivní vrstvy"
+                    className={`px-2 py-0.5 rounded font-mono-cad text-[11px] whitespace-nowrap border transition-colors inline-flex items-center gap-1 ${
+                      dimInactiveLayers
+                        ? 'bg-amber-600/30 border-amber-400 text-amber-200 font-semibold'
+                        : 'bg-[#252A34] border-[#343B47] text-[#9AA5B4] hover:text-white'
+                    }`}
+                  >
+                    <Layers className="w-3 h-3" />
+                    <span>{dimInactiveLayers ? 'Dim ON' : 'Dim'}</span>
+                  </button>
                 )}
-              </select>
-              <input
-                type="number"
-                step="0.05"
-                min="0.08"
-                max="5.0"
-                value={traceWidthMm}
-                onChange={(e) => {
-                  const val = parseFloat(e.target.value);
-                  if (Number.isFinite(val) && val >= 0.05 && val <= 10) {
-                    onChangeTraceWidth(val);
-                    onChangeRouteConfig({ traceWidthMm: val });
-                  }
-                }}
-                title="Vlastní šířka trasy v mm"
-                className="w-14 bg-[#14171D] border border-[#343B47] rounded px-1.5 py-0.5 text-[#E6E9EF] font-mono-cad text-[11px] focus:outline-none focus:border-[#2E7DDF]"
-              />
-            </div>
+                {onToggleIsolateMode && (
+                  <button
+                    onClick={onToggleIsolateMode}
+                    title="Izolovat vybraný signál na desce — potlačí vše ostatní · Přes Ctrl+klik přidáte nebo odeberete další signály"
+                    className={`px-2 py-0.5 rounded font-mono-cad text-[11px] whitespace-nowrap border transition-colors inline-flex items-center gap-1 ${
+                      isolateModeActive
+                        ? 'bg-amber-500 border-amber-300 text-black font-bold shadow'
+                        : 'bg-[#252A34] border-[#343B47] text-amber-300 hover:text-amber-100 hover:border-amber-500/60'
+                    }`}
+                  >
+                    <Focus className="w-3 h-3" />
+                    <span>
+                      {isolateModeActive
+                        ? `Izolace (${isolatedSignals.length})`
+                        : highlightedSignalName
+                        ? `Izolovat ${highlightedSignalName}`
+                        : 'Izolovat'}
+                    </span>
+                  </button>
+                )}
+                {soloLayerNum !== null && onToggleSoloLayer && (
+                  <button
+                    onClick={() => onToggleSoloLayer(soloLayerNum)}
+                    title="Ukončit Solo režim a obnovit předchozí vrstvy"
+                    className="px-2 py-0.5 rounded bg-amber-500 text-black font-mono-cad text-[10px] font-bold whitespace-nowrap hover:bg-amber-400"
+                  >
+                    SOLO {soloLayerNum} ×
+                  </button>
+                )}
+              </div>
 
-            {/* Clearance */}
-            <div className="flex items-center gap-1" title="Izolační odstup tras (Clearance) pro AutoRouter a DRC">
-              <span className="text-[#8B95A5] whitespace-nowrap">Clear:</span>
-              <select
-                value={routeConfig.clearanceMm}
-                onChange={(e) => onChangeRouteConfig({ clearanceMm: parseFloat(e.target.value) })}
-                className="bg-[#14171D] border border-[#343B47] rounded px-1.5 py-0.5 text-[#E6E9EF] font-mono-cad text-[11px] focus:outline-none focus:border-[#2E7DDF]"
-              >
-                <option value={0.15}>0.15 mm (6 mil)</option>
-                <option value={0.2}>0.20 mm (8 mil)</option>
-                <option value={0.254}>0.254 mm (10 mil)</option>
-                <option value={0.3}>0.30 mm (12 mil)</option>
-                <option value={0.4}>0.40 mm (16 mil)</option>
-                <option value={0.5}>0.50 mm (20 mil)</option>
-              </select>
-            </div>
+              <div className="h-4 w-px bg-[#2E3440]" />
 
-            <div className="h-4 w-px bg-[#2E3440]" />
+              {/* Bend Style (0..4 standard + 5 Curved Arc + 6 Hand-Drawn Organic) */}
+              <div className="flex items-center gap-1">
+                {BEND_STYLES.map((b) => {
+                  const isActive = bendStyle === b.style;
+                  const isHandDrawn = b.style === 6;
+                  return (
+                    <button
+                      key={b.style}
+                      onClick={() => {
+                        setBendStyle(b.style);
+                        if (b.style === 6) {
+                          onChangeRouteConfig({ traceStyle: 'hand_drawn' });
+                        } else if (b.style === 5 && routeConfig.traceStyle === 'standard') {
+                          onChangeRouteConfig({ traceStyle: 'rounded' });
+                        }
+                      }}
+                      title={`${b.title} (Pravý klik při routování)`}
+                      className={`${isHandDrawn ? 'px-1.5 h-6 gap-1' : 'w-6 h-6'} rounded flex items-center justify-center border transition-colors ${
+                        isActive
+                          ? isHandDrawn
+                            ? 'bg-amber-600/85 border-amber-300 text-white shadow'
+                            : 'bg-[#2E7DDF] border-[#58A6FF] text-white'
+                          : isHandDrawn
+                            ? 'bg-amber-950/35 border-amber-500/40 text-amber-300 hover:bg-amber-900/50 hover:text-white'
+                            : 'bg-[#252A34] border-[#343B47] text-[#A5AEBD] hover:text-white'
+                      }`}
+                    >
+                      <svg viewBox="0 0 15 15" className="w-3.5 h-3.5 shrink-0" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
+                        <path d={b.path} />
+                      </svg>
+                      {b.label && <span className="text-[10px] font-semibold whitespace-nowrap">{b.label}</span>}
+                    </button>
+                  );
+                })}
+              </div>
 
-            {/* Via Drill, Diameter & Shape */}
-            <div className="flex items-center gap-1" title="Parametry prokovu (Via Drill / Diameter / Shape)">
-              <span className="text-[#8B95A5] whitespace-nowrap">Via:</span>
-              <select
-                value={routeConfig.viaDrillMm}
-                onChange={(e) => {
-                  const drill = parseFloat(e.target.value);
-                  const minDia = Number(Math.max(drill * 1.8, drill + 0.3).toFixed(2));
-                  onChangeRouteConfig({
-                    viaDrillMm: drill,
-                    viaDiameterMm: Math.max(routeConfig.viaDiameterMm, minDia),
-                  });
-                }}
-                title="Vrtání prokovu (Via Drill)"
-                className="bg-[#14171D] border border-[#343B47] rounded px-1 py-0.5 text-[#E6E9EF] font-mono-cad text-[11px] focus:outline-none focus:border-[#2E7DDF]"
-              >
-                <option value={0.25}>⌀0.25</option>
-                <option value={0.3}>⌀0.30</option>
-                <option value={0.35}>⌀0.35</option>
-                <option value={0.4}>⌀0.40</option>
-                <option value={0.5}>⌀0.50</option>
-                <option value={0.6}>⌀0.60</option>
-                <option value={0.8}>⌀0.80</option>
-              </select>
-              <span className="text-[#64748B]">/</span>
-              <select
-                value={routeConfig.viaDiameterMm}
-                onChange={(e) => onChangeRouteConfig({ viaDiameterMm: parseFloat(e.target.value) })}
-                title="Vnější průměr prokovu (Via Diameter)"
-                className="bg-[#14171D] border border-[#343B47] rounded px-1 py-0.5 text-[#E6E9EF] font-mono-cad text-[11px] focus:outline-none focus:border-[#2E7DDF]"
-              >
-                <option value={0.55}>0.55 mm</option>
-                <option value={0.65}>0.65 mm</option>
-                <option value={0.7}>0.70 mm</option>
-                <option value={0.8}>0.80 mm</option>
-                <option value={0.9}>0.90 mm</option>
-                <option value={1.0}>1.00 mm</option>
-                <option value={1.27}>1.27 mm</option>
-              </select>
-              {(['round', 'octagon', 'square'] as const).map((sh) => (
-                <button
-                  key={sh}
-                  onClick={() => onChangeRouteConfig({ viaShape: sh })}
-                  title={`Tvar prokovu (Via Shape): ${sh}`}
-                  className={`w-5 h-5 rounded flex items-center justify-center border text-[10px] transition-colors ${
-                    routeConfig.viaShape === sh
-                      ? 'bg-emerald-700 border-emerald-400 text-white'
-                      : 'bg-[#252A34] border-[#343B47] text-[#94A3B8] hover:text-white'
-                  }`}
-                >
-                  {sh === 'round' ? '●' : sh === 'octagon' ? '⬡' : '■'}
-                </button>
-              ))}
-            </div>
+              {onToggleBoardGridUnit && (
+                <>
+                  <div className="h-4 w-px bg-[#2E3440]" />
+                  <button
+                    type="button"
+                    onClick={onToggleBoardGridUnit}
+                    title="Přepnout jednotky desky a parametrů tras (mm ↔ mil)"
+                    className="px-2 py-0.5 rounded bg-[#252A34] hover:bg-[#2E7DDF] border border-[#384152] text-sky-300 hover:text-white font-mono-cad text-[11px] font-semibold whitespace-nowrap transition-colors"
+                  >
+                    Jednotky: {project.board.grid.unit === 'mil' ? 'mil (1/1000″)' : 'mm'}
+                  </button>
+                </>
+              )}
 
-            <div className="h-4 w-px bg-[#2E3440]" />
+              <div className="h-4 w-px bg-[#2E3440]" />
 
-            {onOpenNetClasses && (
-              <>
-                <button
-                  onClick={() => onOpenNetClasses(highlightedSignalName)}
-                  title="EAGLE Net Classes, tloušťky jednotlivých tras (např. VBUS_5V = 0.50mm), zákaz 90° úhlů, zamčení vrstvy, prokovy a diferenciální páry (příkaz CLASS)"
-                  className="px-2 py-0.5 rounded bg-[#252A34] hover:bg-[#323A49] border border-[#3B4454] text-sky-300 hover:text-sky-200 font-medium whitespace-nowrap flex items-center gap-1 transition-colors"
-                >
-                  <Settings2 className="w-3 h-3" />
-                  Net Classes (CLASS)
-                </button>
-                <div className="h-4 w-px bg-[#2E3440]" />
-              </>
-            )}
+              <span className="text-[#94A3B8] font-mono-cad whitespace-nowrap">
+                Airwires:{' '}
+                <strong className={airwires.length > 0 ? 'text-amber-400' : 'text-emerald-400'}>
+                  {airwires.length}
+                </strong>
+              </span>
 
-            <span className="text-[#94A3B8] font-mono-cad whitespace-nowrap">
-              Airwires:{' '}
-              <strong className={airwires.length > 0 ? 'text-amber-400' : 'text-emerald-400'}>
-                {airwires.length}
-              </strong>
-            </span>
-
-            {hasGroupSelection && (
-              <>
-                <div className="h-4 w-px bg-[#2E3440]" />
-                <div className="flex items-center gap-2 text-sky-300 font-mono-cad whitespace-nowrap">
-                  <span>
-                    Výběr: {groupedEls.length} souč., {groupedTraces.length} tras
-                  </span>
-                  {groupedTraces.length > 0 && (
-                    <>
+              {hasGroupSelection && (
+                <>
+                  <div className="h-4 w-px bg-[#2E3440]" />
+                  <div className="flex items-center gap-2 text-sky-300 font-mono-cad whitespace-nowrap">
+                    <span>
+                      Výběr: {groupedEls.length} souč., {groupedTraces.length} tras
+                      {groupedExtra.texts.length > 0 ? `, ${groupedExtra.texts.length} textů` : ''}
+                      {groupedExtra.signalPolygons.length + groupedExtra.plainPolygons.length > 0
+                        ? `, ${groupedExtra.signalPolygons.length + groupedExtra.plainPolygons.length} polygonů`
+                        : ''}
+                      {groupedExtra.plainWires.length +
+                        groupedExtra.plainRects.length +
+                        groupedExtra.plainCircles.length +
+                        groupedExtra.vias.length +
+                        groupedExtra.holes.length >
+                      0
+                        ? `, ${
+                            groupedExtra.plainWires.length +
+                            groupedExtra.plainRects.length +
+                            groupedExtra.plainCircles.length +
+                            groupedExtra.vias.length +
+                            groupedExtra.holes.length
+                          } tvarů/via`
+                        : ''}
+                    </span>
+                    {groupedTraces.length > 0 && (
                       <button
                         onClick={() => {
                           groupedTraces.forEach((tr) =>
@@ -3682,122 +4859,338 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
                       >
                         Šířka={traceWidthMm}mm
                       </button>
+                    )}
+                    {(groupedTraces.length > 0 || groupedExtraCount > 0 || (isBoardOnly && groupedEls.length > 0)) && (
                       <button
                         onClick={() => {
-                          onDeleteTracesGroup(groupedTraces);
+                          for (const attrText of groupedExtra.texts.filter((t) => t.kind === 'attribute')) {
+                            deleteBoardTextTarget(attrText);
+                          }
+                          onDeleteTracesGroup(groupedTraces, {
+                            elementNames: isBoardOnly ? groupedEls : undefined,
+                            plainTextIds: groupedExtra.texts
+                              .filter((t): t is { kind: 'plain'; textId: string } => t.kind === 'plain')
+                              .map((t) => t.textId),
+                            signalPolygons: groupedExtra.signalPolygons,
+                            plainWires: groupedExtra.plainWires,
+                            plainRects: groupedExtra.plainRects,
+                            plainCircles: groupedExtra.plainCircles,
+                            plainPolygons: groupedExtra.plainPolygons,
+                            vias: groupedExtra.vias,
+                            holes: groupedExtra.holes,
+                          });
                           setGroupedTraces([]);
+                          setGroupedExtra(EMPTY_GROUPED_BOARD_EXTRA);
+                          if (isBoardOnly) setGroupedEls([]);
                         }}
                         className="text-[11px] text-red-300 hover:text-red-200 underline"
                       >
-                        Ripup
+                        Smazat/Ripup
                       </button>
-                    </>
-                  )}
-                  <button
-                    onClick={() => {
-                      setGroupedEls([]);
-                      setGroupedTraces([]);
-                    }}
-                    className="text-[11px] text-[#94A3B8] hover:text-white underline"
-                  >
-                    Zrušit
-                  </button>
-                </div>
-              </>
-            )}
-          </div>
-
-          <div className="flex items-center gap-1.5 shrink-0">
-            {/* Dimension / Keepout / Restrict Line & Zone Types Button */}
-            <button
-              onClick={() => {
-                setShowDrawLayersPanel((v) => !v);
-                setShowGroundPlanePanel(false);
-                setShowAutorouterPanel(false);
-              }}
-              title="Typy čar a zón pro desku & AutoRouter: 20 Dimension, 41 tRestrict, 42 bRestrict, 43 vRestrict, 39/40 Keepout, 46 Milling, 21 tPlace"
-              className={`inline-flex items-center gap-1 px-2 py-1 rounded text-xs font-medium whitespace-nowrap border transition-colors ${
-                showDrawLayersPanel || activeTool === 'wire' || activeTool === 'rect' || activeTool === 'circle' || (activeTool === 'polygon' && polygonDrawMode === 'zone')
-                  ? 'bg-amber-900/50 border-amber-500/70 text-amber-200 hover:bg-amber-800/60'
-                  : 'bg-[#252A34] border-[#343B47] text-[#C5CCD6] hover:text-white'
-              }`}
-            >
-              <Ban className="w-3.5 h-3.5 text-rose-400" />
-              <span>Dimension / Keepout</span>
-              {keepoutZoneCount > 0 && (
-                <span className="px-1 rounded bg-rose-500/30 text-[10px] font-mono-cad text-rose-100">
-                  {keepoutZoneCount}
-                </span>
+                    )}
+                    <button
+                      onClick={() => {
+                        setGroupedEls([]);
+                        setGroupedTraces([]);
+                        setGroupedExtra(EMPTY_GROUPED_BOARD_EXTRA);
+                      }}
+                      className="text-[11px] text-[#94A3B8] hover:text-white underline"
+                    >
+                      Zrušit
+                    </button>
+                  </div>
+                </>
               )}
-            </button>
-
-            {/* Ground Plane / Polygon Pour Button */}
-            <button
-              onClick={() => {
-                setShowGroundPlanePanel((v) => !v);
-                setShowDrawLayersPanel(false);
-                setShowAutorouterPanel(false);
-              }}
-              title="Nastavení Ground Plane / Polygon Copper Pour (GND, Isolate, Thermals, Hatch/Solid)"
-              className={`inline-flex items-center gap-1 px-2 py-1 rounded text-xs font-medium whitespace-nowrap border transition-colors ${
-                showGroundPlanePanel || (activeTool === 'polygon' && polygonDrawMode === 'copper') || existingPours.length > 0
-                  ? 'bg-sky-900/50 border-sky-500/60 text-sky-200 hover:bg-sky-800/60'
-                  : 'bg-[#252A34] border-[#343B47] text-[#C5CCD6] hover:text-white'
-              }`}
-            >
-              <Shield className="w-3.5 h-3.5 text-sky-400" />
-              <span>GND Plane</span>
-              {existingPours.length > 0 && (
-                <span className="px-1 rounded bg-sky-500/30 text-[10px] font-mono-cad text-sky-100">
-                  {existingPours.length}
-                </span>
-              )}
-            </button>
-
-            {/* AutoRoute Split Button (Open Smart AutoRouter Modal + Quick Setup Strip) */}
-            <div className="inline-flex items-center rounded overflow-hidden border border-emerald-600/50">
-              <button
-                onClick={onOpenAutorouterModal}
-                title="Otevřít EAGLE Smart AutoRouter (PathFinder Rip-Up & Reroute + Varianty)"
-                className="inline-flex items-center gap-1 px-2 py-1 bg-[#252A34] hover:bg-emerald-800/80 text-emerald-300 hover:text-white text-xs font-medium whitespace-nowrap transition-colors"
-              >
-                <Cpu className="w-3.5 h-3.5" />
-                <span>AutoRoute</span>
-              </button>
-              <button
-                onClick={() => {
-                  setShowAutorouterPanel((v) => !v);
-                  setShowGroundPlanePanel(false);
-                }}
-                title="Rychlé nastavení AutoRouteru (Vrstvy Top/Bottom, Grid, Effort, Via Cost)"
-                className={`px-1.5 py-1 border-l border-emerald-600/40 text-xs transition-colors ${
-                  showAutorouterPanel
-                    ? 'bg-emerald-700 text-white'
-                    : 'bg-[#1E222A] text-emerald-300 hover:bg-emerald-800/70 hover:text-white'
-                }`}
-              >
-                <Settings2 className="w-3.5 h-3.5" />
-              </button>
             </div>
 
-            <button
-              onClick={onRipupAll}
-              title="Odstranit všechny routované spoje (RIPUP ;)"
-              className="px-2 py-1 bg-[#252A34] hover:bg-red-900/70 text-[#C5CCD6] hover:text-red-200 rounded text-xs whitespace-nowrap transition-colors"
-            >
-              Ripup ;
-            </button>
-            <button
-              onClick={() => setRealisticPreview((v) => !v)}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-medium whitespace-nowrap transition-colors ${
-                realisticPreview
-                  ? 'bg-emerald-700 text-white'
-                  : 'bg-[#252A34] text-[#C5CCD6] hover:bg-[#313846]'
-              }`}
-            >
-              <Sparkles className="w-3.5 h-3.5" />
-              {realisticPreview ? 'CAD pohled' : 'Náhled DPS'}
-            </button>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {/* Dimension / Keepout / Restrict Line & Zone Types Button */}
+              <button
+                onClick={() => {
+                  setShowDrawLayersPanel((v) => !v);
+                  setShowGroundPlanePanel(false);
+                  setShowAutorouterPanel(false);
+                }}
+                title="Typy čar a zón pro desku & AutoRouter: 20 Dimension, 41 tRestrict, 42 bRestrict, 43 vRestrict, 39/40 Keepout, 46 Milling, 21 tPlace"
+                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs font-medium whitespace-nowrap border transition-colors ${
+                  showDrawLayersPanel || activeTool === 'wire' || activeTool === 'rect' || activeTool === 'circle' || (activeTool === 'polygon' && polygonDrawMode === 'zone')
+                    ? 'bg-amber-900/50 border-amber-500/70 text-amber-200 hover:bg-amber-800/60'
+                    : 'bg-[#252A34] border-[#343B47] text-[#C5CCD6] hover:text-white'
+                }`}
+              >
+                <Ban className="w-3.5 h-3.5 text-rose-400" />
+                <span>Dimension / Keepout</span>
+                {keepoutZoneCount > 0 && (
+                  <span className="px-1 rounded bg-rose-500/30 text-[10px] font-mono-cad text-rose-100">
+                    {keepoutZoneCount}
+                  </span>
+                )}
+              </button>
+
+              {/* Ground Plane / Polygon Pour Button */}
+              <button
+                onClick={() => {
+                  setShowGroundPlanePanel((v) => !v);
+                  setShowDrawLayersPanel(false);
+                  setShowAutorouterPanel(false);
+                }}
+                title="Nastavení Ground Plane / Polygon Copper Pour (GND, Isolate, Thermals, Hatch/Solid)"
+                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs font-medium whitespace-nowrap border transition-colors ${
+                  showGroundPlanePanel || (activeTool === 'polygon' && polygonDrawMode === 'copper') || existingPours.length > 0
+                    ? 'bg-sky-900/50 border-sky-500/60 text-sky-200 hover:bg-sky-800/60'
+                    : 'bg-[#252A34] border-[#343B47] text-[#C5CCD6] hover:text-white'
+                }`}
+              >
+                <Shield className="w-3.5 h-3.5 text-sky-400" />
+                <span>GND Plane</span>
+                {existingPours.length > 0 && (
+                  <span className="px-1 rounded bg-sky-500/30 text-[10px] font-mono-cad text-sky-100">
+                    {existingPours.length}
+                  </span>
+                )}
+              </button>
+
+              {/* AutoRoute Split Button (Open Smart AutoRouter Modal + Quick Setup Strip) */}
+              <div className="inline-flex items-center rounded overflow-hidden border border-emerald-600/50">
+                <button
+                  onClick={onOpenAutorouterModal}
+                  title="Otevřít EAGLE Smart AutoRouter (PathFinder Rip-Up & Reroute + Varianty)"
+                  className="inline-flex items-center gap-1 px-2 py-0.5 bg-[#252A34] hover:bg-emerald-800/80 text-emerald-300 hover:text-white text-xs font-medium whitespace-nowrap transition-colors"
+                >
+                  <Cpu className="w-3.5 h-3.5" />
+                  <span>AutoRoute</span>
+                </button>
+                <button
+                  onClick={() => {
+                    setShowAutorouterPanel((v) => !v);
+                    setShowGroundPlanePanel(false);
+                  }}
+                  title="Rychlé nastavení AutoRouteru (Vrstvy Top/Bottom, Grid, Effort, Via Cost)"
+                  className={`px-1.5 py-0.5 border-l border-emerald-600/40 text-xs transition-colors ${
+                    showAutorouterPanel
+                      ? 'bg-emerald-700 text-white'
+                      : 'bg-[#1E222A] text-emerald-300 hover:bg-emerald-800/70 hover:text-white'
+                  }`}
+                >
+                  <Settings2 className="w-3.5 h-3.5" />
+                </button>
+              </div>
+
+              <button
+                onClick={onRipupAll}
+                title="Odstranit všechny routované spoje (RIPUP ;)"
+                className="px-2 py-0.5 bg-[#252A34] hover:bg-red-900/70 text-[#C5CCD6] hover:text-red-200 rounded text-xs whitespace-nowrap transition-colors"
+              >
+                Ripup ;
+              </button>
+              <button
+                onClick={() => setRealisticPreview((v) => !v)}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded text-xs font-medium whitespace-nowrap transition-colors ${
+                  realisticPreview
+                    ? 'bg-emerald-700 text-white'
+                    : 'bg-[#252A34] text-[#C5CCD6] hover:bg-[#313846]'
+                }`}
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                {realisticPreview ? 'CAD pohled' : 'Náhled DPS'}
+              </button>
+            </div>
+          </div>
+
+          {/* ROW 2: Width + Clear + Via Drill/Dia/Shape + Routing Grid (0.05..0.50mm) + USB-C Fine-Pitch Preset + Net Classes */}
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-[#262B36]">
+            <div className="flex flex-wrap items-center gap-2">
+              {/* EAGLE Trace Width (Preset + Custom Input in mm or mil) */}
+              <div className="flex items-center gap-1" title="Šířka měděné trasy (Width) pro ruční routování i AutoRouter">
+                <span className="text-[#8B95A5] whitespace-nowrap">Width:</span>
+                <select
+                  value={
+                    TRACE_WIDTH_PRESETS.some((p) => Math.abs(p.mm - traceWidthMm) < 0.002)
+                      ? TRACE_WIDTH_PRESETS.find((p) => Math.abs(p.mm - traceWidthMm) < 0.002)!.mm
+                      : 'custom'
+                  }
+                  onChange={(e) => {
+                    if (e.target.value === 'custom') return;
+                    const val = parseFloat(e.target.value);
+                    onChangeTraceWidth(val);
+                    onChangeRouteConfig({ traceWidthMm: val });
+                  }}
+                  className="bg-[#14171D] border border-[#343B47] rounded px-1.5 py-0.5 text-[#E6E9EF] font-mono-cad text-[11px] focus:outline-none focus:border-[#2E7DDF]"
+                >
+                  {TRACE_WIDTH_PRESETS.map((p) => (
+                    <option key={p.mm} value={p.mm}>
+                      {p.label}
+                    </option>
+                  ))}
+                  {!TRACE_WIDTH_PRESETS.some((p) => Math.abs(p.mm - traceWidthMm) < 0.002) && (
+                    <option value="custom">
+                      Vlastní ({traceWidthMm} mm / {Number((traceWidthMm / 0.0254).toFixed(1))} mil)
+                    </option>
+                  )}
+                </select>
+                <input
+                  type="number"
+                  step={project.board.grid.unit === 'mil' ? '0.5' : '0.01'}
+                  min={project.board.grid.unit === 'mil' ? '3' : '0.08'}
+                  max={project.board.grid.unit === 'mil' ? '200' : '5.0'}
+                  value={
+                    project.board.grid.unit === 'mil'
+                      ? Number((traceWidthMm / 0.0254).toFixed(2))
+                      : Number(traceWidthMm.toFixed(4))
+                  }
+                  onChange={(e) => {
+                    const raw = parseFloat(e.target.value);
+                    if (!Number.isFinite(raw)) return;
+                    const val = project.board.grid.unit === 'mil' ? Number((raw * 0.0254).toFixed(4)) : raw;
+                    if (val >= 0.05 && val <= 10) {
+                      onChangeTraceWidth(val);
+                      onChangeRouteConfig({ traceWidthMm: val });
+                    }
+                  }}
+                  title={`Vlastní šířka trasy v ${project.board.grid.unit === 'mil' ? 'mil' : 'mm'}`}
+                  className="w-14 bg-[#14171D] border border-[#343B47] rounded px-1.5 py-0.5 text-[#E6E9EF] font-mono-cad text-[11px] focus:outline-none focus:border-[#2E7DDF]"
+                />
+                <span className="text-[10px] font-mono-cad text-[#8B95A5]">
+                  {project.board.grid.unit === 'mil' ? 'mil' : 'mm'}
+                </span>
+              </div>
+
+              {/* Clearance */}
+              <div className="flex items-center gap-1" title="Izolační odstup tras (Clearance) pro AutoRouter a DRC">
+                <span className="text-[#8B95A5] whitespace-nowrap">Clear:</span>
+                <select
+                  value={routeConfig.clearanceMm}
+                  onChange={(e) => onChangeRouteConfig({ clearanceMm: parseFloat(e.target.value) })}
+                  className="bg-[#14171D] border border-[#343B47] rounded px-1.5 py-0.5 text-[#E6E9EF] font-mono-cad text-[11px] focus:outline-none focus:border-[#2E7DDF]"
+                >
+                  <option value={0.08}>0.08 mm (3.15 mil — HDI)</option>
+                  <option value={0.1}>0.10 mm (4 mil — USB-C)</option>
+                  <option value={0.127}>0.127 mm (5 mil)</option>
+                  <option value={0.15}>0.15 mm (6 mil)</option>
+                  <option value={0.2}>0.20 mm (8 mil)</option>
+                  <option value={0.254}>0.254 mm (10 mil)</option>
+                  <option value={0.3}>0.30 mm (12 mil)</option>
+                  <option value={0.4}>0.40 mm (16 mil)</option>
+                  <option value={0.5}>0.50 mm (20 mil)</option>
+                </select>
+              </div>
+
+              <div className="h-4 w-px bg-[#2E3440]" />
+
+              {/* Via Drill, Diameter & Shape */}
+              <div className="flex items-center gap-1" title="Parametry prokovu (Via Drill / Diameter / Shape)">
+                <span className="text-[#8B95A5] whitespace-nowrap">Via:</span>
+                <select
+                  value={routeConfig.viaDrillMm}
+                  onChange={(e) => {
+                    const drill = parseFloat(e.target.value);
+                    const minDia = Number(Math.max(drill * 1.8, drill + 0.2).toFixed(2));
+                    onChangeRouteConfig({
+                      viaDrillMm: drill,
+                      viaDiameterMm: Math.max(routeConfig.viaDiameterMm, minDia),
+                    });
+                  }}
+                  title="Vrtání prokovu (Via Drill)"
+                  className="bg-[#14171D] border border-[#343B47] rounded px-1 py-0.5 text-[#E6E9EF] font-mono-cad text-[11px] focus:outline-none focus:border-[#2E7DDF]"
+                >
+                  <option value={0.15}>⌀0.15 (6 mil)</option>
+                  <option value={0.2}>⌀0.20 (8 mil)</option>
+                  <option value={0.25}>⌀0.25 (10 mil)</option>
+                  <option value={0.3}>⌀0.30 (12 mil)</option>
+                  <option value={0.35}>⌀0.35 (14 mil)</option>
+                  <option value={0.4}>⌀0.40 (16 mil)</option>
+                  <option value={0.5}>⌀0.50 (20 mil)</option>
+                  <option value={0.6}>⌀0.60</option>
+                  <option value={0.8}>⌀0.80</option>
+                </select>
+                <span className="text-[#64748B]">/</span>
+                <select
+                  value={routeConfig.viaDiameterMm}
+                  onChange={(e) => onChangeRouteConfig({ viaDiameterMm: parseFloat(e.target.value) })}
+                  title="Vnější průměr prokovu (Via Diameter)"
+                  className="bg-[#14171D] border border-[#343B47] rounded px-1 py-0.5 text-[#E6E9EF] font-mono-cad text-[11px] focus:outline-none focus:border-[#2E7DDF]"
+                >
+                  <option value={0.35}>0.35 mm (14 mil)</option>
+                  <option value={0.45}>0.45 mm (18 mil)</option>
+                  <option value={0.55}>0.55 mm (22 mil)</option>
+                  <option value={0.65}>0.65 mm (26 mil)</option>
+                  <option value={0.7}>0.70 mm (28 mil)</option>
+                  <option value={0.8}>0.80 mm (31 mil)</option>
+                  <option value={0.9}>0.90 mm (35 mil)</option>
+                  <option value={1.0}>1.00 mm (39 mil)</option>
+                  <option value={1.27}>1.27 mm (50 mil)</option>
+                </select>
+                {(['round', 'octagon', 'square'] as const).map((sh) => (
+                  <button
+                    key={sh}
+                    onClick={() => onChangeRouteConfig({ viaShape: sh })}
+                    title={`Tvar prokovu (Via Shape): ${sh}`}
+                    className={`w-5 h-5 rounded flex items-center justify-center border text-[10px] transition-colors ${
+                      routeConfig.viaShape === sh
+                        ? 'bg-emerald-700 border-emerald-400 text-white'
+                        : 'bg-[#252A34] border-[#343B47] text-[#94A3B8] hover:text-white'
+                    }`}
+                  >
+                    {sh === 'round' ? '●' : sh === 'octagon' ? '⬡' : '■'}
+                  </button>
+                ))}
+              </div>
+
+              <div className="h-4 w-px bg-[#2E3440]" />
+
+              {/* Quick Routing Grid Selector (0.05 mm / 2 mil .. 0.50 mm) */}
+              <div className="flex items-center gap-1" title="Routovací mřížka AutoRouteru (lze nastavit jemněji než 0.20 mm až na 0.05 mm / 2 mil)">
+                <span className="text-[#8B95A5] whitespace-nowrap">Route Grid:</span>
+                <select
+                  value={routeConfig.routingGridMm}
+                  onChange={(e) => onChangeRouteConfig({ routingGridMm: parseFloat(e.target.value) })}
+                  className="bg-[#14171D] border border-[#343B47] rounded px-1.5 py-0.5 text-cyan-300 font-mono-cad text-[11px] focus:outline-none focus:border-[#2E7DDF]"
+                >
+                  <option value={0.05}>0.05 mm (2 mil)</option>
+                  <option value={0.0635}>0.0635 mm (2.5 mil)</option>
+                  <option value={0.08}>0.08 mm (3.15 mil)</option>
+                  <option value={0.1}>0.10 mm (4 mil — USB-C)</option>
+                  <option value={0.127}>0.127 mm (5 mil)</option>
+                  <option value={0.15}>0.15 mm (6 mil)</option>
+                  <option value={0.2}>0.20 mm (8 mil)</option>
+                  <option value={0.25}>0.25 mm (9.8 mil)</option>
+                  <option value={0.254}>0.254 mm (10 mil)</option>
+                  <option value={0.35}>0.35 mm (Standard)</option>
+                  <option value={0.5}>0.50 mm (20 mil)</option>
+                </select>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onChangeTraceWidth(0.127);
+                    onChangeRouteConfig({
+                      routingGridMm: 0.1,
+                      clearanceMm: 0.1,
+                      traceWidthMm: 0.127,
+                      viaDrillMm: 0.2,
+                      viaDiameterMm: 0.45,
+                      effort: 'high',
+                    });
+                  }}
+                  title="Jedním kliknutím nastavit parametry pro 16-pin USB-C / Fine-Pitch SMD (0.50 mm rozteč plošek): Grid 0.10 mm (4 mil), Clear 0.10 mm (4 mil), Width 0.127 mm (5 mil), Via 0.20/0.45 mm"
+                  className="px-2 py-0.5 rounded bg-cyan-900/50 hover:bg-cyan-800/75 border border-cyan-500/50 text-cyan-200 font-mono-cad text-[10px] font-semibold whitespace-nowrap transition-colors"
+                >
+                  USB-C 0.5mm
+                </button>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              {onOpenNetClasses && (
+                <button
+                  onClick={() => onOpenNetClasses(highlightedSignalName)}
+                  title="EAGLE Net Classes, tloušťky jednotlivých tras (např. VBUS_5V = 0.50mm), zákaz 90° úhlů, zamčení vrstvy, prokovy a diferenciální páry (příkaz CLASS)"
+                  className="px-2 py-0.5 rounded bg-[#252A34] hover:bg-[#323A49] border border-[#3B4454] text-sky-300 hover:text-sky-200 font-medium whitespace-nowrap flex items-center gap-1 transition-colors"
+                >
+                  <Settings2 className="w-3 h-3" />
+                  Net Classes (CLASS)
+                </button>
+              )}
+            </div>
           </div>
         </div>
 
@@ -4213,14 +5606,22 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
                 </select>
               </div>
 
-              <div className="flex items-center gap-1" title="Krok routovací mřížky A* algoritmu">
+              <div className="flex items-center gap-1" title="Krok routovací mřížky A* algoritmu (lze nastavit jemněji než 0.20 mm až na 0.05 mm / 2 mil)">
                 <span className="text-[#8B95A5]">Routing Grid:</span>
                 <select
                   value={routeConfig.routingGridMm}
                   onChange={(e) => onChangeRouteConfig({ routingGridMm: parseFloat(e.target.value) })}
                   className="bg-[#12151B] border border-[#343B47] rounded px-1.5 py-0.5 text-white font-mono-cad text-[11px]"
                 >
+                  <option value={0.05}>0.05 mm (2 mil — HDI)</option>
+                  <option value={0.0635}>0.0635 mm (2.5 mil)</option>
+                  <option value={0.08}>0.08 mm (3.15 mil)</option>
+                  <option value={0.1}>0.10 mm (4 mil — USB-C)</option>
+                  <option value={0.127}>0.127 mm (5 mil)</option>
+                  <option value={0.15}>0.15 mm (6 mil)</option>
+                  <option value={0.2}>0.20 mm (8 mil)</option>
                   <option value={0.25}>0.25 mm (Jemný)</option>
+                  <option value={0.254}>0.254 mm (10 mil)</option>
                   <option value={0.3175}>0.3175 mm (12.5 mil)</option>
                   <option value={0.35}>0.35 mm (Standard)</option>
                   <option value={0.5}>0.50 mm (20 mil)</option>
@@ -4252,11 +5653,45 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
                   <option value="low">Nízká (2 var)</option>
                   <option value="medium">Střední (4 var)</option>
                   <option value="high">Vysoká (6 var)</option>
+                  <option value="ultra">Ultra (12 var)</option>
+                </select>
+              </div>
+              <div className="flex items-center gap-1" title="Styl geometrie měděných tras AutoRouteru">
+                <span className="text-[#8B95A5]">Styl tras:</span>
+                <select
+                  value={routeConfig.traceStyle || 'standard'}
+                  onChange={(e) =>
+                    onChangeRouteConfig({
+                      traceStyle: e.target.value as EagleRouteConfig['traceStyle'],
+                    })
+                  }
+                  className={`bg-[#12151B] border rounded px-1.5 py-0.5 font-mono-cad text-[11px] ${
+                    routeConfig.traceStyle === 'hand_drawn'
+                      ? 'border-amber-500/70 text-amber-300'
+                      : 'border-[#343B47] text-white'
+                  }`}
+                >
+                  <option value="standard">Standard (45°/90°)</option>
+                  <option value="rounded">Zaoblené oblouky</option>
+                  <option value="hand_drawn">Hand-Drawn (Ručně kreslené)</option>
                 </select>
               </div>
             </div>
 
             <div className="flex items-center gap-2">
+              {onConvertBoardToHandDrawn && (
+                <button
+                  onClick={() =>
+                    onConvertBoardToHandDrawn(
+                      routeConfig.traceStyle === 'rounded' ? 'rounded' : 'hand_drawn'
+                    )
+                  }
+                  title="Okamžitě převést stávající měděné trasy na desce do zaobleného Hand-Drawn vzhledu (s kontrolou rozestupů)"
+                  className="px-2.5 py-1 bg-amber-950/60 hover:bg-amber-800/70 text-amber-200 hover:text-white border border-amber-500/50 rounded font-medium text-xs whitespace-nowrap transition-colors"
+                >
+                  Zaoblit stávající (Hand-Drawn)
+                </button>
+              )}
               <button
                 onClick={onOpenAutorouterModal}
                 className="px-3 py-1 bg-emerald-600 hover:bg-emerald-500 text-white rounded font-medium text-xs whitespace-nowrap transition-colors shadow"
@@ -4383,11 +5818,39 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
             containerHeight={containerRef.current?.clientHeight ?? 0}
           />
 
+          {isBoardOnly && activeTool === 'add' && pendingAddPart && (
+            <div className="absolute top-3 left-1/2 -translate-x-1/2 bg-[#1E2229]/95 border border-amber-400 px-4 py-1.5 rounded text-xs text-white flex items-center gap-3 shadow-lg">
+              <span>
+                ADD NA DESKU <strong className="font-mono-cad text-amber-300">{pendingAddPart.deviceset.name}</strong>{' '}
+                ({pendingAddPart.deviceset.packageName}) · Úhel {pendingAddRot}° · Klik = vložit · Pravý klik = otočit 90° · Esc = konec
+              </span>
+            </div>
+          )}
+
+          {isBoardOnly && activeTool === 'signal' && (
+            <div className="absolute top-3 left-1/2 -translate-x-1/2 bg-[#1E2229]/95 border border-amber-400 px-4 py-1.5 rounded text-xs text-white flex items-center gap-3 shadow-lg">
+              <span>
+                {signalStartPad ? (
+                  <>
+                    SIGNAL z <strong className="font-mono-cad text-amber-300">{signalStartPad.element}.{signalStartPad.pad}</strong> — klikněte na cílový pad (Pravý klik / Esc = zrušit)
+                  </>
+                ) : (
+                  'SIGNAL (Airwire) — klikněte na první pad a poté na druhý pad pro elektrické propojení na desce'
+                )}
+              </span>
+            </div>
+          )}
+
           {activeTool === 'route' && routeStart && (
-            <div className="absolute top-3 left-1/2 -translate-x-1/2 bg-[#1E2229]/95 border border-[#2E7DDF] px-4 py-1.5 rounded text-xs text-white flex items-center gap-3 shadow-lg">
+            <div className={`absolute top-3 left-1/2 -translate-x-1/2 bg-[#1E2229]/95 border ${bendStyle === 6 ? 'border-amber-400' : 'border-[#2E7DDF]'} px-4 py-1.5 rounded text-xs text-white flex items-center gap-3 shadow-lg`}>
               <span>
                 ROUTE <strong className="font-mono-cad text-amber-300">{routeStart.signal}</strong> · Vrstva{' '}
-                {getCopperLayerName(routingLayer)} · Šířka {traceWidthMm} mm · Bend {bendStyle} (Pravý klik = ohyb · Mezerník = Via + přepnout vrstvu · Esc = konec)
+                {getCopperLayerName(routingLayer)} · Šířka {traceWidthMm} mm ·{' '}
+                {bendStyle === 6
+                  ? 'Hand-Drawn (klik = plynulý oblouk · podržet & táhnout = kreslení volnou rukou · Pravý klik = styl · Mezerník = Via · Esc = konec)'
+                  : bendStyle === 5
+                    ? 'Zaoblený oblouk (Pravý klik = styl · Mezerník = Via · Esc = konec)'
+                    : `Bend ${bendStyle} (Pravý klik = ohyb · Mezerník = Via + přepnout vrstvu · Esc = konec)`}
               </span>
             </div>
           )}
@@ -4425,7 +5888,11 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
               className="absolute z-40 w-56 bg-[#1E222A] border border-[#3B4454] rounded shadow-2xl py-1 text-xs text-[#E6E9EF]"
             >
               <div className="px-3 py-1 text-[10px] font-mono-cad text-[#8B95A5] border-b border-[#2E3440]">
-                {contextMenu.plainTextId
+                {contextMenu.boardText
+                  ? contextMenu.boardText.kind === 'plain'
+                    ? 'Text na desce (Rich Text)'
+                    : `Popisek součástky (${contextMenu.boardTextLabel || contextMenu.elementName})`
+                  : contextMenu.plainTextId
                   ? 'Text na desce (Rich Text)'
                   : contextMenu.trace && !contextMenu.elementName
                   ? `Trasa ${contextMenu.trace.signal} (${getCopperLayerName(contextMenu.trace.layer)})`
@@ -4433,9 +5900,9 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
                   ? `Objekt (${resolvePlainLayerStyle(contextMenu.plainShape.layer).label})`
                   : `Pouzdro ${contextMenu.elementName}${contextMenu.isLocked ? ' (Zamčeno)' : ''}`}
               </div>
-              {contextMenu.plainTextId && (
+              {(contextMenu.boardText || contextMenu.plainTextId) && (
                 <>
-                  {onEditBoardPlainText && (
+                  {contextMenu.plainTextId && onEditBoardPlainText && (
                     <button
                       onClick={() => {
                         const tid = contextMenu.plainTextId!;
@@ -4450,30 +5917,32 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
                   {onRotateBoardText && (
                     <button
                       onClick={() => {
-                        const tid = contextMenu.plainTextId!;
+                        const target: SelectedBoardText =
+                          contextMenu.boardText || { kind: 'plain', textId: contextMenu.plainTextId! };
                         setContextMenu(null);
-                        onRotateBoardText({ kind: 'plain', textId: tid });
+                        onRotateBoardText(target);
                       }}
                       className="w-full px-3 py-1.5 text-left hover:bg-[#2E7DDF] hover:text-white"
                     >
-                      Otočit o 90°
+                      Otočit text o 90°
                     </button>
                   )}
-                  {onDeleteBoardPlainText && (
-                    <>
-                      <div className="h-px bg-[#2E3440] my-1" />
-                      <button
-                        onClick={() => {
-                          const tid = contextMenu.plainTextId!;
-                          setContextMenu(null);
-                          onDeleteBoardPlainText(tid);
-                        }}
-                        className="w-full px-3 py-1.5 text-left hover:bg-red-700 text-red-300 hover:text-white"
-                      >
-                        Smazat text
-                      </button>
-                    </>
-                  )}
+                  <div className="h-px bg-[#2E3440] my-1" />
+                  <button
+                    onClick={() => {
+                      const target: SelectedBoardText =
+                        contextMenu.boardText || { kind: 'plain', textId: contextMenu.plainTextId! };
+                      setContextMenu(null);
+                      deleteBoardTextTarget(target);
+                      setSelectedBoardText(null);
+                    }}
+                    className="w-full px-3 py-1.5 text-left hover:bg-red-700 text-red-300 hover:text-white"
+                  >
+                    {contextMenu.boardText?.kind === 'attribute'
+                      ? `Smazat popisek (${contextMenu.boardTextLabel || '>NAME'})`
+                      : 'Smazat text (DELETE)'}
+                  </button>
+                  {contextMenu.elementName && <div className="h-px bg-[#2E3440] my-1" />}
                 </>
               )}
               {contextMenu.plainShape && (
@@ -4694,6 +6163,19 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
                       Změnit hodnotu (VALUE)...
                     </button>
                   )}
+                  {onOpenPartAttachments && (
+                    <button
+                      onClick={() => {
+                        const el = contextMenu.elementName!;
+                        setContextMenu(null);
+                        onSelectElement(el);
+                        onOpenPartAttachments(el);
+                      }}
+                      className="w-full px-3 py-1.5 text-left text-cyan-300 hover:bg-[#2E7DDF] hover:text-white"
+                    >
+                      Soubory součástky (.bin / .jed / .pld)...
+                    </button>
+                  )}
                   <div className="h-px bg-[#2E3440] my-1" />
                   <button
                     disabled={contextMenu.isLocked}
@@ -4752,6 +6234,21 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
                   >
                     {contextMenu.isLocked ? 'Unlock (Odemknout)' : 'Lock (Zamknout pozici)'}
                   </button>
+                  {isBoardOnly && onDeleteBoardElement && (
+                    <>
+                      <div className="h-px bg-[#2E3440] my-1" />
+                      <button
+                        onClick={() => {
+                          const el = contextMenu.elementName!;
+                          setContextMenu(null);
+                          onDeleteBoardElement(el);
+                        }}
+                        className="w-full px-3 py-1.5 text-left hover:bg-red-700 text-red-300 hover:text-white"
+                      >
+                        Smazat součástku z desky (DELETE)
+                      </button>
+                    </>
+                  )}
                 </>
               )}
             </div>

@@ -326,14 +326,29 @@ export const CamExportModal: React.FC<CamExportModalProps> = ({
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
               <button
-                onClick={() =>
-                  downloadText(`${slug}.sch`, serializeSchematicToXml(project, libraries), 'application/xml')
+                disabled={project.hasSchematic === false}
+                onClick={() => {
+                  if (project.hasSchematic === false) return;
+                  downloadText(`${slug}.sch`, serializeSchematicToXml(project, libraries), 'application/xml');
+                }}
+                title={
+                  project.hasSchematic === false
+                    ? 'Tento projekt je samostatná deska bez schématu (.brd)'
+                    : `Stáhnout schéma ${slug}.sch`
                 }
-                className="flex items-center justify-between px-3 py-2.5 bg-[#16191F] hover:bg-[#262C36] border border-[#2E3440] rounded text-left"
+                className={`flex items-center justify-between px-3 py-2.5 border rounded text-left ${
+                  project.hasSchematic === false
+                    ? 'bg-[#12151B] border-[#252B36] opacity-50 cursor-not-allowed'
+                    : 'bg-[#16191F] hover:bg-[#262C36] border-[#2E3440]'
+                }`}
               >
                 <div>
-                  <div className="font-mono-cad text-white font-medium">{slug}.sch</div>
-                  <div className="text-[11px] text-[#8B95A5]">Schéma XML</div>
+                  <div className="font-mono-cad text-white font-medium">
+                    {project.hasSchematic === false ? 'Bez schématu' : `${slug}.sch`}
+                  </div>
+                  <div className="text-[11px] text-[#8B95A5]">
+                    {project.hasSchematic === false ? 'Samostatná deska (.brd)' : 'Schéma XML'}
+                  </div>
                 </div>
                 <Download className="w-4 h-4 text-[#58A6FF]" />
               </button>
@@ -410,7 +425,11 @@ export const CamExportModal: React.FC<CamExportModalProps> = ({
           <div className="flex items-center justify-between pt-2 border-t border-[#2E3440]">
             <div className="flex items-center gap-2 text-[#9AA5B4]">
               <Table2 className="w-4 h-4 text-amber-400" />
-              <span>Obecná rozpiska (BOM) — {project.schematic.parts.length} součástek</span>
+              <span>
+                Obecná rozpiska (BOM) —{' '}
+                {project.hasSchematic === false ? project.board.elements.length : project.schematic.parts.length}{' '}
+                součástek
+              </span>
             </div>
             <button
               onClick={() => downloadText(`${slug}_BOM.csv`, generateBomCsv(project), 'text/csv;charset=utf-8')}
