@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { resolveDeviceVariant } from '../engine/deviceVariants';
 import {
   AlertTriangle,
   Ban,
@@ -187,7 +188,7 @@ interface BoardCanvasProps {
   onToggleIsolateMode?: () => void;
   onToggleIsolatedSignal?: (signalName: string, mode?: 'toggle' | 'only' | 'remove') => void;
   onClearIsolatedSignals?: () => void;
-  pendingAddPart?: { library: EagleLibrary; deviceset: EagleDeviceSet } | null;
+  pendingAddPart?: { library: EagleLibrary; deviceset: EagleDeviceSet; deviceName?: string } | null;
   onOpenAddDialog?: () => void;
   onPlaceBoardElement?: (x: number, y: number, rot: number) => void;
   onCancelPendingPart?: () => void;
@@ -2485,7 +2486,7 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
 
     // 11c. Live Board-Only ADD Footprint Ghost Preview
     if (isBoardOnly && activeTool === 'add' && pendingAddPart) {
-      const pkgName = pendingAddPart.deviceset.packageName || pendingAddPart.deviceset.variants?.[0]?.packageName || '';
+      const pkgName = resolveDeviceVariant(pendingAddPart.deviceset, pendingAddPart.deviceName).packageName;
       const ghostPkg = pkgName
         ? pendingAddPart.library.packages[pkgName] || findPackage(libraries, pendingAddPart.library.name, pkgName)
         : null;
@@ -5822,7 +5823,7 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
             <div className="absolute top-3 left-1/2 -translate-x-1/2 bg-[#1E2229]/95 border border-amber-400 px-4 py-1.5 rounded text-xs text-white flex items-center gap-3 shadow-lg">
               <span>
                 ADD NA DESKU <strong className="font-mono-cad text-amber-300">{pendingAddPart.deviceset.name}</strong>{' '}
-                ({pendingAddPart.deviceset.packageName}) · Úhel {pendingAddRot}° · Klik = vložit · Pravý klik = otočit 90° · Esc = konec
+                ({resolveDeviceVariant(pendingAddPart.deviceset, pendingAddPart.deviceName).packageName}) · Úhel {pendingAddRot}° · Klik = vložit · Pravý klik = otočit 90° · Esc = konec
               </span>
             </div>
           )}

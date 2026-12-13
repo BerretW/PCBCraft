@@ -16,7 +16,7 @@ import {
 } from 'lucide-react';
 import type { EaglePart, EaglePartAttachment, PartAttachmentKind } from '../types/eagle';
 
-export const MAX_INLINE_ATTACHMENT_BYTES = 48 * 1024; // 48 KB inline XML / Firestore safe cap
+export const MAX_INLINE_ATTACHMENT_BYTES = 48 * 1024;
 
 export function detectAttachmentKind(fileName: string): PartAttachmentKind {
   const lower = fileName.toLowerCase();

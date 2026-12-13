@@ -1,0 +1,91 @@
+services:
+  initialize-secrets:
+    image: alpine:3.22
+    command:
+      - /bin/sh
+      - -ec
+      - |
+        umask 077
+        for secret in db_password app_session_secret; do
+          if [ "$$secret" = db_password ]; then target="/db_secrets/$$secret"; else target="/app_secrets/$$secret"; fi
+          if [ ! -s "$$target" ]; then
+            head -c 48 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$$target"
+          fi
+          chmod 0444 "$$target"
+        done
+    volumes:
+      - db_secrets:/db_secrets
+      - app_secrets:/app_secrets
+    restart: "no"
+
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: ${DB_NAME:-pcbcraft}
+      POSTGRES_USER: ${DB_USER:-pcbcraft}
+      POSTGRES_PASSWORD_FILE: /run/db-secrets/db_password
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - db_secrets:/run/db-secrets:ro
+    networks:
+      - database
+    depends_on:
+      initialize-secrets:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    environment:
+      NODE_ENV: production
+      PORT: 3004
+      APP_DOMAIN: ${APP_DOMAIN:-elektron.tirorin.cz}
+      APP_URL: https://${APP_DOMAIN:-elektron.tirorin.cz}
+      APP_SESSION_SECRET_FILE: /run/app-secrets/app_session_secret
+      DB_HOST: db
+      DB_PORT: 5432
+      DB_NAME: ${DB_NAME:-pcbcraft}
+      DB_USER: ${DB_USER:-pcbcraft}
+      DB_PASSWORD_FILE: /run/db-secrets/db_password
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GITHUB_CLIENT_ID: ${GITHUB_CLIENT_ID:-}
+      GITHUB_CLIENT_SECRET: ${GITHUB_CLIENT_SECRET:-}
+    volumes:
+      - db_secrets:/run/db-secrets:ro
+      - app_secrets:/run/app-secrets:ro
+    networks:
+      - frontend
+      - database
+    ports:
+      - "127.0.0.1:3004:3004"
+    expose:
+      - "3004"
+    depends_on:
+      initialize-secrets:
+        condition: service_completed_successfully
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3004/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+  db_secrets:
+  app_secrets:
+
+networks:
+  frontend:
+  database:
+    internal: true

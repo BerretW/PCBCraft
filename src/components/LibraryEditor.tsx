@@ -21,6 +21,7 @@ import {
 } from 'lucide-react';
 import type {
   EagleDeviceSet,
+  EagleDeviceVariant,
   EagleLibrary,
   EaglePackage,
   EaglePin,
@@ -28,6 +29,7 @@ import type {
   EagleSymbol,
 } from '../types/eagle';
 import { snapToGrid } from '../engine/eagleCadOps';
+import { getDeviceVariants, resolveDeviceVariant, updateDeviceVariant } from '../engine/deviceVariants';
 
 interface LibraryEditorProps {
   libraries: EagleLibrary[];
@@ -71,6 +73,8 @@ export const LibraryEditor: React.FC<LibraryEditorProps> = ({
   const [tab, setTab] = useState<LibTab>('device');
 
   const [selectedDeviceKey, setSelectedDeviceKey] = useState<string>(Object.keys(sourceLib?.devicesets || {})[0] || '');
+  const [selectedVariant, setSelectedVariant] = useState<{ key: string; name: string } | null>(null);
+  const [selectedGateName, setSelectedGateName] = useState('');
   const [selectedSymbolKey, setSelectedSymbolKey] = useState<string>(Object.keys(sourceLib?.symbols || {})[0] || '');
   const [selectedPackageKey, setSelectedPackageKey] = useState<string>(Object.keys(sourceLib?.packages || {})[0] || '');
 
@@ -136,17 +140,23 @@ export const LibraryEditor: React.FC<LibraryEditorProps> = ({
   }, [sourceLib?.id]);
 
   const activeDevice: EagleDeviceSet | undefined = draft?.devicesets[selectedDeviceKey];
+  const variantKey = JSON.stringify([draft?.id, selectedDeviceKey]);
+  const activeVariant = activeDevice ? resolveDeviceVariant(activeDevice,
+    selectedVariant?.key === variantKey ? selectedVariant.name : undefined) : undefined;
+  const deviceGates = activeDevice?.gates?.length ? activeDevice.gates
+    : [{ name: 'G$1', symbol: activeDevice?.symbolName || '', x: 0, y: 0 }];
+  const activeGate = deviceGates.find((gate) => gate.name === selectedGateName) || deviceGates[0];
   const activeSymbol: EagleSymbol | undefined =
     tab === 'symbol'
       ? draft?.symbols[selectedSymbolKey]
       : activeDevice
-      ? draft?.symbols[activeDevice.symbolName]
+      ? draft?.symbols[activeGate.symbol]
       : draft?.symbols[selectedSymbolKey];
   const activePackage: EaglePackage | undefined =
     tab === 'package'
       ? draft?.packages[selectedPackageKey]
       : activeDevice
-      ? draft?.packages[activeDevice.packageName]
+      ? draft?.packages[activeVariant?.packageName || '']
       : draft?.packages[selectedPackageKey];
 
   // Auto-adjust grid & fit camera when switching between Symbol / Package / Device tabs
@@ -167,7 +177,12 @@ export const LibraryEditor: React.FC<LibraryEditorProps> = ({
     setSelPkgItem(null);
     setGridMm(tab === 'symbol' ? 2.54 : 0.5);
     fitCanvas();
-  }, [tab, selectedSymbolKey, selectedPackageKey, selectedDeviceKey]);
+  }, [tab, selectedSymbolKey, selectedPackageKey, selectedDeviceKey, activeVariant?.name, activeVariant?.packageName, activeGate.name]);
+
+  useEffect(() => {
+    setPickPin('');
+    setPickPad('');
+  }, [variantKey, activeVariant?.name, activeVariant?.packageName, activeGate.name]);
 
   // Keyboard shortcuts inside Library Editor (Esc cancels draw, R rotates pin placement)
   useEffect(() => {
@@ -224,6 +239,11 @@ export const LibraryEditor: React.FC<LibraryEditorProps> = ({
       ...prev,
       devicesets: { ...prev.devicesets, [activeDevice.name]: next },
     }));
+  };
+
+  const updateVariant = (update: Partial<Pick<EagleDeviceVariant, 'packageName' | 'connects'>>) => {
+    if (!activeVariant) return;
+    updateDevice((device) => updateDeviceVariant(device, activeVariant.name, update));
   };
 
   // =========================================================================
@@ -1162,39 +1182,36 @@ export const LibraryEditor: React.FC<LibraryEditorProps> = ({
   // Interactive Pin-Pad Connect helpers for Device tab
   const unconnectedPins = useMemo(() => {
     if (!activeDevice || !activeSymbol) return [];
-    const used = new Set(activeDevice.connects.map((c) => c.pin));
+    const used = new Set(activeVariant?.connects.filter((c) => c.gate === activeGate.name).map((c) => c.pin));
     return activeSymbol.pins.map((p) => p.name).filter((n) => !used.has(n));
-  }, [activeDevice, activeSymbol]);
+  }, [activeDevice, activeVariant, activeSymbol, activeGate.name]);
 
   const unconnectedPads = useMemo(() => {
     if (!activeDevice || !activePackage) return [];
-    const used = new Set(activeDevice.connects.map((c) => c.pad));
+    const used = new Set(activeVariant?.connects.flatMap((c) => c.pad.trim().split(/\s+/)));
     const allPadNames = [...activePackage.smds.map((s) => s.name), ...activePackage.pads.map((p) => p.name)];
     return allPadNames.filter((n) => !used.has(n));
-  }, [activeDevice, activePackage]);
+  }, [activeDevice, activeVariant, activePackage]);
 
   const handleConnectPinPad = () => {
-    if (!pickPin || !pickPad || !activeDevice) return;
-    updateDevice((dev) => ({
-      ...dev,
-      connects: [...dev.connects, { gate: 'G$1', pin: pickPin, pad: pickPad }],
-    }));
+    if (!pickPin || !pickPad || !activeVariant) return;
+    updateVariant({ connects: [...activeVariant.connects, { gate: activeGate.name, pin: pickPin, pad: pickPad }] });
     setPickPin('');
     setPickPad('');
   };
 
   const handleAutoConnect = () => {
-    if (!activeDevice || !activeSymbol || !activePackage) return;
+    if (!activeVariant || !activeSymbol || !activePackage) return;
     const allPads = [...activePackage.smds.map((s) => s.name), ...activePackage.pads.map((p) => p.name)];
-    const usedPins = new Set(activeDevice.connects.map((c) => c.pin));
-    const usedPads = new Set(activeDevice.connects.map((c) => c.pad));
-    const nextConnects = [...activeDevice.connects];
+    const usedPins = new Set(activeVariant.connects.filter((c) => c.gate === activeGate.name).map((c) => c.pin));
+    const usedPads = new Set(activeVariant.connects.flatMap((c) => c.pad.trim().split(/\s+/)));
+    const nextConnects = [...activeVariant.connects];
 
     // 1. Exact name match
     for (const pin of activeSymbol.pins) {
       if (usedPins.has(pin.name)) continue;
       if (allPads.includes(pin.name) && !usedPads.has(pin.name)) {
-        nextConnects.push({ gate: 'G$1', pin: pin.name, pad: pin.name });
+        nextConnects.push({ gate: activeGate.name, pin: pin.name, pad: pin.name });
         usedPins.add(pin.name);
         usedPads.add(pin.name);
       }
@@ -1204,9 +1221,9 @@ export const LibraryEditor: React.FC<LibraryEditorProps> = ({
     const remPads = allPads.filter((n) => !usedPads.has(n));
     const count = Math.min(remPins.length, remPads.length);
     for (let i = 0; i < count; i++) {
-      nextConnects.push({ gate: 'G$1', pin: remPins[i], pad: remPads[i] });
+      nextConnects.push({ gate: activeGate.name, pin: remPins[i], pad: remPads[i] });
     }
-    updateDevice((dev) => ({ ...dev, connects: nextConnects }));
+    updateVariant({ connects: nextConnects });
   };
 
   const handleSave = () => {
@@ -1580,10 +1597,23 @@ export const LibraryEditor: React.FC<LibraryEditorProps> = ({
           {/* Right Properties / Connect / IPC Wizard Panel */}
           <div className="w-[330px] bg-[#1D2128] overflow-y-auto p-4 space-y-4 text-xs shrink-0">
             {/* DEVICE TAB INSPECTOR + INTERACTIVE CONNECT TABLE */}
-            {tab === 'device' && activeDevice && (
+            {tab === 'device' && activeDevice && activeVariant && (
               <>
                 <div className="space-y-2.5">
                   <h3 className="font-display text-sm font-semibold text-white">Device: {activeDevice.name}</h3>
+                  <label className="block text-[#8B95A5]">
+                    Varianta zařízení
+                    <select
+                      aria-label="Varianta zařízení"
+                      value={activeVariant.name}
+                      onChange={(e) => setSelectedVariant({ key: variantKey, name: e.target.value })}
+                      className="mt-1 w-full bg-[#14171D] border border-[#343B47] rounded px-2 py-1.5 text-white font-mono-cad"
+                    >
+                      {getDeviceVariants(activeDevice).map((variant) => (
+                        <option key={variant.name} value={variant.name}>{variant.name || '(výchozí)'} — {variant.packageName || 'Bez pouzdra'}</option>
+                      ))}
+                    </select>
+                  </label>
                   <div className="grid grid-cols-2 gap-2">
                     <div>
                       <label className="block text-[#8B95A5] mb-1">Prefix (R, C, U, J)</label>
@@ -1614,10 +1644,15 @@ export const LibraryEditor: React.FC<LibraryEditorProps> = ({
                     <div>
                       <label className="block text-[#8B95A5] mb-1">Přiřazený Symbol</label>
                       <select
-                        value={activeDevice.symbolName}
+                        value={activeGate.symbol}
                         onChange={(e) => {
                           setSelectedSymbolKey(e.target.value);
-                          updateDevice((d) => ({ ...d, symbolName: e.target.value }));
+                          const symbol = e.target.value;
+                          updateDevice((d) => ({
+                            ...d,
+                            symbolName: activeGate.name === deviceGates[0].name ? symbol : d.symbolName,
+                            gates: deviceGates.map((gate) => gate.name === activeGate.name ? { ...gate, symbol } : gate),
+                          }));
                         }}
                         className="w-full bg-[#14171D] border border-[#343B47] rounded px-2 py-1.5 text-white font-mono-cad"
                       >
@@ -1631,13 +1666,14 @@ export const LibraryEditor: React.FC<LibraryEditorProps> = ({
                     <div>
                       <label className="block text-[#8B95A5] mb-1">Přiřazený Footprint</label>
                       <select
-                        value={activeDevice.packageName}
+                        value={activeVariant.packageName === 'SUPPLY_NONE' ? '' : activeVariant.packageName}
                         onChange={(e) => {
                           setSelectedPackageKey(e.target.value);
-                          updateDevice((d) => ({ ...d, packageName: e.target.value }));
+                          updateVariant({ packageName: e.target.value, connects: [] });
                         }}
                         className="w-full bg-[#14171D] border border-[#343B47] rounded px-2 py-1.5 text-white font-mono-cad"
                       >
+                        <option value="">Bez pouzdra</option>
                         {Object.keys(draft.packages).map((p) => (
                           <option key={p} value={p}>
                             {p}
@@ -1646,6 +1682,7 @@ export const LibraryEditor: React.FC<LibraryEditorProps> = ({
                       </select>
                     </div>
                   </div>
+                  <p className="text-[11px] text-[#8B95A5]">Změna pouzdra vymaže propojení pinů pouze vybrané varianty.</p>
                 </div>
 
                 {/* Authentic EAGLE CONNECT Pin-to-Pad Mapper */}
@@ -1659,6 +1696,17 @@ export const LibraryEditor: React.FC<LibraryEditorProps> = ({
                       Auto-Connect (1→1)
                     </button>
                   </div>
+                  <label className="block text-[#8B95A5]">
+                    Brána
+                    <select
+                      aria-label="Brána"
+                      value={activeGate.name}
+                      onChange={(e) => setSelectedGateName(e.target.value)}
+                      className="ml-2 bg-[#14171D] border border-[#343B47] rounded px-2 py-1.5 text-white font-mono-cad"
+                    >
+                      {deviceGates.map((gate) => <option key={gate.name} value={gate.name}>{gate.name} — {gate.symbol}</option>)}
+                    </select>
+                  </label>
 
                   <div className="grid grid-cols-2 gap-2">
                     <div>
@@ -1711,21 +1759,18 @@ export const LibraryEditor: React.FC<LibraryEditorProps> = ({
                   </button>
 
                   <div className="space-y-1">
-                    <div className="text-[11px] text-[#8B95A5]">Propojené páry ({activeDevice.connects.length})</div>
+                    <div className="text-[11px] text-[#8B95A5]">Propojené páry ({activeVariant.connects.length})</div>
                     <div className="max-h-44 overflow-y-auto bg-[#14171D] border border-[#2E3440] rounded divide-y divide-[#242A35] font-mono-cad">
-                      {activeDevice.connects.map((c, idx) => (
+                      {activeVariant.connects.map((c, idx) => (
                         <div key={`${c.pin}_${c.pad}_${idx}`} className="flex items-center justify-between px-2.5 py-1">
                           <span>
-                            <span className="text-emerald-300">{c.pin}</span>
+                            <span className="text-emerald-300">{c.gate}.{c.pin}</span>
                             <span className="text-[#64748B] mx-1.5">→</span>
                             <span className="text-amber-300">{c.pad}</span>
                           </span>
                           <button
                             onClick={() =>
-                              updateDevice((d) => ({
-                                ...d,
-                                connects: d.connects.filter((_, i) => i !== idx),
-                              }))
+                              updateVariant({ connects: activeVariant.connects.filter((_, i) => i !== idx) })
                             }
                             title="Odpojit"
                             className="text-[#8B95A5] hover:text-red-400"

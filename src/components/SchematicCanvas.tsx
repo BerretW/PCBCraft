@@ -68,6 +68,7 @@ import { estimateRichTextHitBoxMm, renderRichTextCanvas } from '../engine/richTe
 import { CanvasHoverCard, type HoverCardInfo, type HoverCardTag } from './CanvasHoverCard';
 
 interface SchematicCanvasProps {
+  readOnly?: boolean;
   project: EagleProject;
   libraries: EagleLibrary[];
   activeSheet: number;
@@ -91,7 +92,7 @@ interface SchematicCanvasProps {
   onSelectPart: (partName: string | null) => void;
   onSelectNetWire: (wire: SelectedSchematicWire | null) => void;
   onSelectNet: (netName: string | null) => void;
-  pendingAddPart: { library: EagleLibrary; deviceset: EagleDeviceSet; existingPartName?: string; gateName?: string } | null;
+  pendingAddPart: { library: EagleLibrary; deviceset: EagleDeviceSet; deviceName?: string; existingPartName?: string; gateName?: string } | null;
   onPlacePendingPart: (x: number, y: number, rot: number) => void;
   onCancelPendingPart: () => void;
   pendingInvokeGate?: {
@@ -204,6 +205,7 @@ const BEND_STYLES: { style: WireBendStyle; title: string; path: string }[] = [
 ];
 
 export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
+  readOnly = false,
   project,
   libraries,
   activeSheet,
@@ -583,6 +585,7 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
   // Keyboard shortcuts inside Schematic Editor (Esc, R, Delete selected wires/parts)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (readOnly) return;
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
       if (e.key === 'Escape') {
         setNetStart(null);
@@ -643,6 +646,7 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
+    readOnly,
     pendingAddPart,
     onCancelPendingPart,
     groupedInstances,
@@ -1254,7 +1258,7 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
         false,
         0.72,
         pendingAddPart.gateName || pendingAddPart.deviceset.gates?.[0]?.name,
-        undefined,
+        pendingAddPart.deviceName,
         Boolean(pendingAddPart.deviceset.gates && pendingAddPart.deviceset.gates.length > 1)
       );
     }
@@ -2509,7 +2513,7 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
   return (
     <div className="flex flex-1 min-h-0 overflow-hidden">
       {/* Left 2-Column EAGLE Classic Schematic Tool Palette (No Scrolling!) */}
-      <aside className="w-[78px] bg-[#1E2229] border-r border-[#2E3440] p-1.5 flex flex-col gap-1.5 overflow-y-auto shrink-0 select-none">
+      {!readOnly && <aside className="w-[78px] bg-[#1E2229] border-r border-[#2E3440] p-1.5 flex flex-col gap-1.5 overflow-y-auto shrink-0 select-none">
         <div className="grid grid-cols-2 gap-1">
           {SCHEMATIC_TOOLS.map((tool) => {
             const Icon = tool.icon;
@@ -2560,10 +2564,10 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
             <Maximize2 className="w-4 h-4" />
           </button>
         </div>
-      </aside>
+      </aside>}
 
       {/* Collapsible Left EAGLE Sheet Navigator Sidebar (Ideal for 20+ Sheet Schematics) */}
-      {showSheetSidebar && (
+      {!readOnly && showSheetSidebar && (
         <SchematicSheetSidebar
           project={project}
           sheetList={sheetList}
@@ -2592,7 +2596,7 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
       {/* Main Schematic Column */}
       <div className="flex-1 flex flex-col min-w-0 min-h-0">
         {/* Top Parameter & Scalable Sheet Management Bar */}
-        <div className="min-h-9 py-1 bg-[#1B1F26] border-b border-[#2E3440] px-3 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0 select-none">
+        {!readOnly && <div className="min-h-9 py-1 bg-[#1B1F26] border-b border-[#2E3440] px-3 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0 select-none">
           <div className="flex flex-wrap items-center gap-2 min-w-0">
             {/* Scalable EAGLE Sheet Navigation Strip (stays crisp even with 20–50+ sheets!) */}
             <div className="flex items-center gap-1 shrink-0">
@@ -2880,6 +2884,7 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
           </button>
         </div>
 
+        }
         {/* Canvas Viewport */}
         <div ref={containerRef} className="relative flex-1 min-w-0 min-h-0 overflow-hidden">
           <canvas
@@ -2954,7 +2959,7 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
           )}
 
           {/* Right-Click Context Menu */}
-          {contextMenu && (
+          {!readOnly && contextMenu && (
             <div
               style={{ left: contextMenu.sx, top: contextMenu.sy }}
               className="absolute z-40 w-56 bg-[#1E222A] border border-[#3B4454] rounded shadow-2xl py-1 text-xs text-[#E6E9EF]"
@@ -3229,7 +3234,7 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
 
       {/* Bird's-Eye Sheet Overview Modal (20+ Sheet Organizer) */}
       <SchematicSheetOverviewModal
-        open={showSheetOverviewModal}
+        open={!readOnly && showSheetOverviewModal}
         project={project}
         sheetList={sheetList}
         activeSheet={activeSheet}

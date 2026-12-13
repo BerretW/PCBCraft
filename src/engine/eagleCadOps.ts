@@ -14,6 +14,7 @@ import type {
   SelectedBoardText,
 } from '../types/eagle';
 import { runSmartAutorouterSync } from './smartAutorouter';
+import { resolveDeviceVariant } from './deviceVariants';
 import {
   computeClassCalculatedImpedanceOhm,
   computeCpwgWidthMm,
@@ -167,11 +168,8 @@ export function findDeviceSet(
       ? matchedDs.gates.find((g) => g.name === gateName)?.symbol || matchedDs.symbolName
       : matchedDs.symbolName;
 
-  const variant =
-    deviceName !== undefined && matchedDs.variants
-      ? matchedDs.variants.find((v) => v.name === deviceName)
-      : undefined;
-  const resolvedPkgName = variant?.packageName || matchedDs.packageName;
+  const variant = resolveDeviceVariant(matchedDs, deviceName);
+  const resolvedPkgName = variant.packageName;
 
   return {
     library: matchedLib,
@@ -255,10 +253,10 @@ export function syncSchematicToBoard(project: EagleProject, libraries: EagleLibr
   for (const part of project.schematic.parts) {
     const existing = existingElements.get(part.name);
     const resolved = findDeviceSet(libraries, part.library, part.deviceset, undefined, part.device);
-    const variant = resolved?.deviceset.variants?.find((v) => v.name === part.device);
-    const pkgName = variant?.packageName || resolved?.deviceset.packageName || '';
+    const variant = resolved ? resolveDeviceVariant(resolved.deviceset, part.device) : undefined;
+    const pkgName = variant?.packageName || '';
     // Skip schematic-only symbols (supply rails, drawing frames without footprint)
-    if (pkgName === 'SUPPLY_NONE' || (!pkgName && !existing)) continue;
+    if (pkgName === 'SUPPLY_NONE' || (!pkgName && (resolved || !existing))) continue;
     const finalPkgName = pkgName || existing?.packageName || part.device || 'R0603';
     if (existing) {
       nextElements.push({
@@ -292,16 +290,19 @@ export function syncSchematicToBoard(project: EagleProject, libraries: EagleLibr
         const part = project.schematic.parts.find((p) => p.name === pr.part);
         if (!part) continue;
         const resolved = findDeviceSet(libraries, part.library, part.deviceset, pr.gate, part.device);
-        const variant = resolved?.deviceset.variants?.find((v) => v.name === part.device);
-        const connects = variant?.connects?.length ? variant.connects : resolved?.deviceset.connects || [];
+        const variant = resolved ? resolveDeviceVariant(resolved.deviceset, part.device) : undefined;
+        if (variant && (!variant.packageName || variant.packageName === 'SUPPLY_NONE')) continue;
+        const connects = variant?.connects || [];
         const conn =
           connects.find((c) => c.gate === pr.gate && c.pin === pr.pin) ||
-          connects.find((c) => c.pin === pr.pin);
-        const padName = conn?.pad || pr.pin;
-        const key = `${pr.part}:${padName}`;
-        if (!seen.has(key)) {
-          seen.add(key);
-          contactrefs.push({ element: pr.part, pad: padName });
+          ((resolved?.deviceset.gates?.length || 1) === 1 ? connects.find((c) => c.pin === pr.pin) : undefined);
+        if (!conn && resolved?.deviceset.variants?.length) continue;
+        for (const padName of (conn?.pad || pr.pin).trim().split(/\s+/)) {
+          const key = `${pr.part}:${padName}`;
+          if (!seen.has(key)) {
+            seen.add(key);
+            contactrefs.push({ element: pr.part, pad: padName });
+          }
         }
       }
     }

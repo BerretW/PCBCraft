@@ -1,5 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { onAuthStateChanged, type User } from 'firebase/auth';
+import { resolveDeviceVariant } from './engine/deviceVariants';
+import { AuthDialog } from './components/AuthDialog';
+import { ShareProjectDialog } from './components/ShareProjectDialog';
 import { STANDARD_EAGLE_LIBRARIES } from './data/standardLibraries';
 import { createSampleProject, SAMPLE_PROJECT_TEMPLATES } from './data/sampleProject';
 import {
@@ -30,11 +32,9 @@ import {
 import { resolveSignalRules } from './engine/netRules';
 import { parseEagleDruFile } from './engine/eagleDru';
 import {
-  auth,
   deleteCloudLibrary,
   deleteProjectFromCloud,
   deleteUserGitCredentials,
-  ensureUserWorkspaceDoc,
   getDeviceId,
   getUserGitCredentials,
   loadProjectFromCloud,
@@ -42,7 +42,6 @@ import {
   saveProjectToCloud,
   saveUserGitConfig,
   saveUserGitCredentials,
-  signInWithGoogle,
   signOutUser,
   subscribeProjectFiles,
   subscribeUserGitConfig,
@@ -50,8 +49,9 @@ import {
   subscribeUserProjects,
   toggleCloudLibraryEnabled,
   updateProjectGitMeta,
+  type AuthUser,
   type CloudProjectMeta,
-} from './services/firebase';
+} from './services/backend';
 import {
   checkRemoteHead,
   connectGitWithToken,
@@ -155,10 +155,9 @@ function createEmptyBoard(widthMm = 60, heightMm = 40): EagleProject['board'] {
   };
 }
 
-export default function App() {
+export default function App({ initialUser }: { initialUser: AuthUser }) {
   // Authentication & Cloud State
-  const [user, setUser] = useState<User | null>(null);
-  const [authReady, setAuthReady] = useState(false);
+  const [user, setUser] = useState<AuthUser | null>(initialUser);
   const [cloudProjects, setCloudProjects] = useState<CloudProjectMeta[]>([]);
   const [cloudLibraries, setCloudLibraries] = useState<EagleLibrary[]>([]);
   const [projectEmbeddedLibraries, setProjectEmbeddedLibraries] = useState<EagleLibrary[]>([]);
@@ -174,7 +173,7 @@ export default function App() {
   const [historyFuture, setHistoryFuture] = useState<EagleProject[]>([]);
 
   // Editor View & Tools
-  const [mode, setMode] = useState<EditorMode>('schematic');
+  const [mode, setMode] = useState<EditorMode>('control-panel');
   const [activeSheet, setActiveSheet] = useState<number>(1);
   const [schematicTool, setSchematicTool] = useState<SchematicTool>('move');
   const [boardTool, setBoardTool] = useState<BoardTool>('move');
@@ -235,6 +234,7 @@ export default function App() {
   const [pendingAddPart, setPendingAddPart] = useState<{
     library: EagleLibrary;
     deviceset: EagleDeviceSet;
+    deviceName?: string;
     existingPartName?: string;
     gateName?: string;
   } | null>(null);
@@ -292,9 +292,14 @@ export default function App() {
   const [promptDialog, setPromptDialog] = useState<PromptDialogState | null>(null);
   const [promptValue, setPromptValue] = useState('');
   const [toast, setToast] = useState<string | null>(null);
+  const [authDialogOpen, setAuthDialogOpen] = useState(false);
+  const [sharingProjectId, setSharingProjectId] = useState<string | null>(null);
 
   const isRemoteUpdateRef = useRef(false);
   const saveTimerRef = useRef<number | null>(null);
+  useEffect(() => () => {
+    if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
+  }, []);
   const lastSavedRevisionRef = useRef<number>(1);
   const deviceId = useMemo(() => getDeviceId(), []);
 
@@ -322,41 +327,29 @@ export default function App() {
   }, []);
 
   // =========================================================================
-  // Firebase Authentication & Real-Time Subscriptions
+  // Server authentication & persisted workspace subscriptions
   // =========================================================================
-  useEffect(() => {
-    const unsub = onAuthStateChanged(auth, async (u) => {
-      setUser(u);
-      setAuthReady(true);
-      if (u) {
-        try {
-          await ensureUserWorkspaceDoc(u);
-        } catch (err) {
-          console.error('Failed ensuring user workspace doc:', err);
-        }
-      } else {
-        setCloudProjects([]);
-        setCloudLibraries([]);
-        setGitConfig(null);
-        setSavedTokenHint(null);
-        setCloudSyncState('local');
-      }
-    });
-    return unsub;
-  }, []);
-
   const uid = user?.uid;
 
   useEffect(() => {
-    if (!authReady || !uid) return;
-    const unsubGit = subscribeUserGitConfig(uid, setGitConfig);
-    const unsubProjects = subscribeUserProjects(uid, setCloudProjects);
-    const unsubLibs = subscribeUserLibraries(uid, setCloudLibraries);
+    if (!uid) return;
+    const unsubGit = subscribeUserGitConfig(uid, setGitConfig, (error) => {
+      console.error('Git settings sync failed:', error);
+    });
+    const unsubProjects = subscribeUserProjects(uid, setCloudProjects, (error) => {
+      console.error('Project sync failed:', error);
+      setCloudSyncState('error');
+    });
+    const unsubLibs = subscribeUserLibraries(uid, setCloudLibraries, (error) => {
+      console.error('Library sync failed:', error);
+      showToast('Knihovny se nepodařilo načíst ze serveru');
+    });
 
-    // Restore this user's own private Git credentials into the HttpOnly server session
     let cancelled = false;
     void (async () => {
       try {
+        await disconnectGit();
+        if (cancelled) return;
         const creds = await getUserGitCredentials(uid);
         if (cancelled) return;
         if (creds) {
@@ -369,8 +362,11 @@ export default function App() {
         } else {
           setSavedTokenHint(null);
         }
-      } catch {
-        // silent restore failure
+      } catch (error) {
+        if (!cancelled) {
+          console.error('Failed restoring Git credentials:', error);
+          showToast('Uložené přihlašovací údaje ke Gitu se nepodařilo načíst');
+        }
       }
     })();
 
@@ -380,27 +376,27 @@ export default function App() {
       unsubProjects();
       unsubLibs();
     };
-  }, [authReady, uid]);
+  }, [uid, showToast]);
 
   // Scope the local starter project ID per signed-in user to avoid cross-user document ID collisions
   useEffect(() => {
-    if (!authReady || !uid) return;
+    if (!uid) return;
     setProject((prev) =>
       prev.id === 'proj_esp32_sensor_node'
         ? { ...prev, id: `proj_esp32_sensor_node_${uid.slice(0, 12)}` }
         : prev
     );
-  }, [authReady, uid]);
+  }, [uid]);
 
   const isCurrentProjectInCloud = useMemo(
     () => cloudProjects.some((p) => p.id === project.id && p.syncedToServer),
     [cloudProjects, project.id]
   );
 
-  // Real-time multi-device project file sync via Firestore onSnapshot
-  // Only subscribe once the parent project document exists and is owned by this user in cloudProjects
+  // Poll persisted project files so edits from another active session appear automatically
+  // Subscribe only after this account can access the project.
   useEffect(() => {
-    if (!authReady || !uid || !project.id || !isCurrentProjectInCloud) return;
+    if (!uid || !project.id || !isCurrentProjectInCloud) return;
     const subscribedId = project.id;
     const unsub = subscribeProjectFiles(uid, subscribedId, (remote) => {
       if (remote.projectId !== subscribedId) return;
@@ -446,9 +442,12 @@ export default function App() {
       window.setTimeout(() => {
         isRemoteUpdateRef.current = false;
       }, 200);
+    }, (error) => {
+      console.error('Shared project polling failed:', error);
+      setCloudSyncState('error');
     });
     return unsub;
-  }, [authReady, uid, project.id, isCurrentProjectInCloud, deviceId, showToast]);
+  }, [uid, project.id, isCurrentProjectInCloud, deviceId, showToast]);
 
   // Real-Time Git Remote Head Polling when Auto-Sync is enabled
   useEffect(() => {
@@ -1063,7 +1062,7 @@ export default function App() {
 
   const handlePlacePendingPart = (x: number, y: number, rot: number) => {
     if (!pendingAddPart) return;
-    const { library, deviceset, existingPartName, gateName } = pendingAddPart;
+    const { library, deviceset, deviceName, existingPartName, gateName } = pendingAddPart;
     const libShort = library.name.replace(/\.lbr$/i, '');
     const allGates =
       deviceset.gates && deviceset.gates.length > 0
@@ -1072,76 +1071,32 @@ export default function App() {
     const autoGates = allGates.filter((g) => g.addlevel !== 'request');
     const requestGates = allGates.filter((g) => g.addlevel === 'request');
 
-    let nextPending: {
-      library: EagleLibrary;
-      deviceset: EagleDeviceSet;
-      existingPartName?: string;
-      gateName?: string;
-    } | null = pendingAddPart;
-    let toastMsg: string | null = null;
-
+    const partName = existingPartName || getNextPartName(project, deviceset.prefix || 'U');
+    const firstGate = gateName || autoGates[0]?.name || allGates[0].name;
+    const placedGates = new Set(project.schematic.instances.filter((instance) => instance.part === partName).map((instance) => instance.gate));
+    placedGates.add(firstGate);
+    const nextAutoGate = autoGates.find((gate) => !placedGates.has(gate.name));
+    setPendingAddPart(nextAutoGate
+      ? { library, deviceset, deviceName, existingPartName: partName, gateName: nextAutoGate.name }
+      : { library, deviceset, deviceName });
+    setSelectedPartName(partName);
     mutateProject((prev) => {
-      if (existingPartName && gateName) {
-        const alreadyPlaced = prev.schematic.instances.some(
-          (i) => i.part === existingPartName && i.gate === gateName
-        );
-        const updatedInstances = alreadyPlaced
-          ? prev.schematic.instances
-          : [
-              ...prev.schematic.instances,
-              {
-                id: `inst_${existingPartName}_${gateName}_${Date.now().toString(36)}`,
-                part: existingPartName,
-                gate: gateName,
-                x,
-                y,
-                rot,
-                sheet: activeSheet,
-              },
-            ];
-        const placedGateNames = new Set(
-          updatedInstances.filter((i) => i.part === existingPartName).map((i) => i.gate)
-        );
-        const nextAutoGate = autoGates.find((g) => !placedGateNames.has(g.name));
-        if (nextAutoGate) {
-          nextPending = {
-            library,
-            deviceset,
-            existingPartName,
-            gateName: nextAutoGate.name,
-          };
-          toastMsg = `Vložen blok ${existingPartName}${gateName} — další klik vloží ${existingPartName}${nextAutoGate.name}`;
-        } else {
-          nextPending = { library, deviceset };
-          toastMsg =
-            requestGates.length > 0
-              ? `Všechny funkční bloky ${existingPartName} vloženy — napájecí blok (${requestGates.map((g) => g.name).join(', ')}) vytáhnete nástrojem INVOKE (K)`
-              : `Všechny bloky ${existingPartName} vloženy`;
-        }
-        setSelectedPartName(existingPartName);
-        return syncSchematicToBoard(
-          { ...prev, schematic: { ...prev.schematic, instances: updatedInstances } },
-          editorLibraries
-        );
-      }
-
-      const partName = getNextPartName(prev, deviceset.prefix || 'U');
-      const firstGate = gateName || autoGates[0]?.name || allGates[0].name;
       const updatedSch: EagleProject = {
         ...prev,
         schematic: {
           ...prev.schematic,
-          parts: [
+          parts: existingPartName ? prev.schematic.parts : [
             ...prev.schematic.parts,
             {
               name: partName,
               library: libShort,
               deviceset: deviceset.name,
-              device: deviceset.packageName,
+              device: resolveDeviceVariant(deviceset, deviceName).name,
               value: deviceset.defaultValue || deviceset.name,
             },
           ],
-          instances: [
+          instances: prev.schematic.instances.some((instance) => instance.part === partName && instance.gate === firstGate)
+            ? prev.schematic.instances : [
             ...prev.schematic.instances,
             {
               id: `inst_${partName}_${firstGate}_${Date.now().toString(36)}`,
@@ -1156,28 +1111,15 @@ export default function App() {
         },
       };
 
-      const remainingAuto = autoGates.filter((g) => g.name !== firstGate);
-      if (remainingAuto.length > 0) {
-        nextPending = {
-          library,
-          deviceset,
-          existingPartName: partName,
-          gateName: remainingAuto[0].name,
-        };
-        toastMsg = `Vložen blok ${partName}${firstGate} — klikněte pro vložení ${partName}${remainingAuto[0].name} (Esc = konec)`;
-      } else if (requestGates.length > 0) {
-        nextPending = { library, deviceset };
-        toastMsg = `Vložena součástka ${partName} — skrytý blok (${requestGates.map((g) => g.name).join(', ')}) vytáhnete přes INVOKE (K)`;
-      } else {
-        nextPending = { library, deviceset };
-      }
-
-      setSelectedPartName(partName);
       return syncSchematicToBoard(updatedSch, editorLibraries);
     });
-
-    setPendingAddPart(nextPending);
-    if (toastMsg) showToast(toastMsg);
+    if (nextAutoGate) {
+      showToast(`Vložen blok ${partName}${firstGate} — další klik vloží ${partName}${nextAutoGate.name} (Esc = konec)`);
+    } else if (requestGates.length > 0) {
+      showToast(`Všechny funkční bloky ${partName} vloženy — napájecí blok (${requestGates.map((gate) => gate.name).join(', ')}) vytáhnete nástrojem INVOKE (K)`);
+    } else if (existingPartName) {
+      showToast(`Všechny bloky ${partName} vloženy`);
+    }
   };
 
   // Direct Board-only authoring (allowed ONLY when project.hasSchematic === false)
@@ -1187,9 +1129,9 @@ export default function App() {
       showToast('V projektu se schématem vkládejte součástky ve schématu (F/B Sync je aktivní)');
       return;
     }
-    const { library, deviceset } = pendingAddPart;
+    const { library, deviceset, deviceName } = pendingAddPart;
     const libShort = library.name.replace(/\.lbr$/i, '');
-    const pkgName = deviceset.packageName || deviceset.variants?.[0]?.packageName || '';
+    const pkgName = resolveDeviceVariant(deviceset, deviceName).packageName;
     if (!pkgName || pkgName === 'SUPPLY_NONE') {
       showToast(`Součástka ${deviceset.name} nemá DPS pouzdro (napájecí symbol nelze vložit přímo na desku)`);
       return;
@@ -1564,26 +1506,27 @@ export default function App() {
     showToast(`Tloušťka vodičů sítě ${netName} nastavena na ${width} mm`);
   };
 
-  const handleChangePartPackage = (partName: string, newPackageName: string) => {
+  const handleChangePartPackage = (partName: string, deviceOrPackageName: string) => {
     mutateProject((prev) => {
+      if (prev.hasSchematic === false) {
+        return {
+          ...prev,
+          board: { ...prev.board, elements: prev.board.elements.map((element) =>
+            element.name === partName ? { ...element, packageName: deviceOrPackageName } : element) },
+        };
+      }
       const next: EagleProject = {
         ...prev,
         schematic: {
           ...prev.schematic,
           parts: prev.schematic.parts.map((p) =>
-            p.name === partName ? { ...p, device: newPackageName } : p
-          ),
-        },
-        board: {
-          ...prev.board,
-          elements: prev.board.elements.map((e) =>
-            e.name === partName ? { ...e, packageName: newPackageName } : e
+            p.name === partName ? { ...p, device: deviceOrPackageName } : p
           ),
         },
       };
       return syncSchematicToBoard(next, editorLibraries);
     });
-    showToast(`Pouzdro součástky ${partName} změněno na ${newPackageName}`);
+    showToast(`Varianta / pouzdro součástky ${partName} změněno na ${deviceOrPackageName || '(výchozí)'}`);
   };
 
   const handleAddSchematicPlainWire = (x1: number, y1: number, x2: number, y2: number, layer = 94) => {
@@ -3840,7 +3783,7 @@ export default function App() {
       }
     }
 
-    // Store project-embedded libraries in dedicated state so Firestore library snapshots never wipe them
+    // Keep project-embedded libraries separate so user library refreshes never wipe them
     const embeddedByName = new Map<string, EagleLibrary>();
     for (const elib of [
       ...(parsedSch?.embeddedLibraries || []),
@@ -4498,7 +4441,7 @@ export default function App() {
           if (uid) {
             void triggerCloudAndGitSave(project, editorLibraries);
           } else {
-            void signInWithGoogle().catch(() => showToast('Přihlášení zrušeno'));
+            setAuthDialogOpen(true);
           }
         }}
         onOpenGitModal={() => {
@@ -4506,15 +4449,27 @@ export default function App() {
           setGitModalOpen(true);
         }}
         onOpenCamModal={() => setCamModalOpen(true)}
-        onSignIn={() => {
-          void signInWithGoogle()
-            .then(() => showToast('Přihlášeno — cloudová synchronizace a vaše nastavení Gitu aktivní'))
-            .catch(() => showToast('Přihlášení se nezdařilo nebo bylo zrušeno'));
-        }}
+        onSignIn={() => setAuthDialogOpen(true)}
         onSignOut={() => {
-          void Promise.allSettled([disconnectGit(), signOutUser()]).then(() =>
-            showToast('Odhlášeno — cloudová i Git relace bezpečně ukončena')
-          );
+          void Promise.allSettled([disconnectGit(), signOutUser()]).then((results) => {
+            const logout = results[1];
+            if (logout.status === 'fulfilled') {
+              setUser(null);
+              setCloudProjects([]);
+              setCloudLibraries([]);
+              setGitConfig(null);
+              setSavedTokenHint(null);
+              setCloudSyncState('local');
+            }
+            if (results.some((result) => result.status === 'rejected')) {
+              console.error('Sign out operations failed:', results.filter((result) => result.status === 'rejected'));
+              showToast(logout.status === 'fulfilled'
+                ? 'Odhlášeno. Git relaci se nepodařilo ukončit, zkontrolujte připojení.'
+                : 'Odhlášení se nezdařilo; obnovte stránku a zkuste to znovu');
+            } else {
+              showToast('Odhlášeno — cloudová i Git relace bezpečně ukončena');
+            }
+          });
         }}
       />
 
@@ -4546,6 +4501,7 @@ export default function App() {
             onLoadSampleProject={handleLoadSampleProject}
             onCreateNewProject={handleCreateNewProject}
             onDeleteProject={handleDeleteProject}
+            onShareProject={setSharingProjectId}
             onSwitchToSchematic={() => setMode('schematic')}
             onSwitchToBoard={() => setMode('board')}
             onToggleLibrary={handleToggleLibrary}
@@ -4973,8 +4929,8 @@ export default function App() {
         open={addDialogOpen}
         libraries={allLibraries}
         onClose={() => setAddDialogOpen(false)}
-        onSelectDevice={(library, deviceset) => {
-          setPendingAddPart({ library, deviceset });
+        onSelectDevice={(library, deviceset, deviceName) => {
+          setPendingAddPart({ library, deviceset, deviceName });
           if (project.hasSchematic === false) {
             setBoardTool('add');
             setMode('board');
@@ -5216,6 +5172,17 @@ export default function App() {
           </form>
         </div>
       )}
+
+      {sharingProjectId && <ShareProjectDialog projectId={sharingProjectId} onClose={() => setSharingProjectId(null)} />}
+      <AuthDialog
+        open={authDialogOpen}
+        onClose={() => setAuthDialogOpen(false)}
+        onAuthenticated={(authenticatedUser) => {
+          setUser(authenticatedUser);
+          setAuthDialogOpen(false);
+          showToast('Přihlášeno — cloudová synchronizace a vaše nastavení Gitu jsou aktivní');
+        }}
+      />
 
       {/* Quiet Toast Feedback */}
       {toast && (

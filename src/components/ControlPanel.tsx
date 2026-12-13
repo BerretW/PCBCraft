@@ -22,9 +22,10 @@ import {
   Wrench,
 } from 'lucide-react';
 import type { EagleDeviceSet, EagleLibrary, EagleProject, GitRepoConfig } from '../types/eagle';
-import type { CloudProjectMeta } from '../services/firebase';
+import type { CloudProjectMeta } from '../services/backend';
 import { drawDeviceSymbolPreview, drawPackageFootprintPreview } from '../engine/eaglePreview';
 import { SAMPLE_PROJECT_TEMPLATES } from '../data/sampleProject';
+import { getDeviceVariantLabel, getDeviceVariants, resolveDeviceVariant } from '../engine/deviceVariants';
 
 interface ControlPanelProps {
   currentProject: EagleProject;
@@ -37,6 +38,7 @@ interface ControlPanelProps {
   onLoadSampleProject: (templateId: string, openMode?: 'schematic' | 'board') => void;
   onCreateNewProject: (name: string, description: string, projectKind?: 'paired' | 'board-only') => void;
   onDeleteProject: (projectId: string) => void;
+  onShareProject: (projectId: string) => void;
   onSwitchToSchematic: () => void;
   onSwitchToBoard: () => void;
   onToggleLibrary: (libId: string) => void;
@@ -69,6 +71,7 @@ export const ControlPanel: React.FC<ControlPanelProps> = ({
   onLoadSampleProject,
   onCreateNewProject,
   onDeleteProject,
+  onShareProject,
   onSwitchToSchematic,
   onSwitchToBoard,
   onToggleLibrary,
@@ -93,6 +96,7 @@ export const ControlPanel: React.FC<ControlPanelProps> = ({
   const [expandedLibIds, setExpandedLibIds] = useState<Record<string, boolean>>({});
   const [selection, setSelection] = useState<TreeSelection>({ kind: 'project', id: currentProject.id });
   const [selectedDeviceName, setSelectedDeviceName] = useState<string>('');
+  const [selectedVariant, setSelectedVariant] = useState<{ key: string; name: string } | null>(null);
   const [libSearch, setLibSearch] = useState<string>('');
   const [creatingProject, setCreatingProject] = useState(false);
   const [newProjName, setNewProjName] = useState('');
@@ -191,7 +195,8 @@ export const ControlPanel: React.FC<ControlPanelProps> = ({
           !q ||
           ds.name.toLowerCase().includes(q) ||
           ds.description.toLowerCase().includes(q) ||
-          ds.packageName.toLowerCase().includes(q) ||
+          getDeviceVariants(ds).some((variant) =>
+            [getDeviceVariantLabel(ds, variant), variant.name, variant.packageName].some((value) => value.toLowerCase().includes(q))) ||
           ds.symbolName.toLowerCase().includes(q)
       )
       .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));
@@ -199,22 +204,23 @@ export const ControlPanel: React.FC<ControlPanelProps> = ({
 
   const previewDevice: EagleDeviceSet | null = useMemo(() => {
     if (!selectedLibrary) return null;
-    if (selectedDeviceName && selectedLibrary.devicesets[selectedDeviceName]) {
-      return selectedLibrary.devicesets[selectedDeviceName];
-    }
-    return sortedLibraryDevices[0] || Object.values(selectedLibrary.devicesets)[0] || null;
+    return sortedLibraryDevices.find((ds) => ds.name === selectedDeviceName) || sortedLibraryDevices[0] || null;
   }, [selectedLibrary, selectedDeviceName, sortedLibraryDevices]);
 
+  const previewKey = JSON.stringify([selectedLibrary?.id, previewDevice?.name]);
+  const previewVariant = previewDevice ? resolveDeviceVariant(previewDevice,
+    selectedVariant?.key === previewKey ? selectedVariant.name : undefined) : null;
+
   useEffect(() => {
-    if (!selectedLibrary || !previewDevice) return;
+    if (!selectedLibrary || !previewDevice || !previewVariant) return;
     if (symPreviewRef.current) {
       drawDeviceSymbolPreview(symPreviewRef.current, selectedLibrary, previewDevice, false);
     }
     if (pkgPreviewRef.current) {
-      const pkg = selectedLibrary.packages[previewDevice.packageName];
-      drawPackageFootprintPreview(pkgPreviewRef.current, pkg, previewDevice.packageName);
+      const pkg = selectedLibrary.packages[previewVariant.packageName];
+      drawPackageFootprintPreview(pkgPreviewRef.current, pkg, previewVariant.packageName);
     }
-  }, [selectedLibrary, previewDevice]);
+  }, [selectedLibrary, previewDevice, previewVariant]);
 
   const handleCreateSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -1043,14 +1049,24 @@ export const ControlPanel: React.FC<ControlPanelProps> = ({
                       </button>
                     </>
                   )}
-                  {selectedCloudProj && isAuthenticated && (
-                    <button
-                      onClick={() => onDeleteProject(selectedCloudProj.id)}
-                      title="Smazat projekt z cloudu"
-                      className="inline-flex items-center gap-1 px-2.5 py-1 bg-red-950/60 hover:bg-red-900/70 text-red-300 text-xs rounded transition-colors"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
+                  {selectedCloudProj && isAuthenticated && selectedCloudProj.isOwner && (
+                    <>
+                      <button
+                        onClick={() => onShareProject(selectedCloudProj.id)}
+                        title="Sdílet projekt s dalšími účty"
+                        className="inline-flex items-center gap-1 px-2.5 py-1 bg-[#252B36] hover:bg-[#303846] text-[#C5CCD6] text-xs rounded transition-colors"
+                      >
+                        <Link2 className="w-3.5 h-3.5" />
+                        Sdílet
+                      </button>
+                      <button
+                        onClick={() => onDeleteProject(selectedCloudProj.id)}
+                        title="Smazat projekt z cloudu"
+                        className="inline-flex items-center gap-1 px-2.5 py-1 bg-red-950/60 hover:bg-red-900/70 text-red-300 text-xs rounded transition-colors"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </>
                   )}
                 </div>
               </div>
@@ -1236,7 +1252,7 @@ export const ControlPanel: React.FC<ControlPanelProps> = ({
             </div>
 
             {/* Authentic Autodesk EAGLE Dual Preview (Symbol + Footprint) */}
-            {previewDevice && (
+            {previewDevice && previewVariant && (
               <div className="bg-[#1F242D] border border-[#2E3440] rounded-lg p-4 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
@@ -1251,13 +1267,26 @@ export const ControlPanel: React.FC<ControlPanelProps> = ({
                     {previewDevice.variants && previewDevice.variants.length > 1 && (
                       <span className="text-emerald-300">{previewDevice.variants.length} pouzdra</span>
                     )}
-                    <span>Spojení: <strong className="text-white">{previewDevice.connects.length}</strong></span>
+                    <span>Spojení: <strong className="text-white">{previewVariant.connects.length}</strong></span>
                   </div>
                 </div>
+                <label className="block text-xs text-[#9AA5B4]">
+                  Varianta zařízení
+                  <select
+                    aria-label="Varianta zařízení"
+                    value={previewVariant.name}
+                    onChange={(e) => setSelectedVariant({ key: previewKey, name: e.target.value })}
+                    className="ml-3 bg-[#15181E] border border-[#343B47] rounded px-2 py-1.5 text-white font-mono-cad"
+                  >
+                    {getDeviceVariants(previewDevice).map((variant) => (
+                      <option key={variant.name} value={variant.name}>{variant.name || '(výchozí)'} — {variant.packageName || 'Bez pouzdra'}</option>
+                    ))}
+                  </select>
+                </label>
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                   <div>
                     <div className="text-[11px] text-[#8B95A5] mb-1 font-mono-cad">
-                      Symbol{previewDevice.gates && previewDevice.gates.length > 1 ? `y (${previewDevice.gates.map((g) => g.symbol).join(', ')})` : `: ${previewDevice.symbolName}`}
+                      Symbol{previewDevice.gates && previewDevice.gates.length > 1 ? `y (${[...new Set(previewDevice.gates.map((g) => g.symbol))].join(', ')})` : `: ${previewDevice.symbolName}`}
                     </div>
                     <canvas
                       ref={symPreviewRef}
@@ -1268,7 +1297,7 @@ export const ControlPanel: React.FC<ControlPanelProps> = ({
                   </div>
                   <div>
                     <div className="text-[11px] text-[#8B95A5] mb-1 font-mono-cad">
-                      Footprint (Package): {previewDevice.packageName || 'Bez pouzdra'}
+                      Footprint (Package): {previewVariant.packageName || 'Bez pouzdra'}
                     </div>
                     <canvas
                       ref={pkgPreviewRef}
@@ -1331,10 +1360,7 @@ export const ControlPanel: React.FC<ControlPanelProps> = ({
                             )}
                           </td>
                           <td className="px-4 py-2 font-mono-cad text-emerald-300">
-                            {ds.packageName || '—'}
-                            {ds.variants && ds.variants.length > 1 && (
-                              <span className="ml-1.5 text-[10px] text-[#8B95A5]">(+{ds.variants.length - 1})</span>
-                            )}
+                            {getDeviceVariants(ds).map((variant) => variant.packageName || 'Bez pouzdra').join(', ')}
                           </td>
                           <td className="px-4 py-2 text-[#A5AEBD] max-w-[260px] truncate">{ds.description}</td>
                         </tr>

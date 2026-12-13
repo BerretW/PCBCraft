@@ -18,6 +18,7 @@ import type {
 } from '../types/eagle';
 import { getProjectNetClasses } from './netRules';
 import { parseDruLengthToMm, parseLayerSetupLayers } from './eagleDru';
+import { getDeviceVariants } from './deviceVariants';
 
 function esc(str: string): string {
   return str
@@ -219,17 +220,7 @@ export function serializeLibraryToXml(lib: EagleLibrary, compact = false): strin
         )
         .join('\n');
 
-      const variantsList =
-        ds.variants && ds.variants.length > 0
-          ? ds.variants
-          : [
-              {
-                name: '',
-                packageName: ds.packageName,
-                connects: ds.connects,
-                technologies: [ds.defaultValue || ''],
-              },
-            ];
+      const variantsList = getDeviceVariants(ds);
 
       const devicesXml = variantsList
         .map((v) => {
@@ -583,10 +574,7 @@ export function serializeSchematicToXml(project: EagleProject, libraries: EagleL
                 `<gate name="${esc(g.name)}" symbol="${esc(g.symbol)}" x="${fmt(g.x)}" y="${fmt(g.y)}"${g.addlevel ? ` addlevel="${esc(g.addlevel)}"` : ''}/>`
             )
             .join('');
-          const variantsList =
-            ds.variants && ds.variants.length > 0
-              ? ds.variants
-              : [{ name: '', packageName: ds.packageName, connects: ds.connects, technologies: [ds.defaultValue || ''] }];
+          const variantsList = getDeviceVariants(ds);
           const devicesXml = variantsList
             .map((v) => {
               const pkgAttr = v.packageName && v.packageName !== 'SUPPLY_NONE' ? ` package="${esc(v.packageName)}"` : '';

@@ -287,7 +287,7 @@ export interface EaglePart {
   name: string; // e.g. R1, U1, C3
   library: string;
   deviceset: string;
-  device: string; // package name
+  device: string; // EAGLE device variant name (may be empty)
   value: string;
   /** Attached binary ROM images (.bin/.hex), GAL/PLD definitions (.jed/.pld), or notes */
   attachments?: EaglePartAttachment[];

@@ -36,7 +36,7 @@ import {
   startGitHubOAuth,
   type GitAuthStatus,
 } from '../services/gitSync';
-import { getDefaultGitServerUrl } from '../services/firebase';
+import { getDefaultGitServerUrl } from '../services/backend';
 import {
   serializeBoardToXml,
   serializeLibraryToXml,

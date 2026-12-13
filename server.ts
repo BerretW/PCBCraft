@@ -2,16 +2,22 @@ import crypto from 'crypto';
 import express from 'express';
 import cookieParser from 'cookie-parser';
 import path from 'path';
+import { readdir, readFile } from 'fs/promises';
+import { readFileSync } from 'fs';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
 import { createServer as createViteServer } from 'vite';
+import { Pool, type PoolClient } from 'pg';
 
 dotenv.config();
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const PORT = 3000;
+const PORT = Number(process.env.PORT || 3004);
+const APP_DOMAIN = (process.env.APP_DOMAIN || 'elektron.tirorin.cz').trim().toLowerCase();
+const MAX_XML_CHARS = 24 * 1024 * 1024;
+const AUTH_COOKIE = 'pcbcraft_session';
 const GIT_SESSION_COOKIE = 'eagle_git_session';
 const LEGACY_GITHUB_COOKIE = 'eagle_gh_token';
 
@@ -30,14 +36,46 @@ interface GitPushFile {
   content: string;
 }
 
-// Ephemeral server-side AES-256-GCM key for encrypting HttpOnly session cookies
+function readConfiguredSecret(name: string): string | undefined {
+  const file = process.env[`${name}_FILE`]?.trim();
+  if (file) return readFileSync(file, 'utf8').trim();
+  return process.env[name]?.trim();
+}
+
+// Stable server-side encryption key for stored Git credentials and Git session cookies.
 const COOKIE_KEY: Buffer = (() => {
-  const secret = process.env.GIT_SESSION_SECRET?.trim();
-  if (secret && secret.length >= 16) {
+  const secret = readConfiguredSecret('APP_SESSION_SECRET') || readConfiguredSecret('GIT_SESSION_SECRET');
+  if (secret && secret.length >= 32) {
     return crypto.createHash('sha256').update(secret).digest();
+  }
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('APP_SESSION_SECRET must be set to at least 32 characters in production.');
   }
   return crypto.randomBytes(32);
 })();
+
+const pool = new Pool({
+  connectionString: process.env.DATABASE_URL,
+  host: process.env.DATABASE_URL ? undefined : process.env.DB_HOST || '127.0.0.1',
+  port: process.env.DATABASE_URL ? undefined : Number(process.env.DB_PORT || 5432),
+  user: process.env.DATABASE_URL ? undefined : process.env.DB_USER || 'pcbcraft',
+  password: process.env.DATABASE_URL ? undefined : readConfiguredSecret('DB_PASSWORD') || 'pcbcraft',
+  database: process.env.DATABASE_URL ? undefined : process.env.DB_NAME || 'pcbcraft',
+  max: 10,
+  idleTimeoutMillis: 30000,
+  connectionTimeoutMillis: 5000,
+});
+
+interface AuthenticatedUser {
+  id: string;
+  email: string;
+  displayName: string;
+  csrfToken: string;
+}
+
+interface AuthenticatedRequest extends express.Request {
+  authUser?: AuthenticatedUser;
+}
 
 function encryptSession(payload: GitSessionPayload): string {
   const iv = crypto.randomBytes(12);
@@ -279,6 +317,205 @@ function verifyCsrfHeader(req: express.Request, res: express.Response, next: exp
   next();
 }
 
+function hashToken(token: string): string {
+  return crypto.createHash('sha256').update(token).digest('hex');
+}
+
+function newOpaqueToken(): string {
+  return crypto.randomBytes(32).toString('base64url');
+}
+
+function setAuthCookie(res: express.Response, token: string): void {
+  const secure = process.env.NODE_ENV === 'production';
+  res.cookie(AUTH_COOKIE, token, {
+    httpOnly: true,
+    secure,
+    sameSite: 'lax',
+    path: '/',
+    maxAge: 14 * 24 * 60 * 60 * 1000,
+  });
+}
+
+function clearAuthCookie(res: express.Response): void {
+  res.clearCookie(AUTH_COOKIE, {
+    httpOnly: true,
+    secure: process.env.NODE_ENV === 'production',
+    sameSite: 'lax',
+    path: '/',
+  });
+}
+
+async function hashPassword(password: string): Promise<string> {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const hash = await new Promise<Buffer>((resolve, reject) => {
+    crypto.scrypt(password, salt, 64, (error, derivedKey) => {
+      if (error) reject(error);
+      else resolve(derivedKey);
+    });
+  });
+  return `scrypt$${salt}$${hash.toString('hex')}`;
+}
+
+async function verifyPassword(password: string, encoded: string): Promise<boolean> {
+  const [algorithm, salt, storedHex] = encoded.split('$');
+  if (algorithm !== 'scrypt' || !salt || !storedHex || !/^[a-f0-9]{128}$/i.test(storedHex)) return false;
+  const candidate = await new Promise<Buffer>((resolve, reject) => {
+    crypto.scrypt(password, salt, 64, (error, derivedKey) => {
+      if (error) reject(error);
+      else resolve(derivedKey);
+    });
+  });
+  const stored = Buffer.from(storedHex, 'hex');
+  return stored.length === candidate.length && crypto.timingSafeEqual(stored, candidate);
+}
+
+function encryptSecret(value: string): string {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', COOKIE_KEY, iv);
+  const ciphertext = Buffer.concat([cipher.update(value, 'utf8'), cipher.final()]);
+  return Buffer.concat([iv, cipher.getAuthTag(), ciphertext]).toString('base64');
+}
+
+function decryptSecret(value: string): string {
+  const payload = Buffer.from(value, 'base64');
+  if (payload.length < 29) throw new Error('Encrypted value is invalid.');
+  const decipher = crypto.createDecipheriv('aes-256-gcm', COOKIE_KEY, payload.subarray(0, 12));
+  decipher.setAuthTag(payload.subarray(12, 28));
+  return Buffer.concat([decipher.update(payload.subarray(28)), decipher.final()]).toString('utf8');
+}
+
+async function runMigrations(): Promise<void> {
+  const client = await pool.connect();
+  try {
+    await client.query('SELECT pg_advisory_lock($1)', [981774302]);
+    await client.query(
+      'CREATE TABLE IF NOT EXISTS schema_migrations (version TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT now())'
+    );
+    const files = (await readdir(path.join(__dirname, 'migrations')))
+      .filter((name) => /^\d+_[a-z0-9_-]+\.sql$/i.test(name))
+      .sort();
+    for (const file of files) {
+      const version = file.slice(0, file.length - 4);
+      const applied = await client.query('SELECT 1 FROM schema_migrations WHERE version = $1', [version]);
+      if (applied.rowCount) continue;
+      const sql = await readFile(path.join(__dirname, 'migrations', file), 'utf8');
+      await client.query('BEGIN');
+      try {
+        await client.query(sql);
+        await client.query('INSERT INTO schema_migrations(version) VALUES ($1)', [version]);
+        await client.query('COMMIT');
+        console.log(`Applied database migration ${version}`);
+      } catch (error) {
+        await client.query('ROLLBACK');
+        throw error;
+      }
+    }
+  } finally {
+    try {
+      await client.query('SELECT pg_advisory_unlock($1)', [981774302]);
+    } finally {
+      client.release();
+    }
+  }
+}
+
+async function requireAuth(
+  req: express.Request,
+  res: express.Response,
+  next: express.NextFunction
+): Promise<void> {
+  const token = req.cookies?.[AUTH_COOKIE];
+  if (typeof token !== 'string' || token.length > 200) {
+    res.status(401).json({ error: 'Přihlaste se prosím.' });
+    return;
+  }
+  try {
+    const result = await pool.query(
+      `SELECT u.id, u.email, u.display_name, s.csrf_token
+       FROM sessions s JOIN users u ON u.id = s.user_id
+       WHERE s.token_hash = $1 AND s.expires_at > now()`,
+      [hashToken(token)]
+    );
+    if (!result.rowCount) {
+      clearAuthCookie(res);
+      res.status(401).json({ error: 'Přihlaste se prosím.' });
+      return;
+    }
+    (req as AuthenticatedRequest).authUser = {
+      id: result.rows[0].id,
+      email: result.rows[0].email,
+      displayName: result.rows[0].display_name,
+      csrfToken: result.rows[0].csrf_token,
+    };
+    next();
+  } catch (error) {
+    console.error('Authentication lookup failed:', error);
+    res.status(503).json({ error: 'Ověření přihlášení je dočasně nedostupné.' });
+  }
+}
+
+function verifySessionCsrf(req: express.Request, res: express.Response, next: express.NextFunction): void {
+  const user = (req as AuthenticatedRequest).authUser;
+  const supplied = req.get('x-csrf-token');
+  if (!user || !supplied || supplied !== user.csrfToken) {
+    res.status(403).json({ error: 'Neplatný bezpečnostní token požadavku.' });
+    return;
+  }
+  verifyCsrfHeader(req, res, next);
+}
+
+async function enforceAuthRateLimit(req: express.Request, res: express.Response, next: express.NextFunction): Promise<void> {
+  try {
+    const key = hashToken(`auth:${req.ip || 'unknown'}`);
+    const result = await pool.query(
+      `INSERT INTO auth_rate_limits (key, window_started_at, attempts)
+       VALUES ($1, now(), 1)
+       ON CONFLICT (key) DO UPDATE SET
+         attempts = CASE WHEN auth_rate_limits.window_started_at < now() - interval '15 minutes'
+           THEN 1 ELSE auth_rate_limits.attempts + 1 END,
+         window_started_at = CASE WHEN auth_rate_limits.window_started_at < now() - interval '15 minutes'
+           THEN now() ELSE auth_rate_limits.window_started_at END
+       RETURNING attempts`,
+      [key]
+    );
+    if (Number(result.rows[0]?.attempts) > 20) {
+      res.status(429).json({ error: 'Příliš mnoho pokusů. Zkuste to znovu za 15 minut.' });
+      return;
+    }
+    next();
+  } catch (error) {
+    console.error('Authentication rate limiter failed:', error);
+    res.status(503).json({ error: 'Přihlašovací služba je dočasně nedostupná.' });
+  }
+}
+
+async function createSession(userId: string): Promise<{ token: string; csrfToken: string }> {
+  const token = newOpaqueToken();
+  const csrfToken = newOpaqueToken();
+  await pool.query(
+    `INSERT INTO sessions(token_hash, user_id, csrf_token, expires_at)
+     VALUES($1, $2, $3, now() + interval '14 days')`,
+    [hashToken(token), userId, csrfToken]
+  );
+  return { token, csrfToken };
+}
+
+function publicUser(user: { id: string; email: string; display_name: string; is_admin: boolean }) {
+  return { uid: user.id, email: user.email, displayName: user.display_name, isAdmin: user.is_admin };
+}
+
+function validProjectId(id: string): boolean {
+  return /^[a-zA-Z0-9_-]{1,100}$/.test(id);
+}
+
+function validEmail(value: string): boolean {
+  return value.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value);
+}
+
+function getAuthUser(req: express.Request): AuthenticatedUser {
+  return (req as AuthenticatedRequest).authUser!;
+}
+
 async function fetchProviderUser(
   provider: GitProvider,
   apiBase: string,
@@ -303,15 +540,293 @@ async function fetchProviderUser(
   };
 }
 
-async function startServer() {
+export async function startServer() {
+  if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535) throw new Error('PORT must be a valid TCP port.');
+  const parsedDomain = new URL(`https://${APP_DOMAIN}`);
+  if (parsedDomain.hostname !== APP_DOMAIN || parsedDomain.port || parsedDomain.pathname !== '/') {
+    throw new Error('APP_DOMAIN must contain only a hostname, without a scheme, port or path.');
+  }
+  if (process.env.NODE_ENV === 'production' && !readConfiguredSecret('DB_PASSWORD')) {
+    throw new Error('DB_PASSWORD_FILE must point to a database password secret in production.');
+  }
+  await runMigrations();
+
   const app = express();
   app.set('trust proxy', 1);
-  app.use(express.json({ limit: '12mb' }));
+  app.disable('x-powered-by');
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    res.setHeader(
+      'Content-Security-Policy',
+      "default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; script-src 'self'; worker-src 'self' blob:; font-src 'self' data: https://fonts.gstatic.com; connect-src 'self'"
+    );
+    if (_req.path.startsWith('/api/')) res.setHeader('Cache-Control', 'no-store');
+    if (process.env.NODE_ENV === 'production') {
+      res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    }
+    next();
+  });
+  app.use(express.json({ limit: '40mb' }));
   app.use(cookieParser());
+
+  app.get('/api/health', async (_req, res) => {
+    try {
+      await pool.query('SELECT 1');
+      res.json({ ok: true });
+    } catch (error) {
+      console.error('Health check database query failed:', error);
+      res.status(503).json({ ok: false });
+    }
+  });
+
+  app.get('/api/auth/session', async (req, res) => {
+    const token = req.cookies?.[AUTH_COOKIE];
+    if (typeof token !== 'string' || token.length > 200) return res.json({ user: null });
+    try {
+      const result = await pool.query(
+        `SELECT u.id, u.email, u.display_name, u.is_admin, s.csrf_token
+         FROM sessions s JOIN users u ON u.id = s.user_id
+         WHERE s.token_hash = $1 AND s.expires_at > now()`,
+        [hashToken(token)]
+      );
+      if (!result.rowCount) {
+        clearAuthCookie(res);
+        return res.json({ user: null });
+      }
+      return res.json({
+        user: publicUser(result.rows[0]),
+        csrfToken: result.rows[0].csrf_token,
+      });
+    } catch (error) {
+      console.error('Failed to restore session:', error);
+      return res.status(503).json({ error: 'Přihlášení je dočasně nedostupné.' });
+    }
+  });
+
+  app.get('/api/auth/setup', async (_req, res) => {
+    try {
+      const result = await pool.query('SELECT EXISTS(SELECT 1 FROM users WHERE is_admin) AS initialized');
+      return res.json({ setupRequired: !result.rows[0].initialized });
+    } catch (error) {
+      console.error('Failed to check installation status:', error);
+      return res.status(503).json({ error: 'Stav instalace se nepodařilo načíst.' });
+    }
+  });
+
+  app.post(['/api/auth/register', '/api/auth/setup'], verifyCsrfHeader, enforceAuthRateLimit, async (req, res) => {
+    const setup = req.path === '/api/auth/setup';
+    const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    const displayName = typeof req.body?.displayName === 'string' ? req.body.displayName.trim() : '';
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    if (!validEmail(email) || displayName.length < 1 || displayName.length > 120 || password.length < 12 || password.length > 256) {
+      return res.status(422).json({ error: 'Vyplňte platný e-mail, jméno (1–120 znaků) a heslo dlouhé 12–256 znaků.' });
+    }
+    try {
+      const passwordHash = await hashPassword(password);
+      const client = await pool.connect();
+      let user: { id: string; email: string; display_name: string; is_admin: boolean };
+      try {
+        await client.query('BEGIN');
+        await client.query('SELECT pg_advisory_xact_lock($1)', [981774303]);
+        const status = await client.query('SELECT EXISTS(SELECT 1 FROM users WHERE is_admin) AS initialized');
+        if (setup === Boolean(status.rows[0].initialized)) {
+          await client.query('ROLLBACK');
+          return res.status(409).json({
+            error: setup ? 'Správce již byl nastaven. Přihlaste se.' : 'Nejprve dokončete úvodní nastavení správce.',
+          });
+        }
+        const existing = setup
+          ? await client.query('SELECT id, email, display_name, password_hash, is_admin FROM users WHERE email = $1', [email])
+          : null;
+        if (existing?.rowCount) {
+          if (!(await verifyPassword(password, existing.rows[0].password_hash))) {
+            await client.query('ROLLBACK');
+            return res.status(401).json({ error: 'Pro nastavení existujícího účtu zadejte jeho správné heslo.' });
+          }
+          const promoted = await client.query(
+            'UPDATE users SET is_admin = true WHERE id = $1 RETURNING id, email, display_name, is_admin',
+            [existing.rows[0].id]
+          );
+          user = promoted.rows[0];
+        } else {
+          const inserted = await client.query(
+            `INSERT INTO users(email, display_name, password_hash, is_admin)
+             VALUES($1, $2, $3, $4) RETURNING id, email, display_name, is_admin`,
+            [email, displayName, passwordHash, setup]
+          );
+          user = inserted.rows[0];
+        }
+        await client.query(
+          `INSERT INTO user_settings(user_id, git_config)
+           VALUES($1, $2::jsonb) ON CONFLICT(user_id) DO NOTHING`,
+          [user.id, JSON.stringify({
+            provider: 'github', serverUrl: 'https://github.com', owner: '', repo: '', branch: 'main',
+            basePath: 'pcbcraft-workspace', authorName: displayName, authorEmail: email,
+            authMode: 'pat', autoSync: false,
+          })]
+        );
+        await client.query('COMMIT');
+      } catch (error) {
+        await client.query('ROLLBACK');
+        throw error;
+      } finally {
+        client.release();
+      }
+      const session = await createSession(user.id);
+      setAuthCookie(res, session.token);
+      return res.status(201).json({ user: publicUser(user), csrfToken: session.csrfToken });
+    } catch (error) {
+      if ((error as { code?: string }).code === '23505') {
+        return res.status(409).json({ error: 'Účet s tímto e-mailem již existuje.' });
+      }
+      console.error('Account registration failed:', error);
+      return res.status(500).json({ error: 'Účet se nepodařilo vytvořit.' });
+    }
+  });
+
+  app.post('/api/auth/login', verifyCsrfHeader, enforceAuthRateLimit, async (req, res) => {
+    const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    if (!validEmail(email) || password.length > 256) {
+      return res.status(401).json({ error: 'Neplatný e-mail nebo heslo.' });
+    }
+    try {
+      const result = await pool.query(
+        'SELECT id, email, display_name, password_hash, is_admin FROM users WHERE email = $1',
+        [email]
+      );
+      const user = result.rows[0];
+      if (!user || !(await verifyPassword(password, user.password_hash))) {
+        return res.status(401).json({ error: 'Neplatný e-mail nebo heslo.' });
+      }
+      const session = await createSession(user.id);
+      setAuthCookie(res, session.token);
+      return res.json({ user: publicUser(user), csrfToken: session.csrfToken });
+    } catch (error) {
+      console.error('Sign in failed:', error);
+      return res.status(500).json({ error: 'Přihlášení se nezdařilo.' });
+    }
+  });
+
+  app.post('/api/auth/logout', requireAuth, verifySessionCsrf, async (req, res) => {
+    try {
+      const token = req.cookies?.[AUTH_COOKIE];
+      if (typeof token === 'string') await pool.query('DELETE FROM sessions WHERE token_hash = $1', [hashToken(token)]);
+      clearAuthCookie(res);
+      return res.json({ ok: true });
+    } catch (error) {
+      console.error('Sign out failed:', error);
+      return res.status(500).json({ error: 'Odhlášení se nezdařilo.' });
+    }
+  });
+
+  app.get('/api/me/git', requireAuth, async (req, res) => {
+    try {
+      const user = getAuthUser(req);
+      const result = await pool.query('SELECT git_config FROM user_settings WHERE user_id = $1', [user.id]);
+      return res.json({ config: result.rows[0]?.git_config || null });
+    } catch (error) {
+      console.error('Failed to read Git settings:', error);
+      return res.status(500).json({ error: 'Nastavení Gitu se nepodařilo načíst.' });
+    }
+  });
+
+  app.put('/api/me/git', requireAuth, verifySessionCsrf, async (req, res) => {
+    const user = getAuthUser(req);
+    const value = req.body;
+    const allowedProviders = ['github', 'gitlab', 'gitea'];
+    const fields = ['serverUrl', 'owner', 'repo', 'branch', 'basePath', 'authorName', 'authorEmail'];
+    if (!value || !allowedProviders.includes(value.provider) || fields.some((key) => typeof value[key] !== 'string' || value[key].length > 300)) {
+      return res.status(422).json({ error: 'Neplatné nastavení Gitu.' });
+    }
+    try {
+      await pool.query(
+        `INSERT INTO user_settings(user_id, git_config)
+         VALUES($1, $2::jsonb)
+         ON CONFLICT(user_id) DO UPDATE SET git_config = EXCLUDED.git_config`,
+        [user.id, JSON.stringify({
+          provider: value.provider,
+          serverUrl: value.serverUrl,
+          owner: value.owner,
+          repo: value.repo,
+          branch: value.branch,
+          basePath: value.basePath,
+          authorName: value.authorName,
+          authorEmail: value.authorEmail,
+          authMode: value.authMode === 'oauth' ? 'oauth' : 'pat',
+          autoSync: Boolean(value.autoSync),
+          lastSyncSha: typeof value.lastSyncSha === 'string' ? value.lastSyncSha.slice(0, 64) : undefined,
+        })]
+      );
+      return res.json({ ok: true });
+    } catch (error) {
+      console.error('Failed to save Git settings:', error);
+      return res.status(500).json({ error: 'Nastavení Gitu se nepodařilo uložit.' });
+    }
+  });
+
+  app.get('/api/me/git-credentials', requireAuth, async (req, res) => {
+    try {
+      const user = getAuthUser(req);
+      const result = await pool.query('SELECT git_credentials FROM user_settings WHERE user_id = $1', [user.id]);
+      const stored = result.rows[0]?.git_credentials as { provider: string; serverUrl: string; encryptedToken: string; tokenHint: string } | null;
+      if (!stored) return res.json({ credentials: null });
+      return res.json({
+        credentials: {
+          provider: stored.provider,
+          serverUrl: stored.serverUrl,
+          accessToken: decryptSecret(stored.encryptedToken),
+          tokenHint: stored.tokenHint,
+        },
+      });
+    } catch (error) {
+      console.error('Failed to read Git credentials:', error);
+      return res.status(500).json({ error: 'Uložené přihlašovací údaje ke Gitu se nepodařilo načíst.' });
+    }
+  });
+
+  app.put('/api/me/git-credentials', requireAuth, verifySessionCsrf, async (req, res) => {
+    const user = getAuthUser(req);
+    const { provider, serverUrl, accessToken } = req.body || {};
+    if (!['github', 'gitlab', 'gitea'].includes(provider) || typeof serverUrl !== 'string' ||
+      serverUrl.length > 200 || typeof accessToken !== 'string' || accessToken.trim().length < 4 ||
+      accessToken.trim().length > 512) {
+      return res.status(422).json({ error: 'Neplatné údaje pro připojení ke Gitu.' });
+    }
+    const token = accessToken.trim();
+    const tokenHint = `${token.length >= 8 ? token.slice(0, 4) : ''}••••${token.slice(-4)}`.slice(0, 32);
+    try {
+      await pool.query(
+        `INSERT INTO user_settings(user_id, git_credentials)
+         VALUES($1, $2::jsonb)
+         ON CONFLICT(user_id) DO UPDATE SET git_credentials = EXCLUDED.git_credentials`,
+        [user.id, JSON.stringify({ provider, serverUrl, encryptedToken: encryptSecret(token), tokenHint })]
+      );
+      return res.json({ tokenHint });
+    } catch (error) {
+      console.error('Failed to save Git credentials:', error);
+      return res.status(500).json({ error: 'Přihlašovací údaje ke Gitu se nepodařilo uložit.' });
+    }
+  });
+
+  app.delete('/api/me/git-credentials', requireAuth, verifySessionCsrf, async (req, res) => {
+    try {
+      await pool.query('UPDATE user_settings SET git_credentials = NULL WHERE user_id = $1', [getAuthUser(req).id]);
+      return res.json({ ok: true });
+    } catch (error) {
+      console.error('Failed to delete Git credentials:', error);
+      return res.status(500).json({ error: 'Přihlašovací údaje ke Gitu se nepodařilo odstranit.' });
+    }
+  });
 
   // =========================================================================
   // Per-User Git Auth Status, Personal Access Token & Optional GitHub OAuth
   // =========================================================================
+  app.use(['/api/git', '/api/auth/github', '/auth/github'], requireAuth);
+
   app.get(['/api/git/status', '/api/auth/github/status'], async (req, res) => {
     const clientId = process.env.GITHUB_CLIENT_ID;
     const clientSecret = process.env.GITHUB_CLIENT_SECRET;
@@ -1212,6 +1727,389 @@ async function startServer() {
     }
   });
 
+  app.post('/api/projects/:id/share-links', requireAuth, verifySessionCsrf, async (req, res) => {
+    const mode: unknown = req.body?.mode;
+    if (!validProjectId(req.params.id) || (mode !== 'view' && mode !== 'edit')) {
+      return res.status(422).json({ error: 'Neplatný režim sdílení.' });
+    }
+    try {
+      const token = newOpaqueToken();
+      const result = await pool.query(
+        `INSERT INTO project_share_links(token_hash, project_id, access_mode)
+         SELECT $1, id, $3 FROM projects WHERE id=$2 AND owner_id=$4
+         ON CONFLICT(project_id, access_mode) DO UPDATE SET token_hash=EXCLUDED.token_hash
+         RETURNING project_id`,
+        [hashToken(token), req.params.id, mode, getAuthUser(req).id]
+      );
+      if (!result.rowCount) return res.status(404).json({ error: 'Projekt nebyl nalezen nebo nejste jeho vlastníkem.' });
+      return res.json({ path: `/share/${mode}/${token}` });
+    } catch (error) {
+      console.error('Failed to create share link:', error);
+      return res.status(500).json({ error: 'Odkaz se nepodařilo vytvořit.' });
+    }
+  });
+
+  app.get('/api/share/:token', async (req, res) => {
+    if (!/^[\w-]{43}$/.test(req.params.token)) {
+      return res.status(404).json({ error: 'Odkaz není platný.' });
+    }
+    try {
+      const result = await pool.query(
+        `SELECT p.id, p.name, p.description, p.eagle_version, p.has_schematic, p.revision,
+                p.schematic_xml, p.board_xml, p.last_edited_by_device, p.updated_at
+         FROM project_share_links l JOIN projects p ON p.id=l.project_id
+         WHERE l.token_hash=$1 AND l.access_mode='view'`,
+        [hashToken(req.params.token)]
+      );
+      if (!result.rowCount) return res.status(404).json({ error: 'Odkaz není platný nebo byl nahrazen.' });
+      const row = result.rows[0];
+      return res.json({
+        project: {
+          id: row.id, name: row.name, description: row.description, eagleVersion: row.eagle_version,
+          hasSchematic: row.has_schematic, revision: row.revision, updatedAt: row.updated_at,
+          lastEditedByDevice: row.last_edited_by_device,
+        },
+        schematicXml: row.schematic_xml || undefined,
+        boardXml: row.board_xml,
+      });
+    } catch (error) {
+      console.error('Failed to read public project:', error);
+      return res.status(500).json({ error: 'Sdílený projekt se nepodařilo načíst.' });
+    }
+  });
+
+  app.post('/api/share/:token/accept', requireAuth, verifySessionCsrf, async (req, res) => {
+    if (!/^[\w-]{43}$/.test(req.params.token)) {
+      return res.status(404).json({ error: 'Odkaz není platný.' });
+    }
+    try {
+      const result = await pool.query(
+        `INSERT INTO project_shares(project_id, email, can_edit)
+         SELECT project_id, $2, true FROM project_share_links
+         WHERE token_hash=$1 AND access_mode='edit'
+         ON CONFLICT(project_id, email) DO UPDATE SET can_edit=true
+         RETURNING project_id`,
+        [hashToken(req.params.token), getAuthUser(req).email]
+      );
+      if (!result.rowCount) return res.status(404).json({ error: 'Editační odkaz není platný nebo byl nahrazen.' });
+      return res.json({ projectId: result.rows[0].project_id });
+    } catch (error) {
+      console.error('Failed to accept edit link:', error);
+      return res.status(500).json({ error: 'Editační odkaz se nepodařilo přijmout.' });
+    }
+  });
+
+  app.get('/api/projects', requireAuth, async (req, res) => {
+    try {
+      const user = getAuthUser(req);
+      const result = await pool.query(
+        `SELECT p.*, (p.owner_id = $1) AS is_owner, COALESCE(s.can_edit, false) AS can_edit
+         FROM projects p
+         LEFT JOIN project_shares s ON s.project_id = p.id AND s.email = $2
+         WHERE p.owner_id = $1 OR s.email = $2
+         ORDER BY p.updated_at DESC LIMIT 200`,
+        [user.id, user.email]
+      );
+      const projects = result.rows.map((row) => ({
+        id: row.id,
+        name: row.name,
+        description: row.description,
+        eagleVersion: row.eagle_version,
+        gridUnit: row.grid_unit,
+        partCount: row.part_count,
+        netCount: row.net_count,
+        hasSchematic: row.has_schematic,
+        gitRepo: row.git_repo || undefined,
+        gitBranch: row.git_branch || undefined,
+        gitPath: row.git_path || undefined,
+        gitLastCommitSha: row.git_last_commit_sha || undefined,
+        lastEditedByDevice: row.last_edited_by_device,
+        updatedAt: new Date(row.updated_at).toISOString(),
+        syncedToServer: true,
+        isOwner: row.is_owner,
+        canEdit: row.is_owner || row.can_edit,
+      }));
+      return res.json({ projects });
+    } catch (error) {
+      console.error('Failed to list projects:', error);
+      return res.status(500).json({ error: 'Projekty se nepodařilo načíst.' });
+    }
+  });
+
+  app.get('/api/projects/:id', requireAuth, async (req, res) => {
+    const id = req.params.id;
+    if (!validProjectId(id)) return res.status(400).json({ error: 'Neplatný identifikátor projektu.' });
+    try {
+      const user = getAuthUser(req);
+      const result = await pool.query(
+        `SELECT p.*, (p.owner_id = $2) AS is_owner, COALESCE(s.can_edit, false) AS can_edit
+         FROM projects p
+         LEFT JOIN project_shares s ON s.project_id = p.id AND s.email = $3
+         WHERE p.id = $1 AND (p.owner_id = $2 OR s.email = $3)`,
+        [id, user.id, user.email]
+      );
+      if (!result.rowCount) return res.status(404).json({ error: 'Projekt nebyl nalezen.' });
+      const row = result.rows[0];
+      return res.json({
+        project: {
+          id: row.id,
+          name: row.name,
+          description: row.description,
+          eagleVersion: row.eagle_version,
+          gridUnit: row.grid_unit,
+          partCount: row.part_count,
+          netCount: row.net_count,
+          hasSchematic: row.has_schematic,
+          gitRepo: row.git_repo || undefined,
+          gitBranch: row.git_branch || undefined,
+          gitPath: row.git_path || undefined,
+          gitLastCommitSha: row.git_last_commit_sha || undefined,
+          lastEditedByDevice: row.last_edited_by_device,
+          revision: row.revision,
+          updatedAt: new Date(row.updated_at).toISOString(),
+          syncedToServer: true,
+          isOwner: row.is_owner,
+          canEdit: row.is_owner || row.can_edit,
+        },
+        schematicXml: row.schematic_xml || undefined,
+        boardXml: row.board_xml || undefined,
+      });
+    } catch (error) {
+      console.error('Failed to load project:', error);
+      return res.status(500).json({ error: 'Projekt se nepodařilo načíst.' });
+    }
+  });
+
+  app.put('/api/projects/:id', requireAuth, verifySessionCsrf, async (req, res) => {
+    const id = req.params.id;
+    const user = getAuthUser(req);
+    const value = req.body;
+    if (!validProjectId(id) || !value || typeof value.name !== 'string' ||
+      typeof value.description !== 'string' || typeof value.hasSchematic !== 'boolean' ||
+      !['mm', 'inch', 'mil'].includes(value.gridUnit) ||
+      !Number.isInteger(value.partCount) || value.partCount < 0 || value.partCount > 1000000 ||
+      !Number.isInteger(value.netCount) || value.netCount < 0 || value.netCount > 1000000 ||
+      !Number.isInteger(value.revision) || value.revision < 1 ||
+      (value.schematicXml !== null && (typeof value.schematicXml !== 'string' || value.schematicXml.length > MAX_XML_CHARS)) ||
+      (typeof value.boardXml !== 'string' || value.boardXml.length > MAX_XML_CHARS)) {
+      return res.status(422).json({ error: 'Projekt obsahuje neplatná nebo příliš velká data.' });
+    }
+    if (value.name.trim().length < 1 || value.name.length > 120 || value.description.length > 500) {
+      return res.status(422).json({ error: 'Název nebo popis projektu je příliš dlouhý.' });
+    }
+    try {
+      const result = await pool.query(
+        `INSERT INTO projects(
+           id, owner_id, name, description, eagle_version, grid_unit, part_count, net_count,
+           has_schematic, schematic_xml, board_xml, revision, git_repo, git_branch, git_path,
+           git_last_commit_sha, last_edited_by_device, updated_at
+         )
+         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,now())
+         ON CONFLICT(id) DO UPDATE SET
+           name = EXCLUDED.name, description = EXCLUDED.description,
+           eagle_version = EXCLUDED.eagle_version, grid_unit = EXCLUDED.grid_unit,
+           part_count = EXCLUDED.part_count, net_count = EXCLUDED.net_count,
+           has_schematic = EXCLUDED.has_schematic, schematic_xml = EXCLUDED.schematic_xml,
+           board_xml = EXCLUDED.board_xml, revision = EXCLUDED.revision,
+           git_repo = EXCLUDED.git_repo, git_branch = EXCLUDED.git_branch,
+           git_path = EXCLUDED.git_path, git_last_commit_sha = EXCLUDED.git_last_commit_sha,
+           last_edited_by_device = EXCLUDED.last_edited_by_device, updated_at = now()
+         WHERE projects.owner_id = $2 OR EXISTS (
+           SELECT 1 FROM project_shares s WHERE s.project_id = projects.id AND s.email = $18 AND s.can_edit
+         )
+         RETURNING id`,
+        [
+          id,
+          user.id,
+          value.name.trim().slice(0, 120),
+          value.description.slice(0, 500),
+          typeof value.eagleVersion === 'string' ? value.eagleVersion.slice(0, 24) : '9.6.2',
+          value.gridUnit,
+          value.partCount,
+          value.netCount,
+          value.hasSchematic,
+          value.schematicXml,
+          value.boardXml,
+          value.revision,
+          typeof value.gitRepo === 'string' ? value.gitRepo.slice(0, 200) : null,
+          typeof value.gitBranch === 'string' ? value.gitBranch.slice(0, 100) : null,
+          typeof value.gitPath === 'string' ? value.gitPath.slice(0, 200) : null,
+          typeof value.gitLastCommitSha === 'string' ? value.gitLastCommitSha.slice(0, 64) : null,
+          typeof value.lastEditedByDevice === 'string' ? value.lastEditedByDevice.slice(0, 100) : '',
+          user.email,
+        ]
+      );
+      if (!result.rowCount) return res.status(403).json({ error: 'K tomuto projektu nemáte právo zápisu.' });
+      return res.json({ ok: true });
+    } catch (error) {
+      console.error('Failed to save project:', error);
+      return res.status(500).json({ error: 'Projekt se nepodařilo uložit.' });
+    }
+  });
+
+  app.patch('/api/projects/:id/git', requireAuth, verifySessionCsrf, async (req, res) => {
+    const id = req.params.id;
+    const user = getAuthUser(req);
+    const value = req.body || {};
+    if (!validProjectId(id) || ['gitRepo', 'gitBranch', 'gitPath', 'gitLastCommitSha'].some(
+      (key) => value[key] !== undefined && (typeof value[key] !== 'string' || value[key].length > 300)
+    )) {
+      return res.status(422).json({ error: 'Neplatná Git metadata projektu.' });
+    }
+    try {
+      const result = await pool.query(
+        `UPDATE projects SET git_repo=$3, git_branch=$4, git_path=$5, git_last_commit_sha=$6, updated_at=now()
+         WHERE id=$1 AND owner_id=$2`,
+        [id, user.id, value.gitRepo || '', value.gitBranch || '', value.gitPath || '', value.gitLastCommitSha || '']
+      );
+      return result.rowCount ? res.json({ ok: true }) : res.status(404).json({ error: 'Projekt nebyl nalezen.' });
+    } catch (error) {
+      console.error('Failed to update project Git metadata:', error);
+      return res.status(500).json({ error: 'Git metadata projektu se nepodařilo uložit.' });
+    }
+  });
+
+  app.put('/api/projects/:id/shares', requireAuth, verifySessionCsrf, async (req, res) => {
+    const id = req.params.id;
+    const user = getAuthUser(req);
+    const emails = req.body?.emails;
+    if (!validProjectId(id) || !Array.isArray(emails) || emails.length < 1 || emails.length > 50 ||
+      emails.some((email: unknown) => typeof email !== 'string' || !validEmail(email.trim()))) {
+      return res.status(422).json({ error: 'Zadejte 1 až 50 platných e-mailových adres.' });
+    }
+    const recipients = Array.from(new Set((emails as string[]).map((email) => email.trim().toLowerCase())))
+      .filter((email) => email !== user.email);
+    if (recipients.length === 0) return res.status(422).json({ error: 'Projekt nelze sdílet s vlastním účtem.' });
+    let client: PoolClient | undefined;
+    try {
+      client = await pool.connect();
+      await client.query('BEGIN');
+      const owned = await client.query('SELECT 1 FROM projects WHERE id=$1 AND owner_id=$2 FOR UPDATE', [id, user.id]);
+      if (!owned.rowCount) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ error: 'Projekt nebyl nalezen nebo nejste jeho vlastníkem.' });
+      }
+      for (const email of recipients) {
+        await client.query(
+          `INSERT INTO project_shares(project_id, email, can_edit)
+           VALUES($1, $2, true)
+           ON CONFLICT(project_id, email) DO UPDATE SET can_edit = true`,
+          [id, email]
+        );
+      }
+      await client.query('COMMIT');
+      return res.json({ ok: true });
+    } catch (error) {
+      if (client) await client.query('ROLLBACK').catch((rollbackError) => {
+        console.error('Failed to roll back project sharing transaction:', rollbackError);
+      });
+      console.error('Failed to share project:', error);
+      return res.status(500).json({ error: 'Projekt se nepodařilo sdílet.' });
+    } finally {
+      client?.release();
+    }
+  });
+
+  app.delete('/api/projects/:id', requireAuth, verifySessionCsrf, async (req, res) => {
+    const id = req.params.id;
+    if (!validProjectId(id)) return res.status(400).json({ error: 'Neplatný identifikátor projektu.' });
+    try {
+      const result = await pool.query('DELETE FROM projects WHERE id=$1 AND owner_id=$2', [id, getAuthUser(req).id]);
+      return result.rowCount ? res.json({ ok: true }) : res.status(404).json({ error: 'Projekt nebyl nalezen.' });
+    } catch (error) {
+      console.error('Failed to delete project:', error);
+      return res.status(500).json({ error: 'Projekt se nepodařilo odstranit.' });
+    }
+  });
+
+  app.get('/api/libraries', requireAuth, async (req, res) => {
+    try {
+      const result = await pool.query(
+        `SELECT id, name, description, enabled, source_repo, lbr_xml, updated_at
+         FROM libraries WHERE owner_id=$1 ORDER BY updated_at DESC LIMIT 200`,
+        [getAuthUser(req).id]
+      );
+      return res.json({
+        libraries: result.rows.map((row) => ({
+          id: row.id, name: row.name, description: row.description, enabled: row.enabled,
+          sourceRepo: row.source_repo || undefined, lbrXml: row.lbr_xml,
+          updatedAt: new Date(row.updated_at).toISOString(),
+        })),
+      });
+    } catch (error) {
+      console.error('Failed to list libraries:', error);
+      return res.status(500).json({ error: 'Knihovny se nepodařilo načíst.' });
+    }
+  });
+
+  app.put('/api/libraries/:id', requireAuth, verifySessionCsrf, async (req, res) => {
+    const id = req.params.id;
+    const user = getAuthUser(req);
+    const value = req.body;
+    if (!validProjectId(id) || !value || typeof value.name !== 'string' || value.name.trim().length < 1 ||
+      value.name.length > 120 || typeof value.description !== 'string' || value.description.length > 500 ||
+      typeof value.enabled !== 'boolean' || typeof value.lbrXml !== 'string' ||
+      value.lbrXml.length > MAX_XML_CHARS || (value.sourceRepo !== undefined &&
+        (typeof value.sourceRepo !== 'string' || value.sourceRepo.length > 200))) {
+      return res.status(422).json({ error: 'Knihovna obsahuje neplatná nebo příliš velká data.' });
+    }
+    try {
+      const result = await pool.query(
+        `INSERT INTO libraries(id, owner_id, name, description, enabled, source_repo, lbr_xml, updated_at)
+         VALUES($1,$2,$3,$4,$5,$6,$7,now())
+         ON CONFLICT(id) DO UPDATE SET name=EXCLUDED.name, description=EXCLUDED.description,
+           enabled=EXCLUDED.enabled, source_repo=EXCLUDED.source_repo, lbr_xml=EXCLUDED.lbr_xml, updated_at=now()
+         WHERE libraries.owner_id=$2
+         RETURNING id`,
+        [id, user.id, value.name.trim(), value.description, value.enabled, value.sourceRepo || null, value.lbrXml]
+      );
+      return result.rowCount ? res.json({ ok: true }) : res.status(403).json({ error: 'Knihovnu nelze přepsat.' });
+    } catch (error) {
+      console.error('Failed to save library:', error);
+      return res.status(500).json({ error: 'Knihovnu se nepodařilo uložit.' });
+    }
+  });
+
+  app.patch('/api/libraries/:id', requireAuth, verifySessionCsrf, async (req, res) => {
+    const enabled = req.body?.enabled;
+    if (!validProjectId(req.params.id) || typeof enabled !== 'boolean') {
+      return res.status(422).json({ error: 'Neplatná změna knihovny.' });
+    }
+    try {
+      const result = await pool.query(
+        'UPDATE libraries SET enabled=$3, updated_at=now() WHERE id=$1 AND owner_id=$2',
+        [req.params.id, getAuthUser(req).id, enabled]
+      );
+      return result.rowCount ? res.json({ ok: true }) : res.status(404).json({ error: 'Knihovna nebyla nalezena.' });
+    } catch (error) {
+      console.error('Failed to update library:', error);
+      return res.status(500).json({ error: 'Knihovnu se nepodařilo změnit.' });
+    }
+  });
+
+  app.delete('/api/libraries/:id', requireAuth, verifySessionCsrf, async (req, res) => {
+    if (!validProjectId(req.params.id)) return res.status(400).json({ error: 'Neplatný identifikátor knihovny.' });
+    try {
+      const result = await pool.query('DELETE FROM libraries WHERE id=$1 AND owner_id=$2', [
+        req.params.id, getAuthUser(req).id,
+      ]);
+      return result.rowCount ? res.json({ ok: true }) : res.status(404).json({ error: 'Knihovna nebyla nalezena.' });
+    } catch (error) {
+      console.error('Failed to delete library:', error);
+      return res.status(500).json({ error: 'Knihovnu se nepodařilo odstranit.' });
+    }
+  });
+
+  app.use((error: unknown, req: express.Request, res: express.Response, next: express.NextFunction) => {
+    if (res.headersSent) return next(error);
+    const status = (error as { status?: number }).status;
+    if (status === 400 || status === 413) {
+      return res.status(status).json({ error: status === 413 ? 'Požadavek je příliš velký.' : 'Neplatný JSON požadavek.' });
+    }
+    console.error('Unhandled request error:', error);
+    return res.status(500).json({ error: 'Požadavek se nepodařilo zpracovat.' });
+  });
+
   // =========================================================================
   // Vite Dev Middleware or Static Production Build
   // =========================================================================
@@ -1229,9 +2127,26 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`EAGLE Cloud EDA server running on http://0.0.0.0:${PORT}`);
+  const appServer = app.listen(PORT, '0.0.0.0', () => {
+    console.log(`PCBCraft HTTP server listening on port ${PORT}`);
   });
+  const shutdown = () => {
+    appServer.close();
+    void pool.end();
+  };
+  process.once('SIGTERM', shutdown);
+  process.once('SIGINT', shutdown);
+  appServer.once('close', () => {
+    process.removeListener('SIGTERM', shutdown);
+    process.removeListener('SIGINT', shutdown);
+  });
+  return appServer;
 }
 
-startServer();
+if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
+  startServer().catch((error) => {
+    console.error('Server startup failed:', error);
+    process.exitCode = 1;
+    void pool.end();
+  });
+}

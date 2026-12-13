@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { getDeviceVariants, resolveDeviceVariant } from '../engine/deviceVariants';
 import {
   AlertCircle,
   AlertTriangle,
@@ -826,6 +827,23 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                       <label className="block text-[11px] text-[#8B95A5] mb-1">Pouzdro (PKG)</label>
                       {(() => {
                         const foundDs = findDeviceSet(libraries, part.library, part.deviceset, undefined, part.device);
+                        if (foundDs && project.hasSchematic !== false) {
+                          const variants = getDeviceVariants(foundDs.deviceset);
+                          const variant = resolveDeviceVariant(foundDs.deviceset, part.device);
+                          return (
+                            <select
+                              aria-label="Varianta součástky"
+                              value={variant.name}
+                              disabled={!onChangePartPackage || variants.length < 2}
+                              onChange={(e) => onChangePartPackage?.(part.name, e.target.value)}
+                              className="w-full bg-[#14171D] border border-[#343B47] rounded px-1.5 py-1.5 text-white font-mono-cad text-[11px]"
+                            >
+                              {variants.map((option) => (
+                                <option key={option.name} value={option.name}>{option.name || '(výchozí)'} — {option.packageName || 'Bez pouzdra'}</option>
+                              ))}
+                            </select>
+                          );
+                        }
                         const pkgOptions = new Set<string>();
                         if (part.device) pkgOptions.add(part.device);
                         if (foundDs?.deviceset.packageName) pkgOptions.add(foundDs.deviceset.packageName);

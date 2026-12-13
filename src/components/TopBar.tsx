@@ -18,14 +18,14 @@ import {
   ZoomOut,
   Maximize2,
 } from 'lucide-react';
-import type { User } from 'firebase/auth';
+import type { AuthUser } from '../services/backend';
 import type { EagleProject, EditorMode, GitRepoConfig } from '../types/eagle';
 
 interface TopBarProps {
   mode: EditorMode;
   onChangeMode: (mode: EditorMode) => void;
   project: EagleProject;
-  user: User | null;
+  user: AuthUser | null;
   cloudSyncState: 'local' | 'saving' | 'synced' | 'error';
   gitConfig: GitRepoConfig | null;
   cursorCoords: { x: number; y: number };
