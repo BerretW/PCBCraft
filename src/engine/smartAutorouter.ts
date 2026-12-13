@@ -35,7 +35,7 @@ import {
 } from './netRules';
 import { applyHandDrawnStyleToBoard } from './handDrawnTraces';
 import { applyRegionalWidths, findViaRoutingRegion, getRoutingRegions, regionalTraceStyle } from './routingRegions';
-import { collectCopperContacts, intersectCopper, offsetCopper, wireCopper } from './copperPour';
+import { boardOutline, collectCopperContacts, COPPER_SCALE, intersectCopper, offsetCopper, wireCopper } from './copperPour';
 
 // ============================================================================
 // Intelligent Multi-Variant PathFinder Rip-Up & Reroute PCB AutoRouter
@@ -182,78 +182,42 @@ function segmentToBoxDist(
   );
 }
 
-// Extract closed polygon loops from Layer 20 Dimension wires
-function extractBoardOutlinePolygons(plainWires: EagleWire[]): Array<Array<{ x: number; y: number }>> {
-  const dimWires = plainWires.filter((w) => w.layer === 20);
-  if (dimWires.length < 3) return [];
+type Outline = Array<Array<{ x: number; y: number }>>;
 
-  const segments: Array<{ pts: { x: number; y: number }[]; used: boolean }> = dimWires.map((w) => ({
-    pts: computeEagleArcPoints(w.x1, w.y1, w.x2, w.y2, w.curve, 10),
-    used: false,
-  }));
-
-  const loops: Array<Array<{ x: number; y: number }>> = [];
-  const eps = 0.25;
-
-  for (let i = 0; i < segments.length; i++) {
-    if (segments[i].used) continue;
-    segments[i].used = true;
-    const poly: { x: number; y: number }[] = [...segments[i].pts];
-
-    let extended = true;
-    while (extended) {
-      extended = false;
-      const tail = poly[poly.length - 1];
-      for (let j = 0; j < segments.length; j++) {
-        if (segments[j].used) continue;
-        const pts = segments[j].pts;
-        const first = pts[0];
-        const last = pts[pts.length - 1];
-        if (Math.hypot(tail.x - first.x, tail.y - first.y) <= eps) {
-          segments[j].used = true;
-          for (let k = 1; k < pts.length; k++) poly.push(pts[k]);
-          extended = true;
-          break;
-        } else if (Math.hypot(tail.x - last.x, tail.y - last.y) <= eps) {
-          segments[j].used = true;
-          for (let k = pts.length - 2; k >= 0; k--) poly.push(pts[k]);
-          extended = true;
-          break;
-        }
-      }
-    }
-
-    if (poly.length >= 3) {
-      const head = poly[0];
-      const tail = poly[poly.length - 1];
-      if (Math.hypot(head.x - tail.x, head.y - tail.y) <= eps * 2) {
-        loops.push(poly);
-      }
-    }
-  }
-  return loops;
-}
-
-function pointInPolygon(x: number, y: number, poly: { x: number; y: number }[]): boolean {
+function pointInPolygon(x: number, y: number, outline: Outline): boolean {
   let inside = false;
-  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
-    const xi = poly[i].x;
-    const yi = poly[i].y;
-    const xj = poly[j].x;
-    const yj = poly[j].y;
-    const intersect = yi > y !== yj > y && x < ((xj - xi) * (y - yi)) / (yj - yi + 1e-12) + xi;
-    if (intersect) inside = !inside;
+  for (const poly of outline) {
+    for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+      const xi = poly[i].x;
+      const yi = poly[i].y;
+      const xj = poly[j].x;
+      const yj = poly[j].y;
+      const intersect = yi > y !== yj > y && x < ((xj - xi) * (y - yi)) / (yj - yi + 1e-12) + xi;
+      if (intersect) inside = !inside;
+    }
   }
   return inside;
 }
 
-function distToPolygonEdges(x: number, y: number, poly: { x: number; y: number }[]): number {
+function distToPolygonEdges(x: number, y: number, outline: Outline): number {
   let minD = Infinity;
-  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
-    const d = pointToSegmentDist(x, y, poly[j].x, poly[j].y, poly[i].x, poly[i].y);
-    if (d < minD) minD = d;
+  for (const poly of outline) {
+    for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+      const d = pointToSegmentDist(x, y, poly[j].x, poly[j].y, poly[i].x, poly[i].y);
+      if (d < minD) minD = d;
+    }
   }
   return minD;
+}
+
+function routingOutline(board: EagleProject['board'], libraries: EagleLibrary[]): Outline | null {
+  const paths = boardOutline(board, libraries, false);
+  if (!paths.length && !boardOutline(board, libraries).length) {
+    throw new Error('Obrys Dimension není uzavřený; autorouter nemůže bezpečně určit hranice desky.');
+  }
+  return paths.length
+    ? paths.map(path => path.map(point => ({ x: point.X / COPPER_SCALE, y: point.Y / COPPER_SCALE })))
+    : null;
 }
 
 // Build list of competing EAGLE-style routing variants based on effort & user layer rules
@@ -708,6 +672,7 @@ export function solveSingleVariant(
 
   // Collect all physical pads, holes, and workspace bounds
   const padObstacles: PadObstacle[] = [];
+  const mainOutline = cfg.respectBoardOutline !== false ? routingOutline(workingBoard, libraries) : null;
   let minX = Infinity;
   let minY = Infinity;
   let maxX = -Infinity;
@@ -723,6 +688,9 @@ export function solveSingleVariant(
   for (const w of workingBoard.plainWires) {
     expandBounds(w.x1, w.y1, 1.5);
     expandBounds(w.x2, w.y2, 1.5);
+  }
+  for (const ring of mainOutline || []) {
+    for (const point of ring) expandBounds(point.x, point.y, 1.5);
   }
   if (!Number.isFinite(minX)) {
     minX = 0;
@@ -961,13 +929,7 @@ export function solveSingleVariant(
   const toWorldY = (gy: number) => minY + gy * step;
   const cellIdx = (layerIdx: number, gx: number, gy: number) => layerIdx * layerSize + gy * cols + gx;
 
-  // Extract Layer 20 Board Outline polygons & build out-of-board penalty mask
-  const outlinePolys = cfg.respectBoardOutline !== false ? extractBoardOutlinePolygons(workingBoard.plainWires) : [];
-  const mainOutline =
-    outlinePolys.length > 0
-      ? outlinePolys.reduce((best, cur) => (cur.length > best.length ? cur : best), outlinePolys[0])
-      : null;
-
+  // Build out-of-board penalty mask, including cutouts.
   const boardMask = new Uint8Array(layerSize); // 0 = inside board, 1 = edge margin, 2 = outside board
   const edgeClearance = Math.max(0.25, workingBoard.drc?.boardEdgeClearanceMm || 0.4);
   if (mainOutline) {
@@ -1692,7 +1654,7 @@ export function solveSingleVariant(
     const requestedWidth = traceWidth;
     traceWidth = Math.max(traceWidth, ...getRoutingRegions(workingBoard).map(region => region.rules.minWidthMm || 0));
     const sigId = task.sigId;
-    if (sigId <= 0) return null;
+    if (sigId <= 0 || (mainOutline && !task.bothInsideBoard)) return null;
 
     const taskRules = task.rules;
 
@@ -1905,7 +1867,7 @@ export function solveSingleVariant(
       }
 
       let extraCost = pinCrowdPenalty[idx] + escapeSurfacePenalty;
-      if (mainOutline && task.bothInsideBoard && !nearStart && !nearEnd) {
+      if (mainOutline && task.bothInsideBoard) {
         const bm = boardMask[flat2d];
         if (bm === 2) return -1;
         if (bm === 1) extraCost += 6.0;
@@ -3166,6 +3128,16 @@ export function solveSingleVariant(
     strictClearance: number
   ): boolean => {
     const r = width / 2;
+    if (mainOutline) {
+      const startInside = pointInPolygon(x1, y1, mainOutline);
+      const endInside = pointInPolygon(x2, y2, mainOutline);
+      if (!startInside || !endInside) return false;
+      for (const ring of mainOutline) {
+        for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+          if (segmentToSegmentDist(x1, y1, x2, y2, ring[j].x, ring[j].y, ring[i].x, ring[i].y) < r) return false;
+        }
+      }
+    }
     const rulesA = rulesBySigId.get(sigId);
     const sigNameA = rulesA?.signalName || workingSignals[sigId - 1]?.name || '';
     const isGuardMode = strictClearance <= 0.05;
@@ -5518,6 +5490,7 @@ export function solveSingleVariant(
           const sigId = sigNameToId.get(aw.signal) || -1;
           const sig = finalProject.board.signals.find((s) => s.name === aw.signal);
           if (!sig || sigId <= 0) continue;
+          if (mainOutline && (!pointInPolygon(aw.x1, aw.y1, mainOutline) || !pointInPolygon(aw.x2, aw.y2, mainOutline))) continue;
 
           const sigRules = rulesBySigName.get(aw.signal) || resolveSignalRules(baseProject, aw.signal, cfg);
           const isPower = isPowerSignalName(aw.signal);
@@ -6593,6 +6566,7 @@ export async function runSmartAutorouterAsync(
   config: EagleRouteConfig,
   callbacks?: SmartAutorouterCallbacks
 ): Promise<AutorouterVariantResult[]> {
+  if (config.respectBoardOutline !== false) routingOutline(project.board, libraries);
   const specs = buildAutorouterVariants(config);
   const initialResults: AutorouterVariantResult[] = specs.map((s) => ({
     id: s.id,

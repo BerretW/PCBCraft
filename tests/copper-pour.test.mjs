@@ -193,6 +193,27 @@ test('footprint Dimension arcs and rotated rectangular cutouts follow the placed
   assert.equal(contains(paths, -58, -12), true);
 });
 
+test('outline Gerber includes transformed footprint Dimension and Milling geometry', () => {
+  const { project, libraries } = fixture();
+  project.board.plainWires = [];
+  project.board.elements = [{ id: 'frame', name: 'FRAME1', library: 'test', packageName: 'SMD',
+    x: -40, y: -20, rot: 90, mirrored: true }];
+  const pkg = libraries[0].packages.SMD;
+  pkg.wires = [
+    { layer: 20, x1: 0, y1: 0, x2: 10, y2: 0, width: 0.1 },
+    { layer: 46, x1: 0, y1: 5, x2: 10, y2: 5, width: 0.1 },
+    { layer: 21, x1: 0, y1: 0, x2: 20, y2: 0, width: 0.1 },
+  ];
+  pkg.circles = [{ layer: 20, x: 5, y: 5, radius: 1, width: 0.1 }];
+  pkg.rects = [{ layer: 20, x1: 1, y1: 1, x2: 3, y2: 2 }];
+  const gerber = generateGerberLayer(project, libraries, 20);
+  assert.match(gerber, /X-400000Y-200000D02\*\nX-400000Y-300000D01\*/);
+  assert.match(gerber, /X-450000Y-200000D02\*\nX-450000Y-300000D01\*/);
+  assert.match(gerber, /X-440000Y-250000D02\*/);
+  assert.match(gerber, /X-410000Y-210000D02\*\nX-410000Y-230000D01\*/);
+  assert.doesNotMatch(gerber, /Y-400000D01\*/);
+});
+
 test('hatch bars obey the DRC minimum width even when the imported polygon width is smaller', () => {
   const { project, libraries, polygon } = fixture();
   project.board.drc.minTraceWidthMm = 0.6;

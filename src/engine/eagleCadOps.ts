@@ -2212,6 +2212,37 @@ export function generateGerberLayer(project: EagleProject, libraries: EagleLibra
         );
       }
     }
+    for (const el of board.elements) {
+      const pkg = findPackage(libraries, el.library, el.packageName);
+      if (!pkg) continue;
+      const toBoard = (p: { x: number; y: number }) => transformPoint(p.x, p.y, el.x, el.y, el.rot, el.mirrored);
+      for (const wire of pkg.wires) {
+        if (wire.layer !== 20 && wire.layer !== 46) continue;
+        const points = computeEagleArcPoints(wire.x1, wire.y1, wire.x2, wire.y2, wire.curve, 20).map(toBoard);
+        for (let i = 1; i < points.length; i++) {
+          drawSegment(points[i - 1].x, points[i - 1].y, points[i].x, points[i].y, wire.width || 0.15);
+        }
+      }
+      for (const c of pkg.circles || []) {
+        if (c.layer !== 20 && c.layer !== 46) continue;
+        const center = toBoard(c);
+        for (let i = 0; i < 32; i++) {
+          const a1 = i * Math.PI / 16, a2 = (i + 1) * Math.PI / 16;
+          drawSegment(center.x + Math.cos(a1) * c.radius, center.y + Math.sin(a1) * c.radius,
+            center.x + Math.cos(a2) * c.radius, center.y + Math.sin(a2) * c.radius, c.width || 0.15);
+        }
+      }
+      for (const rect of pkg.rects || []) {
+        if (rect.layer !== 20 && rect.layer !== 46) continue;
+        const cx = (rect.x1 + rect.x2) / 2, cy = (rect.y1 + rect.y2) / 2;
+        const points = [[rect.x1, rect.y1], [rect.x2, rect.y1], [rect.x2, rect.y2], [rect.x1, rect.y2]]
+          .map(([x, y]) => toBoard(transformPoint(x - cx, y - cy, cx, cy, rect.rot || 0)));
+        for (let i = 0; i < points.length; i++) {
+          const a = points[i], b = points[(i + 1) % points.length];
+          drawSegment(a.x, a.y, b.x, b.y, 0.15);
+        }
+      }
+    }
   }
 
   // Silkscreen (21 tPlace / 22 bPlace)

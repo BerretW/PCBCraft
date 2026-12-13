@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createSampleProject } from '../src/data/sampleProject.ts';
-import { collectBoardRestrictZones, findTraceRestrictZone, findViaRestrictZone, runDrc, computeEagleArcPoints } from '../src/engine/eagleCadOps.ts';
-import { runSmartAutorouterSync } from '../src/engine/smartAutorouter.ts';
+import { collectBoardRestrictZones, findTraceRestrictZone, findViaRestrictZone, runDrc, computeEagleArcPoints, transformPoint } from '../src/engine/eagleCadOps.ts';
+import { boardOutline, subtractCopper, wireCopper } from '../src/engine/copperPour.ts';
+import { runSmartAutorouterAsync, runSmartAutorouterSync } from '../src/engine/smartAutorouter.ts';
 
 function fixture() {
   const project = createSampleProject();
@@ -104,4 +105,65 @@ test('autorouter detours around top copper restrict without using disabled layer
   assert.ok(wires.every((wire) => wire.layer === 1));
   const zones = collectBoardRestrictZones(project.board, [library]);
   assert.ok(wires.every((wire) => !findTraceRestrictZone(zones, wire, 'TEST')));
+});
+
+test('autorouter respects transformed footprint Dimension outlines and cutouts', () => {
+  for (const placement of [
+    { x: -40, y: -20, rot: 0, mirrored: false },
+    { x: -40, y: -20, rot: 90, mirrored: true },
+  ]) {
+    const project = fixture();
+    const frame = { name: 'FRAME', pads: [], smds: [], holes: [], texts: [], rects: [],
+      circles: [{ layer: 20, x: 15, y: 10, radius: 3, width: 0 }],
+      wires: [[0, 0, 30, 0], [30, 0, 30, 20], [30, 20, 0, 20], [0, 20, 0, 0]]
+        .map(([x1, y1, x2, y2], i) => ({ id: `edge${i}`, layer: 20, width: 0, x1, y1, x2, y2 })) };
+    const pad = { name: 'SMD', pads: [], holes: [], wires: [], rects: [], circles: [], texts: [],
+      smds: [{ name: '1', x: 0, y: 0, dx: 1, dy: 1, layer: 1 }] };
+    const library = { id: 'test', name: 'test', enabled: true, description: '', packages: { FRAME: frame, SMD: pad }, symbols: {}, devicesets: {} };
+    const pos = (x, y) => transformPoint(x, y, placement.x, placement.y, placement.rot, placement.mirrored);
+    project.board.plainWires = [];
+    project.board.elements = [
+      { id: 'frame', name: 'FRAME', library: 'test', packageName: 'FRAME', ...placement },
+      ...[7, 23].map((x, i) => ({ id: `e${i}`, name: `U${i}`, library: 'test', packageName: 'SMD',
+        ...pos(x, 10), rot: 0, mirrored: false })),
+    ];
+    project.board.signals[0].contactrefs = [{ element: 'U0', pad: '1' }, { element: 'U1', pad: '1' }];
+    const config = { effort: 'low', routingGridMm: 0.5, topDirection: 'any', bottomDirection: 'off',
+      activeCopperLayers: [1], optimizeTraces: true, respectBoardOutline: true };
+    const result = runSmartAutorouterSync(project, [library], config);
+    assert.equal(result.unroutedCount, 0);
+    const wires = result.project.board.signals[0].wires;
+    assert.ok(wires.length);
+    const outline = boardOutline(project.board, [library], false);
+    assert.ok(wires.every(wire => subtractCopper(wireCopper(wire), outline).length === 0), JSON.stringify(wires));
+    const unrestricted = runSmartAutorouterSync(project, [library], { ...config, respectBoardOutline: false });
+    assert.ok(unrestricted.project.board.signals[0].wires.some(wire => subtractCopper(wireCopper(wire), outline).length > 0));
+  }
+});
+
+test('autorouter reports an open footprint Dimension instead of ignoring it', async () => {
+  const project = fixture();
+  project.board.plainWires = [];
+  const pkg = { name: 'FRAME', pads: [], smds: [{ name: '1', x: 0, y: 1, dx: 1, dy: 1, layer: 1 }, { name: '2', x: 8, y: 1, dx: 1, dy: 1, layer: 1 }], holes: [], texts: [], rects: [], circles: [],
+    wires: [{ id: 'edge', layer: 20, width: 0, x1: 0, y1: 0, x2: 10, y2: 0 }] };
+  const library = { id: 'test', name: 'test', enabled: true, description: '', packages: { FRAME: pkg }, symbols: {}, devicesets: {} };
+  project.board.elements = [{ id: 'frame', name: 'FRAME', library: 'test', packageName: 'FRAME', x: 0, y: 0, rot: 0, mirrored: false }];
+  project.board.signals[0].contactrefs = [{ element: 'FRAME', pad: '1' }, { element: 'FRAME', pad: '2' }];
+  assert.throws(() => runSmartAutorouterSync(project, [library], { effort: 'low', respectBoardOutline: true }), /Dimension/);
+  await assert.rejects(runSmartAutorouterAsync(project, [library], { effort: 'low', respectBoardOutline: true }), /Dimension/);
+});
+
+test('autorouter leaves a pad outside the Dimension outline unrouted', () => {
+  const project = fixture();
+  const pkg = { name: 'SMD', pads: [], holes: [], wires: [], rects: [], circles: [], texts: [],
+    smds: [{ name: '1', x: 0, y: 0, dx: 1, dy: 1, layer: 1 }] };
+  const library = { id: 'test', name: 'test', enabled: true, description: '', packages: { SMD: pkg }, symbols: {}, devicesets: {} };
+  project.board.plainWires = [[0, 0, 20, 0], [20, 0, 20, 20], [20, 20, 0, 20], [0, 20, 0, 0]]
+    .map(([x1, y1, x2, y2], i) => ({ id: `edge${i}`, layer: 20, width: 0, x1, y1, x2, y2 }));
+  project.board.elements = [10, 25].map((x, i) => ({ id: `e${i}`, name: `U${i}`, library: 'test', packageName: 'SMD', x, y: 10, rot: 0, mirrored: false }));
+  project.board.signals[0].contactrefs = [{ element: 'U0', pad: '1' }, { element: 'U1', pad: '1' }];
+  const result = runSmartAutorouterSync(project, [library], { effort: 'low', routingGridMm: 0.5,
+    topDirection: 'any', bottomDirection: 'off', activeCopperLayers: [1], respectBoardOutline: true });
+  assert.equal(result.unroutedCount, 1);
+  assert.equal(result.project.board.signals[0].wires.length, 0);
 });

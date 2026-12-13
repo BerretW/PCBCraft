@@ -84,7 +84,7 @@ import {
 } from '../engine/boardLayerOps';
 import { estimateRichTextHitBoxMm, renderRichTextCanvas } from '../engine/richTextRender';
 import { CanvasHoverCard, type HoverCardInfo, type HoverCardTag } from './CanvasHoverCard';
-import { COPPER_SCALE } from '../engine/copperPour';
+import { boardOutline, COPPER_SCALE } from '../engine/copperPour';
 import type { BoardAnalysisResult } from '../engine/boardAnalysis';
 import { boardRectangleVertices, hitBoardPrimitive, type BoardPrimitiveHit, type BoardPrimitiveRef } from '../engine/boardInteraction';
 
@@ -659,6 +659,11 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
     );
   }, [project.board, libraries, draggingEls, draggingTraces, draggingExtra, dragDelta, polygonHandle]);
 
+  const previewOutline = useMemo(
+    () => realisticPreview ? boardOutline(liveBoard, libraries) : [],
+    [liveBoard, libraries, realisticPreview]
+  );
+
   const analysisPending = ratsnestAnalysis?.pending ?? false;
   const analysisError = ratsnestAnalysis?.error;
   const currentAnalysis = ratsnestAnalysis?.result ?? null;
@@ -1129,10 +1134,17 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
 
     // 3. FR-4 Soldermask Preview Fill
     if (realisticPreview) {
-      const p0 = worldToScreen(0, liveBoard.heightMm);
-      const p1 = worldToScreen(liveBoard.widthMm, 0);
       ctx.fillStyle = '#0F4C2E';
-      ctx.fillRect(p0.sx, p0.sy, p1.sx - p0.sx, p1.sy - p0.sy);
+      ctx.beginPath();
+      for (const ring of previewOutline) {
+        ring.forEach((point, index) => {
+          const p = worldToScreen(point.X / COPPER_SCALE, point.Y / COPPER_SCALE);
+          if (index === 0) ctx.moveTo(p.sx, p.sy);
+          else ctx.lineTo(p.sx, p.sy);
+        });
+        ctx.closePath();
+      }
+      ctx.fill('evenodd');
     }
 
     const topCopperHex = getLayerColor(layerMap, 1, '#CC2929');
@@ -2746,6 +2758,7 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
     selectedTrace,
     copperResult,
     copperPaths,
+    previewOutline,
     showCopperLabels,
     highlightedSignalName,
     isolatedSignals,

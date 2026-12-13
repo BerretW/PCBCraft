@@ -122,7 +122,7 @@ export function collectCopperContacts(board: EagleBoard, libraries: EagleLibrary
   return contacts;
 }
 
-function boardOutline(board: EagleBoard, libraries: EagleLibrary[]): CopperPaths {
+export function boardOutline(board: EagleBoard, libraries: EagleLibrary[], fallback = true): CopperPaths {
   const loops: CopperPaths = (board.plainPolygons || []).filter(shape => shape.layer === 20).map(shape => copperPath(shape.vertices));
   const remaining: Point[][] = [];
   const addShapes = (
@@ -149,7 +149,7 @@ function boardOutline(board: EagleBoard, libraries: EagleLibrary[]): CopperPaths
     if (pkg) addShapes(pkg.wires, pkg.rects || [], pkg.circles || [],
       ({ x, y }) => transformPoint(x, y, element.x, element.y, element.rot, element.mirrored));
   }
-  if (!remaining.length && !loops.length) return rectangle(board.widthMm / 2, board.heightMm / 2, board.widthMm / 2, board.heightMm / 2);
+  if (!remaining.length && !loops.length) return fallback ? rectangle(board.widthMm / 2, board.heightMm / 2, board.widthMm / 2, board.heightMm / 2) : [];
   while (remaining.length) {
     const loop = [...remaining.shift()!];
     while (Math.hypot(loop[0].x - loop.at(-1)!.x, loop[0].y - loop.at(-1)!.y) > 0.001) {

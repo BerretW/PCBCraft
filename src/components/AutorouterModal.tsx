@@ -267,6 +267,7 @@ export const AutorouterModal: React.FC<AutorouterModalProps> = ({
 
     setTab('variants');
     setIsRunning(true);
+    setVariants([]);
     setSelectedVariantId(null);
     setStatusText(`Spouštím paralelní multi-core AutoRouter (${configuredThreads || detectedCores} CPU vláken)...`);
 
@@ -312,6 +313,8 @@ export const AutorouterModal: React.FC<AutorouterModalProps> = ({
       } else {
         setStatusText('Routování ukončeno.');
       }
+    } catch (error) {
+      setStatusText(`Routování selhalo: ${error instanceof Error ? error.message : String(error)}`);
     } finally {
       setIsRunning(false);
       setActiveThreads(0);
