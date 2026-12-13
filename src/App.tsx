@@ -5,7 +5,7 @@ import { FootprintDialog, type FootprintRequest } from './components/FootprintDi
 import { PolygonDialog, type PolygonTarget } from './components/PolygonDialog';
 import { ViaDialog, type ViaTarget } from './components/ViaDialog';
 import { validateVia } from './engine/copperPour';
-import { analyzeBoardInWorker } from './engine/boardAnalysis';
+import { analyzeBoardInWorker, type BoardAnalysisResult } from './engine/boardAnalysis';
 import { boardPrimitiveLayer, transformBoardPrimitives, type BoardPrimitiveRef } from './engine/boardInteraction';
 import { findViaRoutingRegion, isLimitsLayer, regionalMinWidth } from './engine/routingRegions';
 import { AuthDialog } from './components/AuthDialog';
@@ -186,6 +186,14 @@ export default function App({ initialUser }: { initialUser: AuthUser }) {
   const [project, setProject] = useState<EagleProject>(() => createSampleProject());
   const [historyPast, setHistoryPast] = useState<EagleProject[]>([]);
   const [historyFuture, setHistoryFuture] = useState<EagleProject[]>([]);
+  const [ratsnestAnalysis, setRatsnestAnalysis] = useState<{
+    project: EagleProject;
+    libraries: EagleLibrary[];
+    controller?: AbortController;
+    pending: boolean;
+    result?: BoardAnalysisResult;
+    error?: string;
+  } | null>(null);
 
   // Editor View & Tools
   const [mode, setMode] = useState<EditorMode>('control-panel');
@@ -337,6 +345,8 @@ export default function App({ initialUser }: { initialUser: AuthUser }) {
     return Array.from(map.values());
   }, [projectEmbeddedLibraries, cloudLibraries, builtInLibraries]);
   const placementLibraries = useMemo(() => mergePlacementLibraries(editorLibraries, allLibraries), [editorLibraries, allLibraries]);
+  const currentRatsnestAnalysis =
+    ratsnestAnalysis?.project === project && ratsnestAnalysis.libraries === editorLibraries ? ratsnestAnalysis : null;
   const ratsnestController = useRef<AbortController | null>(null);
   useEffect(() => () => { ratsnestController.current?.abort(); }, [project.board, editorLibraries, user?.uid, mode]);
 
@@ -2843,16 +2853,28 @@ export default function App({ initialUser }: { initialUser: AuthUser }) {
     ratsnestController.current?.abort();
     const controller = new AbortController();
     ratsnestController.current = controller;
+    const analysisProject = project;
+    const analysisLibraries = editorLibraries;
+    setRatsnestAnalysis({ project: analysisProject, libraries: analysisLibraries, controller, pending: true });
     showToast('Ratsnest: počítám měď a spoje na pozadí…');
     try {
-      const { copper: result, airwires } = await analyzeBoardInWorker(project, editorLibraries, controller.signal);
-      if (controller.signal.aborted) return;
+      const { copper: result, airwires } = await analyzeBoardInWorker(analysisProject, analysisLibraries, controller.signal);
+      if (controller.signal.aborted) {
+        setRatsnestAnalysis(current => current?.controller === controller ? null : current);
+        return;
+      }
+      setRatsnestAnalysis({ project: analysisProject, libraries: analysisLibraries, pending: false, result: { copper: result, airwires } });
       if (result.errors.length || result.warnings.length) showToast([...result.errors, ...result.warnings].join(' '));
       else showToast(`Ratsnest: ${result.pours.reduce((count, pour) => count + pour.islands.length, 0)} měděných oblastí, ${airwires.length} nepropojených spojů.`);
     } catch (error) {
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted) {
+        setRatsnestAnalysis(current => current?.controller === controller ? null : current);
+        return;
+      }
       console.error('Ratsnest analysis failed:', error);
-      showToast(`Ratsnest selhal: ${error instanceof Error ? error.message : String(error)}`);
+      const message = error instanceof Error ? error.message : String(error);
+      setRatsnestAnalysis({ project: analysisProject, libraries: analysisLibraries, pending: false, error: message });
+      showToast(`Ratsnest selhal: ${message}`);
     }
   };
 
@@ -4979,6 +5001,7 @@ export default function App({ initialUser }: { initialUser: AuthUser }) {
               onOpenLayerDialog={() => setLayerDialogOpen(true)}
               onOpenDrcDialog={() => setDrcDialogOpen(true)}
               onRunRatsnest={handleRunRatsnest}
+              ratsnestAnalysis={currentRatsnestAnalysis}
               onRunAutorouter={handleRunAutorouter}
               onOpenAutorouterModal={() => setAutorouterModalOpen(true)}
               onOpenNetClasses={handleOpenNetClasses}

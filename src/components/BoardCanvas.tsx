@@ -85,7 +85,7 @@ import {
 import { estimateRichTextHitBoxMm, renderRichTextCanvas } from '../engine/richTextRender';
 import { CanvasHoverCard, type HoverCardInfo, type HoverCardTag } from './CanvasHoverCard';
 import { COPPER_SCALE } from '../engine/copperPour';
-import { analyzeBoardInWorker, type BoardAnalysisResult } from '../engine/boardAnalysis';
+import type { BoardAnalysisResult } from '../engine/boardAnalysis';
 import { boardRectangleVertices, hitBoardPrimitive, type BoardPrimitiveHit, type BoardPrimitiveRef } from '../engine/boardInteraction';
 
 const EMPTY_BOARD_ANALYSIS: BoardAnalysisResult = { copper: { pours: [], errors: [], warnings: [] }, airwires: [] };
@@ -200,6 +200,7 @@ interface BoardCanvasProps {
   onOpenLayerDialog: () => void;
   onOpenDrcDialog: () => void;
   onRunRatsnest: () => void;
+  ratsnestAnalysis: { pending: boolean; result?: BoardAnalysisResult; error?: string } | null;
   onRunAutorouter: () => void;
   onOpenAutorouterModal: () => void;
   onOpenNetClasses?: (focusSignal?: string | null) => void;
@@ -481,6 +482,7 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
   onOpenLayerDialog,
   onOpenDrcDialog,
   onRunRatsnest,
+  ratsnestAnalysis,
   onRunAutorouter,
   onOpenAutorouterModal,
   onOpenNetClasses,
@@ -657,31 +659,11 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
     );
   }, [project.board, libraries, draggingEls, draggingTraces, draggingExtra, dragDelta, polygonHandle]);
 
-  const analysisProject = useMemo(() => ({
-    ...project, board: liveBoard,
-  }), [liveBoard, project]);
-  const [analysis, setAnalysis] = useState<{
-    project: EagleProject; libraries: EagleLibrary[]; result?: BoardAnalysisResult; error?: string;
-  } | null>(null);
-  const currentAnalysis = analysis?.project === analysisProject && analysis.libraries === libraries ? analysis : null;
-  const analysisPending = !currentAnalysis;
-  const analysisError = currentAnalysis?.error;
-  const { copper: copperResult, airwires } = currentAnalysis?.result ?? EMPTY_BOARD_ANALYSIS;
-  const airwireCountLabel = analysisPending ? '…' : analysisError ? '?' : airwires.length;
-  useEffect(() => {
-    const controller = new AbortController();
-    const timer = window.setTimeout(() => {
-      void analyzeBoardInWorker(analysisProject, libraries, controller.signal).then(result => {
-        if (!controller.signal.aborted) setAnalysis({ project: analysisProject, libraries, result });
-      }).catch((error: unknown) => {
-        if (controller.signal.aborted) return;
-        const message = error instanceof Error ? error.message : String(error);
-        console.error('Board analysis failed:', error);
-        setAnalysis({ project: analysisProject, libraries, error: message });
-      });
-    }, 120);
-    return () => { window.clearTimeout(timer); controller.abort(); };
-  }, [analysisProject, libraries]);
+  const analysisPending = ratsnestAnalysis?.pending ?? false;
+  const analysisError = ratsnestAnalysis?.error;
+  const currentAnalysis = ratsnestAnalysis?.result ?? null;
+  const { copper: copperResult, airwires } = currentAnalysis ?? EMPTY_BOARD_ANALYSIS;
+  const airwireCountLabel = analysisPending ? '…' : analysisError ? '?' : currentAnalysis ? airwires.length : '–';
   const copperPaths = useMemo(() => new Map(copperResult.pours.map(pour => {
     const path = new Path2D();
     for (const island of pour.islands) for (const ring of island) {
@@ -4877,7 +4859,7 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
 
               <span className="text-[#94A3B8] font-mono-cad whitespace-nowrap">
                 Airwires:{' '}
-                <strong className={analysisPending || analysisError || airwires.length > 0 ? 'text-amber-400' : 'text-emerald-400'}>
+                <strong className={analysisPending || analysisError || airwires.length > 0 ? 'text-amber-400' : currentAnalysis ? 'text-emerald-400' : 'text-[#8B95A5]'}>
                   {airwireCountLabel}
                 </strong>
               </span>
@@ -5470,7 +5452,7 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
                 <Pentagon className="w-3.5 h-3.5" />
                 POLYGON / Ground Plane:
               </span>
-              <span className="text-[#8B95A5]">Polygon → signál GND → Ratsnest. Výplň i propojení se aktualizují také průběžně.</span>
+              <span className="text-[#8B95A5]">Polygon → signál GND → Ratsnest. Výplň i propojení se přepočítají po spuštění Ratsnestu.</span>
 
               {/* Signal Name */}
               <div className="flex items-center gap-1">
