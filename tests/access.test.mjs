@@ -63,22 +63,26 @@ test('first-admin setup, mandatory login and distinct view/edit links', async (t
   });
 
   const base = `http://127.0.0.1:${port}`;
-  const request = async (path, { method = 'GET', body, session, csrf = true } = {}) => {
+  const request = async (path, { method = 'GET', body, session, csrf = true, headers = {} } = {}) => {
     const response = await fetch(`${base}${path}`, {
       method,
+      cache: headers['If-None-Match'] ? 'no-cache' : 'default',
       headers: {
         'Content-Type': 'application/json',
         'X-Requested-With': 'XMLHttpRequest',
         ...(session ? { Cookie: session.cookie } : {}),
         ...(session && csrf ? { 'X-CSRF-Token': session.csrfToken } : {}),
+        ...headers,
       },
       body: body === undefined ? undefined : JSON.stringify(body),
     });
-    const data = await response.json();
+    const data = response.status === 304 ? null : await response.json();
     return {
       status: response.status, data,
       cookie: response.headers.get('set-cookie')?.split(';')[0],
-      csrfToken: data.csrfToken,
+      csrfToken: data?.csrfToken,
+      etag: response.headers.get('etag'),
+      cacheControl: response.headers.get('cache-control'),
     };
   };
   const account = (name) => ({ email: `${name}@example.test`, displayName: name, password: 'a-long-test-password-123' });
@@ -113,6 +117,62 @@ test('first-admin setup, mandatory login and distinct view/edit links', async (t
     assert.equal((await request('/api/projects/p1', { method: 'PUT', body: project, session: owner, csrf: false })).status, 403);
     assert.equal((await request('/api/projects/p1', { method: 'PUT', body: project, session: owner })).status, 200);
     assert.equal((await request('/api/projects/p1', { session: other })).status, 404);
+  });
+
+  await t.test('the library index includes 212 entries without XML and revalidates private content', async () => {
+    await MemoryPool.instance.query(
+      `INSERT INTO libraries(id, owner_id, name, description, enabled, lbr_xml)
+       SELECT 'perf-' || n, $1, 'Library ' || n, '', true, repeat('x', 2048) FROM generate_series(0, 211) AS n`,
+      [owner.data.user.uid]);
+    const index = await request('/api/libraries?metadata=1', { session: owner });
+    assert.equal(index.data.libraries.length, 212);
+    assert.ok(index.data.libraries.every(library => !('lbrXml' in library) && library.version));
+    assert.ok(JSON.stringify(index.data).length < 100000);
+    const unchanged = await request('/api/libraries?metadata=1', {
+      session: owner, headers: { 'If-None-Match': index.etag },
+    });
+    assert.equal(unchanged.status, 304);
+    assert.equal(unchanged.cacheControl, 'no-store');
+    const detail = await request('/api/libraries/perf-0', { session: owner });
+    assert.equal(detail.data.library.lbrXml.length, 2048);
+    assert.equal((await request('/api/libraries/perf-0', {
+      session: other, headers: { 'If-None-Match': detail.etag },
+    })).status, 404);
+    assert.equal((await request('/api/libraries/perf-0', { headers: { 'If-None-Match': detail.etag } })).status, 401);
+    assert.equal((await request('/api/libraries?metadata=1', { session: other })).data.libraries.length, 0);
+    await request('/api/libraries/perf-0', { method: 'PATCH', session: owner, body: { enabled: false } });
+    const changed = await request('/api/libraries?metadata=1', { session: owner, headers: { 'If-None-Match': index.etag } });
+    assert.equal(changed.status, 200);
+    assert.notEqual(changed.etag, index.etag);
+    assert.notEqual(changed.data.libraries.find(library => library.id === 'perf-0').version,
+      index.data.libraries.find(library => library.id === 'perf-0').version);
+  });
+
+  await t.test('project revalidation detects same-revision edits and rechecks access before HTTP 304', async () => {
+    await request('/api/projects/cached', { method: 'PUT', session: owner, body: project });
+    const first = await request('/api/projects/cached', { session: owner });
+    assert.ok(first.etag);
+    assert.equal((await request('/api/projects/cached', {
+      session: owner, headers: { 'If-None-Match': first.etag },
+    })).status, 304);
+    assert.equal((await request('/api/projects/cached', { headers: { 'If-None-Match': first.etag } })).status, 401);
+    await request('/api/projects/cached', {
+      method: 'PUT', session: owner, body: { ...project, boardXml: '<eagle><drawing><board modified="yes"/></drawing></eagle>' },
+    });
+    const changed = await request('/api/projects/cached', { session: owner, headers: { 'If-None-Match': first.etag } });
+    assert.equal(changed.status, 200);
+    assert.notEqual(changed.etag, first.etag);
+    await MemoryPool.instance.query('INSERT INTO project_shares(project_id,email,can_edit) VALUES($1,$2,true)', ['cached', other.data.user.email]);
+    const shared = await request('/api/projects/cached', { session: other, headers: { 'If-None-Match': changed.etag } });
+    assert.equal(shared.status, 200);
+    assert.equal(shared.data.project.isOwner, false);
+    await MemoryPool.instance.query('UPDATE project_shares SET can_edit=false WHERE project_id=$1', ['cached']);
+    const readOnly = await request('/api/projects/cached', { session: other, headers: { 'If-None-Match': shared.etag } });
+    assert.equal(readOnly.status, 200);
+    assert.equal(readOnly.data.project.canEdit, false);
+    await MemoryPool.instance.query('DELETE FROM project_shares WHERE project_id=$1', ['cached']);
+    assert.equal((await request('/api/projects/cached', { session: other, headers: { 'If-None-Match': readOnly.etag } })).status, 404);
+    await request('/api/projects/cached', { method: 'DELETE', session: owner });
   });
 
   let viewToken;

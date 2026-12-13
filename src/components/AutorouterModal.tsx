@@ -85,14 +85,14 @@ export const AutorouterModal: React.FC<AutorouterModalProps> = ({
   const detectedCores = useMemo(() => getDetectedCpuCores(), []);
 
   const currentAirwiresCount = useMemo(
-    () => computeAirwires(project.board, libraries).length,
-    [project.board, libraries]
+    () => open ? computeAirwires(project.board, libraries, undefined, project).length : 0,
+    [open, project, libraries]
   );
 
   // Pre-Flight DRC check before running AutoRouter (identifies existing board layout conflicts excluding unrouted airwires)
   const preFlightViolations = useMemo(
-    () => runDrc(project, libraries).filter((v) => v.code !== 'DRC-AIRWIRE'),
-    [project, libraries]
+    () => open ? runDrc(project, libraries).filter((v) => v.code !== 'DRC-AIRWIRE') : [],
+    [open, project, libraries]
   );
 
   const existingPolygonSignals = useMemo(

@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import type { EagleLayer, EaglePolygon } from '../types/eagle';
+import { isLimitsLayer } from '../engine/routingRegions';
 
 export interface PolygonTarget {
   polygon: EaglePolygon;
@@ -23,7 +24,7 @@ export function PolygonDialog({ target, layers, signals, onClose, onApply }: Pro
     <form role="dialog" aria-modal="true" aria-label="Vlastnosti polygonu" className="w-full max-w-2xl max-h-[90vh] overflow-y-auto bg-[#1E2229] border border-[#343B47] rounded-lg text-xs text-[#C5CCD6]" onKeyDown={(event) => {
       event.stopPropagation();
       if (event.key === 'Escape') onClose();
-    }} onSubmit={(event) => { event.preventDefault(); onApply(polygon, copper ? signal.trim() : undefined); }}>
+    }} onSubmit={(event) => { event.preventDefault(); onApply({ ...polygon, routingRules: !copper && isLimitsLayer(polygon.layer) ? polygon.routingRules ?? { noVias: true } : undefined }, copper ? signal.trim() : undefined); }}>
       <h2 className="p-4 border-b border-[#343B47] text-sm font-semibold text-white">Vlastnosti polygonu {target.signal ? `— ${target.signal}` : '— zóna'}</h2>
       <div className="p-4 grid grid-cols-2 md:grid-cols-3 gap-3">
         <label>Vrstva<select autoFocus aria-label="Vrstva polygonu" className={fieldClass} value={polygon.layer} onChange={(event) => setPolygon({ ...polygon, layer: Number(event.target.value) })}>
@@ -41,6 +42,15 @@ export function PolygonDialog({ target, layers, signals, onClose, onApply }: Pro
         <label className="flex items-center gap-2"><input type="checkbox" checked={polygon.thermals !== false} onChange={(event) => setPolygon({ ...polygon, thermals: event.target.checked })} />Thermals</label>
         <label className="flex items-center gap-2"><input type="checkbox" checked={polygon.orphans === true} onChange={(event) => setPolygon({ ...polygon, orphans: event.target.checked })} />Ponechat ostrůvky</label>
         </>}
+        {!copper && isLimitsLayer(polygon.layer) && <fieldset className="col-span-2 md:col-span-3 border border-amber-400/40 p-3 rounded space-y-3">
+          <legend className="px-1 text-amber-200">Lokální pravidla autorouteru — limits{polygon.layer - 200}</legend>
+          <label className="flex items-center gap-2"><input type="checkbox" checked={polygon.routingRules?.noVias ?? true} onChange={event => setPolygon({ ...polygon, routingRules: { ...polygon.routingRules, noVias: event.target.checked } })} />Zakázat prokovy (celý průměr)</label>
+          <label className="block">Minimální šířka tras (mm, prázdné = globální)<input aria-label="Lokální minimální šířka" type="number" step="any" min="0.05" max="10" className={fieldClass} value={polygon.routingRules?.minWidthMm ?? ''} onChange={event => setPolygon({ ...polygon, routingRules: { noVias: true, ...polygon.routingRules, minWidthMm: event.target.value === '' ? undefined : event.target.valueAsNumber } })} /></label>
+          <label className="block">Styl tras<select aria-label="Lokální styl tras" className={fieldClass} value={polygon.routingRules?.traceStyle ?? ''} onChange={event => setPolygon({ ...polygon, routingRules: { noVias: true, ...polygon.routingRules, traceStyle: event.target.value ? event.target.value as NonNullable<EaglePolygon['routingRules']>['traceStyle'] : undefined } })}>
+            <option value="">Globální nastavení</option><option value="standard">Standardní</option><option value="rounded">Zaoblený</option><option value="hand_drawn">Hand-drawn</option>
+          </select></label>
+          <p className="text-[#8B95A5]">Platí na všech měděných vrstvách i při skrytí oblasti. Při překryvu se zákazy sčítají a použije větší šířka; styl určuje vyšší číslo limits. Styl je preference, bezpečné odstupy mají přednost.</p>
+        </fieldset>}
       </div>
       <div className="px-4 pb-4">
         <p className="mb-2 text-[#8B95A5]">Vrcholy (mm). Restrict zóny platí i při skryté vrstvě.</p>

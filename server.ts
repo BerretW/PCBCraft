@@ -1842,7 +1842,7 @@ export async function startServer() {
     try {
       const user = getAuthUser(req);
       const result = await pool.query(
-        `SELECT p.*, (p.owner_id = $2) AS is_owner, COALESCE(s.can_edit, false) AS can_edit
+        `SELECT p.*, p.updated_at::text AS content_version, (p.owner_id = $2) AS is_owner, COALESCE(s.can_edit, false) AS can_edit
          FROM projects p
          LEFT JOIN project_shares s ON s.project_id = p.id AND s.email = $3
          WHERE p.id = $1 AND (p.owner_id = $2 OR s.email = $3)`,
@@ -1850,6 +1850,11 @@ export async function startServer() {
       );
       if (!result.rowCount) return res.status(404).json({ error: 'Projekt nebyl nalezen.' });
       const row = result.rows[0];
+      const etag = crypto.createHash('sha256').update(JSON.stringify([
+        user.id, row.id, row.content_version, row.revision, row.is_owner, row.can_edit,
+      ])).digest('hex');
+      res.setHeader('ETag', `"${etag}"`);
+      if (req.fresh) return res.status(304).end();
       return res.json({
         project: {
           id: row.id,
@@ -2024,21 +2029,41 @@ export async function startServer() {
 
   app.get('/api/libraries', requireAuth, async (req, res) => {
     try {
+      const metadataOnly = req.query.metadata === '1';
       const result = await pool.query(
-        `SELECT id, name, description, enabled, source_repo, lbr_xml, updated_at
-         FROM libraries WHERE owner_id=$1 ORDER BY updated_at DESC LIMIT 200`,
+        `SELECT id, name, description, enabled, source_repo, ${metadataOnly ? '' : 'lbr_xml,'} updated_at, updated_at::text AS content_version
+         FROM libraries WHERE owner_id=$1 ORDER BY updated_at DESC, id ${metadataOnly ? '' : 'LIMIT 200'}`,
         [getAuthUser(req).id]
       );
       return res.json({
         libraries: result.rows.map((row) => ({
           id: row.id, name: row.name, description: row.description, enabled: row.enabled,
-          sourceRepo: row.source_repo || undefined, lbrXml: row.lbr_xml,
+          sourceRepo: row.source_repo || undefined, lbrXml: row.lbr_xml, version: row.content_version,
           updatedAt: new Date(row.updated_at).toISOString(),
         })),
       });
     } catch (error) {
       console.error('Failed to list libraries:', error);
       return res.status(500).json({ error: 'Knihovny se nepodařilo načíst.' });
+    }
+  });
+
+  app.get('/api/libraries/:id', requireAuth, async (req, res) => {
+    if (!validProjectId(req.params.id)) return res.status(400).json({ error: 'Neplatný identifikátor knihovny.' });
+    try {
+      const result = await pool.query(
+        `SELECT id, name, description, enabled, source_repo, lbr_xml, updated_at, updated_at::text AS content_version
+         FROM libraries WHERE id=$1 AND owner_id=$2`, [req.params.id, getAuthUser(req).id]);
+      if (!result.rowCount) return res.status(404).json({ error: 'Knihovna nebyla nalezena.' });
+      const row = result.rows[0];
+      return res.json({ library: {
+        id: row.id, name: row.name, description: row.description, enabled: row.enabled,
+        sourceRepo: row.source_repo || undefined, lbrXml: row.lbr_xml, version: row.content_version,
+        updatedAt: new Date(row.updated_at).toISOString(),
+      } });
+    } catch (error) {
+      console.error('Failed to load library:', error);
+      return res.status(500).json({ error: 'Knihovnu se nepodařilo načíst.' });
     }
   });
 

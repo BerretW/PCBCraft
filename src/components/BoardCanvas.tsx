@@ -47,6 +47,7 @@ import {
   type EaglePolygonConfig,
   type EagleProject,
   type EagleRouteConfig,
+  type EagleWire,
   type RuleViolation,
   type SelectedBoardText,
   type SelectedBoardTrace,
@@ -55,7 +56,6 @@ import {
 import {
   boxInsideRect,
   boxIntersectsRect,
-  computeAirwires,
   computeBendPoints,
   computeEagleArcPoints,
   findPackage,
@@ -63,7 +63,6 @@ import {
   moveBoardGroupContinuous,
   normalizeRect,
   pointInRect,
-  segmentInsideRect,
   segmentIntersectsRect,
   snapToGrid,
   transformPoint,
@@ -85,8 +84,15 @@ import {
 } from '../engine/boardLayerOps';
 import { estimateRichTextHitBoxMm, renderRichTextCanvas } from '../engine/richTextRender';
 import { CanvasHoverCard, type HoverCardInfo, type HoverCardTag } from './CanvasHoverCard';
+import { COPPER_SCALE } from '../engine/copperPour';
+import { analyzeBoardInWorker, type BoardAnalysisResult } from '../engine/boardAnalysis';
+import { boardRectangleVertices, hitBoardPrimitive, type BoardPrimitiveHit, type BoardPrimitiveRef } from '../engine/boardInteraction';
+
+const EMPTY_BOARD_ANALYSIS: BoardAnalysisResult = { copper: { pours: [], errors: [], warnings: [] }, airwires: [] };
 
 interface BoardCanvasProps {
+  onTransformBoardObjects: (targets: BoardPrimitiveRef[], operation: 'rotate' | 'mirror', origin: { x: number; y: number }) => void;
+  onNotify: (message: string) => void;
   project: EagleProject;
   libraries: EagleLibrary[];
   layers: EagleLayer[];
@@ -113,6 +119,7 @@ interface BoardCanvasProps {
   highlightedSignalName: string | null;
   onSelectElement: (name: string | null) => void;
   onOpenFootprint?: (partName: string) => void;
+  onOpenViaProperties?: (signal: string, viaId: string) => void;
   onOpenPolygonProperties?: (polygonId: string, signal?: string) => void;
   onSelectTrace: (trace: SelectedBoardTrace | null) => void;
   onSelectSignal: (signal: string | null) => void;
@@ -203,12 +210,14 @@ interface BoardCanvasProps {
 }
 
 interface ContextMenuState {
+  primitive?: BoardPrimitiveHit;
   sx: number;
   sy: number;
   elementName?: string;
   trace?: SelectedBoardTrace & { layer: number; width: number };
   plainShape?: { kind: 'wire' | 'rect' | 'circle' | 'polygon'; id: string; layer: number };
   signalPolygon?: { signal: string; polygonId: string };
+  via?: { signal: string; viaId: string };
   plainTextId?: string;
   boardText?: SelectedBoardText;
   boardTextLabel?: string;
@@ -258,6 +267,39 @@ const buildBoardExtraMoves = (extra: GroupedBoardExtra, dx: number, dy: number):
   holes: extra.holes.map((id) => ({ id, dx, dy })),
 });
 
+const extraForPrimitive = (target: BoardPrimitiveRef): GroupedBoardExtra => ({
+  ...EMPTY_GROUPED_BOARD_EXTRA,
+  ...(target.kind === 'polygon' ? target.signal === undefined ? { plainPolygons: [target.id] }
+    : { signalPolygons: [{ signal: target.signal, polygonId: target.id }] }
+    : target.kind === 'via' ? { vias: [{ signal: target.signal, viaId: target.id }] }
+    : target.kind === 'hole' ? { holes: [target.id] }
+    : target.kind === 'wire' ? { plainWires: [target.id] }
+    : target.kind === 'rect' ? { plainRects: [target.id] }
+    : target.kind === 'circle' ? { plainCircles: [target.id] }
+    : target.kind === 'text' ? { texts: [{ kind: 'plain', textId: target.id }] }
+    : target.kind === 'attribute' ? { texts: [{ kind: 'attribute', elementName: target.elementName, attrName: target.id }] } : {}),
+});
+
+const primitivesForExtra = (extra: GroupedBoardExtra): BoardPrimitiveRef[] => [
+  ...extra.signalPolygons.map(p => ({ kind: 'polygon' as const, id: p.polygonId, signal: p.signal })),
+  ...extra.plainPolygons.map(id => ({ kind: 'polygon' as const, id })),
+  ...extra.vias.map(v => ({ kind: 'via' as const, id: v.viaId, signal: v.signal })),
+  ...extra.holes.map(id => ({ kind: 'hole' as const, id })),
+  ...extra.plainWires.map(id => ({ kind: 'wire' as const, id })),
+  ...extra.plainRects.map(id => ({ kind: 'rect' as const, id })),
+  ...extra.plainCircles.map(id => ({ kind: 'circle' as const, id })),
+  ...extra.texts.map(t => t.kind === 'plain' ? { kind: 'text' as const, id: t.textId }
+    : { kind: 'attribute' as const, id: t.attrName, elementName: t.elementName }),
+];
+
+const samePrimitive = (a: BoardPrimitiveRef, b: BoardPrimitiveRef) => a.kind === b.kind && a.id === b.id &&
+  ('signal' in a ? a.signal : undefined) === ('signal' in b ? b.signal : undefined) &&
+  ('elementName' in a ? a.elementName : undefined) === ('elementName' in b ? b.elementName : undefined);
+
+const polygonHandleMoves = (hit: BoardPrimitiveHit, dx: number, dy: number): BoardExtraGroupMoves => hit.target.kind !== 'polygon' ? {}
+  : hit.target.signal === undefined ? { plainPolygons: [{ id: hit.target.id, dx, dy, vertexIndices: hit.vertexIndices }] }
+    : { signalPolygons: [{ signal: hit.target.signal, polygonId: hit.target.id, dx, dy, vertexIndices: hit.vertexIndices }] };
+
 const BOARD_TOOLS: {
   id: BoardTool;
   label: string;
@@ -291,7 +333,7 @@ const BOARD_TOOLS: {
   { id: 'measure', label: 'Measure (Měření)', shortcut: 'E', icon: Ruler },
   { id: 'name', label: 'Name — Přejmenovat součástku nebo signál/trasu', shortcut: 'N', icon: Pencil },
   { id: 'value', label: 'Value — Změnit hodnotu součástky', shortcut: '', icon: Tag },
-  { id: 'delete', label: 'Delete / Ripup (Trasy, Dimension, Keepouty, Texty)', shortcut: 'D', icon: Trash2 },
+  { id: 'delete', label: 'Delete (Polygony, prokovy, otvory, trasy, tvary, texty)', shortcut: 'D', icon: Trash2 },
 ];
 
 const ISOLATION_COLORS = ['#FACC15', '#22D3EE', '#4ADE80', '#F472B6', '#FB923C', '#C084FC'];
@@ -360,6 +402,8 @@ const TRACE_WIDTH_PRESETS = [
 ];
 
 export const BoardCanvas: React.FC<BoardCanvasProps> = ({
+  onTransformBoardObjects,
+  onNotify,
   project,
   libraries,
   layers,
@@ -386,6 +430,7 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
   highlightedSignalName,
   onSelectElement,
   onOpenFootprint,
+  onOpenViaProperties,
   onOpenPolygonProperties,
   onSelectTrace,
   onSelectSignal,
@@ -461,6 +506,7 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
 
   // Popover panels for Ground Plane (Polygon), Dimension/Keepout Drawing Layers & AutoRouter Setup
   const [showGroundPlanePanel, setShowGroundPlanePanel] = useState(false);
+  const [showCopperLabels, setShowCopperLabels] = useState(true);
   const [showDrawLayersPanel, setShowDrawLayersPanel] = useState(false);
   const [showAutorouterPanel, setShowAutorouterPanel] = useState(false);
 
@@ -477,6 +523,7 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
   const [draggingExtra, setDraggingExtra] = useState<GroupedBoardExtra>(EMPTY_GROUPED_BOARD_EXTRA);
   const [dragOriginWorld, setDragOriginWorld] = useState<{ x: number; y: number } | null>(null);
   const [dragDelta, setDragDelta] = useState<{ dx: number; dy: number }>({ dx: 0, dy: 0 });
+  const [polygonHandle, setPolygonHandle] = useState<BoardPrimitiveHit | null>(null);
   const justCommittedDragRef = useRef(false);
   const [hoveredAnchor, setHoveredAnchor] = useState<{
     x: number;
@@ -547,6 +594,14 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
         .sort((a, b) => a.number - b.number),
     [layers]
   );
+  const drawLayerOptions = useMemo(() => [
+    ...BOARD_DRAW_LAYER_OPTIONS,
+    ...Array.from({ length: 5 }, (_, i) => ({
+      layer: 201 + i, code: `limits${i + 1}`, label: `${201 + i} limits${i + 1} (Pravidla autorouteru)`,
+      shortLabel: `limits${i + 1}`, group: 'keepout' as const, color: '#FBBF24', defaultWidthMm: 0.15,
+      hint: 'Nakreslete polygon a pravým klikem nastavte zákaz via, šířku a styl tras.',
+    })),
+  ], []);
 
   // Resolve dynamic plain layer style honoring custom layer colors & custom layers
   const resolvePlainLayerStyle = (layer: number) => {
@@ -582,6 +637,8 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
 
   // Live board state including dragged elements, rubber-banded traces, texts, polygons, shapes, vias & holes
   const liveBoard = useMemo(() => {
+    if (polygonHandle) return moveBoardGroupContinuous(project.board, libraries, [], [], true, [],
+      polygonHandleMoves(polygonHandle, dragDelta.dx, dragDelta.dy));
     const extraCount = countBoardExtra(draggingExtra);
     if (
       (draggingEls.length === 0 && draggingTraces.length === 0 && extraCount === 0) ||
@@ -598,9 +655,44 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
       [],
       extraCount > 0 ? buildBoardExtraMoves(draggingExtra, dragDelta.dx, dragDelta.dy) : undefined
     );
-  }, [project.board, libraries, draggingEls, draggingTraces, draggingExtra, dragDelta]);
+  }, [project.board, libraries, draggingEls, draggingTraces, draggingExtra, dragDelta, polygonHandle]);
 
-  const airwires = useMemo(() => computeAirwires(liveBoard, libraries), [liveBoard, libraries]);
+  const analysisProject = useMemo(() => ({
+    ...project, board: liveBoard,
+  }), [liveBoard, project]);
+  const [analysis, setAnalysis] = useState<{
+    project: EagleProject; libraries: EagleLibrary[]; result?: BoardAnalysisResult; error?: string;
+  } | null>(null);
+  const currentAnalysis = analysis?.project === analysisProject && analysis.libraries === libraries ? analysis : null;
+  const analysisPending = !currentAnalysis;
+  const analysisError = currentAnalysis?.error;
+  const { copper: copperResult, airwires } = currentAnalysis?.result ?? EMPTY_BOARD_ANALYSIS;
+  const airwireCountLabel = analysisPending ? '…' : analysisError ? '?' : airwires.length;
+  useEffect(() => {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      void analyzeBoardInWorker(analysisProject, libraries, controller.signal).then(result => {
+        if (!controller.signal.aborted) setAnalysis({ project: analysisProject, libraries, result });
+      }).catch((error: unknown) => {
+        if (controller.signal.aborted) return;
+        const message = error instanceof Error ? error.message : String(error);
+        console.error('Board analysis failed:', error);
+        setAnalysis({ project: analysisProject, libraries, error: message });
+      });
+    }, 120);
+    return () => { window.clearTimeout(timer); controller.abort(); };
+  }, [analysisProject, libraries]);
+  const copperPaths = useMemo(() => new Map(copperResult.pours.map(pour => {
+    const path = new Path2D();
+    for (const island of pour.islands) for (const ring of island) {
+      ring.forEach((point, index) => {
+        if (index === 0) path.moveTo(point.X / COPPER_SCALE, point.Y / COPPER_SCALE);
+        else path.lineTo(point.X / COPPER_SCALE, point.Y / COPPER_SCALE);
+      });
+      path.closePath();
+    }
+    return [pour, path] as const;
+  })), [copperResult]);
 
   const padSignals = useMemo(() => {
     const padToSig = new Map<string, string>();
@@ -805,10 +897,11 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
   // Keyboard shortcuts inside PCB Editor (Space = Via + Flip, Esc = cancel, Delete = ripup selected trace/group)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement || e.target instanceof HTMLSelectElement ||
+        e.target instanceof HTMLElement && (e.target.isContentEditable || e.target.closest('[role="dialog"]'))) return;
       if (e.key === 'Escape') {
         const hadActiveOp = Boolean(
-          routeStart ||
+          polygonHandle || routeStart ||
             freehandDraw ||
             draggingEls.length > 0 ||
             draggingTraces.length > 0 ||
@@ -831,6 +924,7 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
         setSignalStartPad(null);
         if (pendingAddPart) onCancelPendingPart?.();
         setDraggingEls([]);
+        setPolygonHandle(null);
         setDraggingTraces([]);
         setDraggingBoardText(null);
         setSelectedBoardText(null);
@@ -858,6 +952,14 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
         }
         onSelectTrace(null);
       } else if (e.key === 'Delete' || e.key === 'Backspace') {
+        if (polygonHandle) {
+          e.preventDefault();
+          deletePrimitive(polygonHandle);
+          setPolygonHandle(null);
+          setDragOriginWorld(null);
+          setDragDelta({ dx: 0, dy: 0 });
+          return;
+        }
         if (draggingBoardText) {
           e.preventDefault();
           deleteBoardTextTarget(draggingBoardText);
@@ -953,6 +1055,7 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
     draggingEls,
     draggingTraces,
     draggingBoardText,
+    polygonHandle,
     polyPoints,
     wireStart,
     rectStart,
@@ -1140,10 +1243,6 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
         for (const poly of sig.polygons) {
           if (poly.layer !== targetLayer || poly.vertices.length < 3) continue;
 
-          const isolateMm = Math.max(0.15, poly.isolate || 0.3048);
-          const pourWidthMm = Math.max(0.12, poly.width || 0.254);
-          const pourStyle = poly.pour || 'solid';
-          const useThermals = poly.thermals !== false;
           const pourFillColor = isoColor
             ? hexToRgba(isoColor, 0.24)
             : realisticPreview
@@ -1156,150 +1255,14 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
           const pourStrokeColor = isoColor
             ? isoColor
             : hexToRgba(layerCopperHex, 0.75 * layerAlpha * pourAlphaMult);
-          const cutoutFill = realisticPreview ? '#0F4C2E' : bgFill;
-
           ctx.save();
-          ctx.beginPath();
-          let pMinX = Infinity;
-          let pMaxX = -Infinity;
-          let pMinY = Infinity;
-          let pMaxY = -Infinity;
-          poly.vertices.forEach((v, idx) => {
-            if (v.x < pMinX) pMinX = v.x;
-            if (v.x > pMaxX) pMaxX = v.x;
-            if (v.y < pMinY) pMinY = v.y;
-            if (v.y > pMaxY) pMaxY = v.y;
-            const sv = worldToScreen(v.x, v.y);
-            if (idx === 0) ctx.moveTo(sv.sx, sv.sy);
-            else ctx.lineTo(sv.sx, sv.sy);
-          });
-          ctx.closePath();
-          ctx.clip();
-
-          if (pourStyle === 'hatch') {
-            const spacingMm = Math.max(0.4, poly.spacing || 0.8);
-            const stepWorld = Math.max(spacingMm, 4 / camera.scale);
-            ctx.strokeStyle = hexToRgba(layerCopperHex, 0.5 * layerAlpha * pourAlphaMult);
-            ctx.lineWidth = Math.max(1.1, pourWidthMm * camera.scale * 0.75);
-            ctx.beginPath();
-            for (let gx = pMinX; gx <= pMaxX; gx += stepWorld) {
-              const a = worldToScreen(gx, pMinY);
-              const b = worldToScreen(gx, pMaxY);
-              ctx.moveTo(a.sx, a.sy);
-              ctx.lineTo(b.sx, b.sy);
-            }
-            for (let gy = pMinY; gy <= pMaxY; gy += stepWorld) {
-              const a = worldToScreen(pMinX, gy);
-              const b = worldToScreen(pMaxX, gy);
-              ctx.moveTo(a.sx, a.sy);
-              ctx.lineTo(b.sx, b.sy);
-            }
-            ctx.stroke();
-          } else if (pourStyle === 'solid') {
-            ctx.fillStyle = pourFillColor;
-            ctx.fillRect(0, 0, w, h);
-          }
-
-          if (pourStyle !== 'cutout') {
-            ctx.lineCap = 'round';
-            ctx.lineJoin = 'round';
-            ctx.strokeStyle = cutoutFill;
-            for (const otherSig of liveBoard.signals) {
-              if (otherSig.name === sig.name) continue;
-              for (const tw of otherSig.wires) {
-                if (tw.layer !== targetLayer || tw.layer === 19) continue;
-                const pts = computeEagleArcPoints(tw.x1, tw.y1, tw.x2, tw.y2, tw.curve);
-                ctx.lineWidth = Math.max(3, (tw.width + isolateMm * 2) * camera.scale);
-                ctx.beginPath();
-                pts.forEach((pt, idx) => {
-                  const sp = worldToScreen(pt.x, pt.y);
-                  if (idx === 0) ctx.moveTo(sp.sx, sp.sy);
-                  else ctx.lineTo(sp.sx, sp.sy);
-                });
-                ctx.stroke();
-              }
-            }
-
-            for (const otherSig of liveBoard.signals) {
-              const isSameSig = otherSig.name === sig.name;
-              for (const v of otherSig.vias) {
-                if (isSameSig) continue;
-                const sv = worldToScreen(v.x, v.y);
-                const rCut = (v.diameter / 2 + isolateMm) * camera.scale;
-                ctx.fillStyle = cutoutFill;
-                ctx.beginPath();
-                ctx.arc(sv.sx, sv.sy, rCut, 0, Math.PI * 2);
-                ctx.fill();
-              }
-            }
-
-            for (const hole of liveBoard.holes) {
-              const sh = worldToScreen(hole.x, hole.y);
-              const rCut = (hole.drill / 2 + isolateMm) * camera.scale;
-              ctx.fillStyle = cutoutFill;
-              ctx.beginPath();
-              ctx.arc(sh.sx, sh.sy, rCut, 0, Math.PI * 2);
-              ctx.fill();
-            }
-
-            for (const p of padSignals) {
-              if (!p.isThroughHole && p.smdLayer !== targetLayer) continue;
-              const isSameSig = p.signal === sig.name && sig.name !== '';
-              if (isSameSig && !useThermals) {
-                continue;
-              }
-              const sp = worldToScreen(p.x, p.y);
-              const cutRx = (p.rx + isolateMm) * camera.scale;
-              const cutRy = (p.ry + isolateMm) * camera.scale;
-
-              ctx.fillStyle = cutoutFill;
-              if (p.isThroughHole && Math.abs(p.rx - p.ry) < 0.01) {
-                ctx.beginPath();
-                ctx.arc(sp.sx, sp.sy, cutRx, 0, Math.PI * 2);
-                ctx.fill();
-              } else {
-                ctx.fillRect(sp.sx - cutRx, sp.sy - cutRy, cutRx * 2, cutRy * 2);
-              }
-
-              if (isSameSig && useThermals) {
-                const spokeW = Math.max(1.6, pourWidthMm * camera.scale * 1.15);
-                ctx.strokeStyle = hexToRgba(layerCopperHex, 0.88 * layerAlpha * pourAlphaMult);
-                ctx.lineWidth = spokeW;
-                ctx.beginPath();
-                ctx.moveTo(sp.sx - cutRx - 1.5, sp.sy);
-                ctx.lineTo(sp.sx + cutRx + 1.5, sp.sy);
-                ctx.moveTo(sp.sx, sp.sy - cutRy - 1.5);
-                ctx.lineTo(sp.sx, sp.sy + cutRy + 1.5);
-                ctx.stroke();
-              }
-            }
-
-            const restrictLayerForPour = targetLayer === 1 ? 41 : targetLayer === 16 ? 42 : -1;
-            ctx.fillStyle = cutoutFill;
-            for (const pr of liveBoard.plainRects || []) {
-              if (pr.layer !== restrictLayerForPour && pr.layer !== 46) continue;
-              const sa = worldToScreen(Math.min(pr.x1, pr.x2) - isolateMm, Math.max(pr.y1, pr.y2) + isolateMm);
-              const sb = worldToScreen(Math.max(pr.x1, pr.x2) + isolateMm, Math.min(pr.y1, pr.y2) - isolateMm);
-              ctx.fillRect(sa.sx, sa.sy, sb.sx - sa.sx, sb.sy - sa.sy);
-            }
-            for (const pc of liveBoard.plainCircles || []) {
-              if (pc.layer !== restrictLayerForPour && pc.layer !== 46) continue;
-              const sc = worldToScreen(pc.x, pc.y);
-              ctx.beginPath();
-              ctx.arc(sc.sx, sc.sy, (pc.radius + isolateMm) * camera.scale, 0, Math.PI * 2);
-              ctx.fill();
-            }
-            for (const pp of liveBoard.plainPolygons || []) {
-              if ((pp.layer !== restrictLayerForPour && pp.layer !== 46) || pp.vertices.length < 3) continue;
-              ctx.beginPath();
-              pp.vertices.forEach((v, idx) => {
-                const sv = worldToScreen(v.x, v.y);
-                if (idx === 0) ctx.moveTo(sv.sx, sv.sy);
-                else ctx.lineTo(sv.sx, sv.sy);
-              });
-              ctx.closePath();
-              ctx.fill();
-            }
+          const computed = copperResult.pours.find(pour => pour.signal === sig.name && pour.polygonId === poly.id);
+          ctx.fillStyle = pourFillColor;
+          const path = computed && copperPaths.get(computed);
+          if (path) {
+            ctx.translate(camera.offsetX, camera.offsetY);
+            ctx.scale(camera.scale, -camera.scale);
+            ctx.fill(path, 'evenodd');
           }
 
           ctx.restore();
@@ -1319,6 +1282,13 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
           ctx.setLineDash([5, 3]);
           ctx.stroke();
           ctx.setLineDash([]);
+          if (isPolyGrouped) {
+            ctx.fillStyle = '#38BDF8';
+            poly.vertices.forEach(v => {
+              const p = worldToScreen(v.x, v.y);
+              ctx.fillRect(p.sx - 3, p.sy - 3, 6, 6);
+            });
+          }
         }
       }
     }
@@ -1389,6 +1359,35 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
             : baseColor;
           ctx.lineWidth = isSingleSelected || isoColor ? Math.max(2.6, lineW) : lineW;
           strokeTracePath();
+          if (showCopperLabels && !realisticPreview && camera.scale >= 18 && lineW >= 7) {
+            const font = Math.min(12, Math.max(7, lineW * 0.72));
+            ctx.save();
+            ctx.font = `500 ${font}px "IBM Plex Mono", monospace`;
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            const labelWidth = ctx.measureText(sig.name).width;
+            const lengths = pts.slice(1).map((point, index) => Math.hypot(point.x - pts[index].x, point.y - pts[index].y) * camera.scale);
+            const total = lengths.reduce((sum, length) => sum + length, 0);
+            const count = Math.min(64, Math.floor(total / Math.max(100, labelWidth + 26)));
+            if (total >= labelWidth + 16) for (let label = 0; label < Math.max(1, count); label++) {
+              let distance = total * (label + 0.5) / Math.max(1, count);
+              let index = 0;
+              while (index < lengths.length - 1 && distance > lengths[index]) distance -= lengths[index++];
+              const t = lengths[index] ? distance / lengths[index] : 0;
+              const from = pts[index], to = pts[index + 1];
+              const position = worldToScreen(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t);
+              if (position.sx < -labelWidth || position.sx > w + labelWidth || position.sy < 0 || position.sy > h) continue;
+              let angle = -Math.atan2(to.y - from.y, to.x - from.x);
+              if (angle > Math.PI / 2) angle -= Math.PI;
+              if (angle < -Math.PI / 2) angle += Math.PI;
+              ctx.save();
+              ctx.translate(position.sx, position.sy); ctx.rotate(angle);
+              ctx.strokeStyle = 'rgba(0,0,0,0.65)'; ctx.lineWidth = 2;
+              ctx.strokeText(sig.name, 0, 0); ctx.fillStyle = '#FDE68A'; ctx.fillText(sig.name, 0, 0);
+              ctx.restore();
+            }
+            ctx.restore();
+          }
 
           if (isoColor && lineW >= 2.2) {
             ctx.strokeStyle = hexToRgba(layerCopperHex, 0.72);
@@ -1525,22 +1524,28 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
               ctx.strokeRect(-rw / 2 - 1, -rh / 2 - 1, rw + 2, rh + 2);
             }
             // Render net/signal name directly on SMD pad so signals are legible even on unrouted boards
-            if (!realisticPreview && smdSig && Math.max(rw, rh) >= 12 && Math.min(rw, rh) >= 4.2) {
+            if (showCopperLabels && !realisticPreview && Math.max(rw, rh) >= 12 && Math.min(rw, rh) >= 7) {
               ctx.save();
               if (rh > rw * 1.12) {
                 ctx.rotate(-Math.PI / 2);
               }
               const longSpan = Math.max(rw, rh);
               const shortSpan = Math.min(rw, rh);
-              const fontPx = Math.min(10.5, Math.max(6.2, Math.min(shortSpan * 0.64, (longSpan * 1.45) / Math.max(2, smdSig.length))));
+              const detailed = shortSpan >= 24 && longSpan >= 32;
+              const label = smdSig || smd.name;
+              const fontPx = Math.min(14, Math.max(7, Math.min(shortSpan * (detailed ? 0.35 : 0.64), (longSpan * 1.45) / Math.max(2, label.length))));
               ctx.font = `700 ${fontPx}px "IBM Plex Mono", monospace`;
               ctx.textAlign = 'center';
               ctx.textBaseline = 'middle';
               ctx.lineWidth = 2.4;
               ctx.strokeStyle = 'rgba(8, 11, 15, 0.92)';
-              ctx.strokeText(smdSig, 0, 0, Math.max(8, longSpan - 2));
+              ctx.strokeText(label, 0, detailed ? fontPx * 0.55 : 0, Math.max(8, longSpan - 2));
               ctx.fillStyle = smdHi ? '#FEF08A' : '#FFFFFF';
-              ctx.fillText(smdSig, 0, 0, Math.max(8, longSpan - 2));
+              ctx.fillText(label, 0, detailed ? fontPx * 0.55 : 0, Math.max(8, longSpan - 2));
+              if (detailed && smdSig) {
+                ctx.strokeText(smd.name, 0, -fontPx * 0.65, longSpan - 2);
+                ctx.fillText(smd.name, 0, -fontPx * 0.65, longSpan - 2);
+              }
               ctx.restore();
             }
             ctx.restore();
@@ -1591,11 +1596,7 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
             const padHi = !isIsolating && highlightedSignalName && padSig === highlightedSignalName;
             const pt = transformPoint(pad.x, pad.y, el.x, el.y, el.rot, el.mirrored);
             const sc = worldToScreen(pt.x, pt.y);
-            const restringDia = pad.drill + 2 * Math.max(0.254, Math.min(0.508, pad.drill * 0.25));
-            const effPadDia =
-              Math.abs(pad.diameter - pad.drill * 1.8) < 0.03 || pad.diameter > pad.drill + 0.62
-                ? restringDia
-                : pad.diameter;
+            const effPadDia = pad.diameter || pad.drill + 0.4;
             const rOuter = (effPadDia / 2) * camera.scale;
             const rDrill = (pad.drill / 2) * camera.scale;
             const padRot = el.rot + (el.mirrored ? -(pad.rot || 0) : pad.rot || 0);
@@ -1614,12 +1615,20 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
             if (pad.shape === 'square') {
               ctx.fillRect(-rOuter, -rOuter, rOuter * 2, rOuter * 2);
             } else if (pad.shape === 'long') {
-              const halfLen = rOuter * 1.45;
+              const halfLen = rOuter * 2;
               ctx.beginPath();
               ctx.arc(-halfLen + rOuter, 0, rOuter, Math.PI / 2, (3 * Math.PI) / 2);
               ctx.arc(halfLen - rOuter, 0, rOuter, -Math.PI / 2, Math.PI / 2);
               ctx.closePath();
               ctx.fill();
+            } else if (pad.shape === 'octagon') {
+              ctx.beginPath();
+              for (let i = 0; i < 8; i++) {
+                const angle = (i + 0.5) * Math.PI / 4;
+                if (i === 0) ctx.moveTo(rOuter * Math.cos(angle), rOuter * Math.sin(angle));
+                else ctx.lineTo(rOuter * Math.cos(angle), rOuter * Math.sin(angle));
+              }
+              ctx.closePath(); ctx.fill();
             } else {
               ctx.beginPath();
               ctx.arc(0, 0, rOuter, 0, Math.PI * 2);
@@ -1632,18 +1641,22 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
             ctx.restore();
 
             // Render signal name badge on THT pad so net names are clearly visible on unrouted & routed boards
-            if (!realisticPreview && padSig && rOuter >= 5.2 && (!isIsolating || padIsoColor)) {
+            if (showCopperLabels && !realisticPreview && rOuter >= 8 && (!isIsolating || padIsoColor)) {
               ctx.save();
-              const fontPx = Math.min(10, Math.max(6.8, rOuter * 0.72));
+              const fontPx = Math.min(16, Math.max(8, rOuter * 0.5));
               ctx.font = `700 ${fontPx}px "IBM Plex Mono", monospace`;
               ctx.textAlign = 'center';
               ctx.textBaseline = 'bottom';
-              const ly = sc.sy - rOuter - 1.5;
+              const ly = rOuter >= 16 ? sc.sy + fontPx * 1.1 : sc.sy - rOuter - 1.5;
               ctx.lineWidth = 2.6;
               ctx.strokeStyle = 'rgba(8, 11, 15, 0.94)';
-              ctx.strokeText(padSig, sc.sx, ly);
+              ctx.strokeText(padSig || pad.name, sc.sx, ly);
               ctx.fillStyle = padHi ? '#FEF08A' : '#E2E8F0';
-              ctx.fillText(padSig, sc.sx, ly);
+              ctx.fillText(padSig || pad.name, sc.sx, ly);
+              if (rOuter >= 16 && padSig) {
+                ctx.strokeText(pad.name, sc.sx, sc.sy - fontPx * 0.1);
+                ctx.fillText(pad.name, sc.sx, sc.sy - fontPx * 0.1);
+              }
               ctx.restore();
             }
           }
@@ -2086,6 +2099,13 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
           ctx.beginPath();
           ctx.arc(sc.sx, sc.sy, rDrill, 0, Math.PI * 2);
           ctx.fill();
+          if (showCopperLabels && !realisticPreview && rOuter >= 10) {
+            ctx.save(); ctx.font = '10px "IBM Plex Mono", monospace'; ctx.textAlign = 'center';
+            ctx.strokeStyle = '#080B0F'; ctx.lineWidth = 3; ctx.fillStyle = '#E2E8F0';
+            const label = `${sig.name} (${v.extent})`;
+            ctx.strokeText(label, sc.sx, sc.sy - rOuter - 4); ctx.fillText(label, sc.sx, sc.sy - rOuter - 4);
+            ctx.restore();
+          }
         }
         ctx.restore();
       }
@@ -2171,18 +2191,16 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
     if (!realisticPreview) {
       for (const pr of liveBoard.plainRects || []) {
         if (!isLayerVisible(pr.layer)) continue;
-        const sa = worldToScreen(pr.x1, pr.y1);
-        const sb = worldToScreen(pr.x2, pr.y2);
-        const rx = Math.min(sa.sx, sb.sx);
-        const ry = Math.min(sa.sy, sb.sy);
-        const rw = Math.abs(sb.sx - sa.sx);
-        const rh = Math.abs(sb.sy - sa.sy);
+        const points = boardRectangleVertices(pr).map(p => worldToScreen(p.x, p.y));
+        const rx = Math.min(...points.map(p => p.sx)), ry = Math.min(...points.map(p => p.sy));
+        const rw = Math.max(...points.map(p => p.sx)) - rx, rh = Math.max(...points.map(p => p.sy)) - ry;
         drawHatchedShape(
           pr.layer,
           { sx0: rx, sy0: ry, sx1: rx + rw, sy1: ry + rh },
           () => {
             ctx.beginPath();
-            ctx.rect(rx, ry, rw, rh);
+            points.forEach((p, index) => index ? ctx.lineTo(p.sx, p.sy) : ctx.moveTo(p.sx, p.sy));
+            ctx.closePath();
           },
           1.4
         );
@@ -2215,6 +2233,10 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
           },
           Math.max(1.3, (pp.width || 0.2) * camera.scale * 0.7)
         );
+        if (groupedExtra.plainPolygons.includes(pp.id)) {
+          ctx.fillStyle = '#38BDF8';
+          sPts.forEach(p => ctx.fillRect(p.sx - 3, p.sy - 3, 6, 6));
+        }
       }
 
       // 9c. Plain Circles (Dimension / Milling / Restrict / Keepout / Silkscreen circles)
@@ -2740,6 +2762,9 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
     mouseWorld,
     selectedElementName,
     selectedTrace,
+    copperResult,
+    copperPaths,
+    showCopperLabels,
     highlightedSignalName,
     isolatedSignals,
     isolateModeActive,
@@ -2781,6 +2806,7 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
     let best: { name: string; dist: number; locked?: boolean } | null = null;
     for (const el of liveBoard.elements) {
       const sideLayer = el.mirrored ? 16 : 1;
+      if (!isLayerVisible(sideLayer)) continue;
       const bbox = getBoardElementBBox(el, libraries);
       const pad = 0.6;
       if (wx >= bbox.minX - pad && wx <= bbox.maxX + pad && wy >= bbox.minY - pad && wy <= bbox.maxY + pad) {
@@ -2866,69 +2892,11 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
     wx: number,
     wy: number
   ): { kind: 'wire' | 'rect' | 'circle' | 'polygon'; id: string; layer: number; dist: number } | null => {
-    const tol = Math.max(0.8, 8 / camera.scale);
-    let best: { kind: 'wire' | 'rect' | 'circle' | 'polygon'; id: string; layer: number; dist: number } | null = null;
-
-    // 1. Plain wires (Dimension, Milling, Restrict, Silkscreen)
-    for (const pw of liveBoard.plainWires) {
-      if (!isLayerVisible(pw.layer)) continue;
-      const dx = pw.x2 - pw.x1;
-      const dy = pw.y2 - pw.y1;
-      const lenSq = dx * dx + dy * dy || 1;
-      const t = Math.max(0, Math.min(1, ((wx - pw.x1) * dx + (wy - pw.y1) * dy) / lenSq));
-      const d = Math.hypot(wx - (pw.x1 + t * dx), wy - (pw.y1 + t * dy));
-      if (d < tol && (!best || d < best.dist)) {
-        best = { kind: 'wire', id: pw.id, layer: pw.layer, dist: d };
-      }
-    }
-
-    // 2. Plain circles
-    for (let i = 0; i < (liveBoard.plainCircles || []).length; i++) {
-      const pc = liveBoard.plainCircles![i];
-      if (!isLayerVisible(pc.layer)) continue;
-      const dCenter = Math.hypot(wx - pc.x, wy - pc.y);
-      const dEdge = Math.abs(dCenter - pc.radius);
-      const hit = dEdge < tol || ([39, 40, 41, 42, 43, 46].includes(pc.layer) && dCenter <= pc.radius);
-      if (hit && (!best || dEdge < best.dist)) {
-        best = { kind: 'circle', id: pc.id || `bpc_${i}`, layer: pc.layer, dist: Math.min(dEdge, 0.5) };
-      }
-    }
-
-    // 3. Plain rects (click border or interior!)
-    for (let i = 0; i < (liveBoard.plainRects || []).length; i++) {
-      const pr = liveBoard.plainRects![i];
-      if (!isLayerVisible(pr.layer)) continue;
-      const minX = Math.min(pr.x1, pr.x2);
-      const maxX = Math.max(pr.x1, pr.x2);
-      const minY = Math.min(pr.y1, pr.y2);
-      const maxY = Math.max(pr.y1, pr.y2);
-      if (wx >= minX - tol && wx <= maxX + tol && wy >= minY - tol && wy <= maxY + tol) {
-        const dBorder = Math.min(Math.abs(wx - minX), Math.abs(wx - maxX), Math.abs(wy - minY), Math.abs(wy - maxY));
-        const d = wx >= minX && wx <= maxX && wy >= minY && wy <= maxY ? Math.min(dBorder, 0.4) : dBorder;
-        if (!best || d < best.dist) {
-          best = { kind: 'rect', id: pr.id || `bpr_${i}`, layer: pr.layer, dist: d };
-        }
-      }
-    }
-
-    // 4. Plain polygons
-    for (const pp of liveBoard.plainPolygons || []) {
-      if (!isLayerVisible(pp.layer) || pp.vertices.length < 3) continue;
-      let inside = false;
-      for (let i = 0, j = pp.vertices.length - 1; i < pp.vertices.length; j = i++) {
-        const xi = pp.vertices[i].x;
-        const yi = pp.vertices[i].y;
-        const xj = pp.vertices[j].x;
-        const yj = pp.vertices[j].y;
-        const intersect = yi > wy !== yj > wy && wx < ((xj - xi) * (wy - yi)) / (yj - yi + 1e-12) + xi;
-        if (intersect) inside = !inside;
-      }
-      if (inside && (!best || 0.45 < best.dist)) {
-        best = { kind: 'polygon', id: pp.id, layer: pp.layer, dist: 0.45 };
-      }
-    }
-
-    return best;
+    const hit = hitBoardPrimitive({ ...liveBoard, signals: [], holes: [] }, { x: wx, y: wy }, camera.scale, routingLayer, isLayerVisible);
+    if (!hit) return null;
+    const target = hit.target;
+    return target.kind === 'wire' || target.kind === 'rect' || target.kind === 'circle' || target.kind === 'polygon'
+      ? { kind: target.kind, id: target.id, layer: hit.layer, dist: hit.distance } : null;
   };
 
   const findNearestBoardText = (
@@ -3100,7 +3068,8 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
   };
 
   const findNearestVia = (wx: number, wy: number) => {
-    const tol = Math.max(1.0, 10 / camera.scale);
+    if (!isLayerVisible(18)) return null;
+    const tol = 6 / camera.scale;
     let best: {
       signal: string;
       viaId: string;
@@ -3114,7 +3083,7 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
     for (const sig of liveBoard.signals) {
       for (const v of sig.vias) {
         const d = Math.hypot(v.x - wx, v.y - wy);
-        if (d < Math.max(tol, v.diameter * 0.75) && (!best || d < best.dist)) {
+        if (d < v.diameter / 2 + tol && (!best || d < best.dist)) {
           best = {
             signal: sig.name,
             viaId: v.id,
@@ -3263,7 +3232,7 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
     }
 
     if (
-      (draggingEls.length > 0 ||
+      (polygonHandle || draggingEls.length > 0 ||
         draggingTraces.length > 0 ||
         draggingBoardText ||
         countBoardExtra(draggingExtra) > 0) &&
@@ -3513,6 +3482,17 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
     }
   };
 
+  const deletePrimitive = (hit: BoardPrimitiveHit) => {
+    if (isLayerLocked(hit.layer)) { onNotify('Objekt je v zamčené vrstvě.'); return; }
+    const target = hit.target;
+    if (target.kind === 'polygon' && target.signal !== undefined) onDeletePolygonPour(target.signal, target.id);
+    else if (target.kind === 'polygon' || target.kind === 'wire' || target.kind === 'rect' || target.kind === 'circle') onDeleteBoardPlainShape?.(target.kind, target.id);
+    else if (target.kind === 'via') onDeleteTracesGroup([], { vias: [{ signal: target.signal, viaId: target.id }] });
+    else if (target.kind === 'hole') onDeleteTracesGroup([], { holes: [target.id] });
+    setGroupedExtra(EMPTY_GROUPED_BOARD_EXTRA);
+    setGroupedEls([]); setGroupedTraces([]);
+  };
+
   const handleMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
     const sx = e.clientX - rect.left;
@@ -3530,6 +3510,7 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
     const raw = screenToWorld(sx, sy);
     const snappedX = snapToGrid(raw.wx, effectiveGrid);
     const snappedY = snapToGrid(raw.wy, effectiveGrid);
+    const primitive = hitBoardPrimitive(liveBoard, { x: raw.wx, y: raw.wy }, camera.scale, routingLayer, isLayerVisible);
 
     if (activeTool === 'zoom') {
       e.preventDefault();
@@ -3560,11 +3541,15 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
         setPendingAddRot((r) => (r + 90) % 360);
       } else if (signalStartPad) {
         setSignalStartPad(null);
+      } else if (polygonHandle) {
+        setPolygonHandle(null); setDragOriginWorld(null); setDragDelta({ dx: 0, dy: 0 });
       } else if (draggingBoardText) {
         onRotateBoardText?.(draggingBoardText);
-      } else if (draggingEls.length > 0 || draggingExtra.texts.length > 0) {
-        draggingEls.forEach((name) => onRotateElement(name));
-        draggingExtra.texts.forEach((t) => onRotateBoardText?.(t));
+      } else if (draggingEls.length > 0 || draggingTraces.length > 0 || countBoardExtra(draggingExtra) > 0) {
+        onTransformBoardObjects([...primitivesForExtra(draggingExtra),
+          ...draggingEls.map(id => ({ kind: 'element' as const, id })),
+          ...draggingTraces.map(t => ({ kind: 'trace' as const, id: t.wireId, signal: t.signal }))],
+          'rotate', dragOriginWorld || { x: snappedX, y: snappedY });
       } else if (routeStart || wireStart) {
         setBendStyle((b) => ((b + 1) % 7) as WireBendStyle);
       } else if (rectStart || circleCenter) {
@@ -3578,7 +3563,23 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
         const hitEl = findNearestElement(raw.wx, raw.wy);
         const hitPlain = findNearestPlainShape(raw.wx, raw.wy);
         const hitPolygon = findNearestSignalPolygon(raw.wx, raw.wy);
-        if (hitText && (!hitTrace || hitText.dist <= hitTrace.dist)) {
+        const hitVia = findNearestVia(raw.wx, raw.wy);
+        if (primitive && (!hitTrace || primitive.distance <= hitTrace.dist) && (!hitText || primitive.distance <= hitText.dist)) {
+          const target = primitive.target;
+          setGroupedEls([]); setGroupedTraces([]); setSelectedBoardText(null);
+          onSelectElement(null); onSelectTrace(null);
+          setGroupedExtra(extraForPrimitive(target));
+          setContextMenu({
+            sx: Math.max(0, Math.min(sx, rect.width - 230)), sy: Math.max(0, Math.min(sy, rect.height - 300)), primitive,
+            via: target.kind === 'via' ? { signal: target.signal, viaId: target.id } : undefined,
+            signalPolygon: target.kind === 'polygon' && target.signal !== undefined ? { signal: target.signal, polygonId: target.id } : undefined,
+            plainShape: target.kind === 'wire' || target.kind === 'rect' || target.kind === 'circle' || target.kind === 'polygon' && target.signal === undefined
+              ? { kind: target.kind, id: target.id, layer: primitive.layer } : undefined,
+          });
+        } else if (hitVia) {
+          setHoverCard(null);
+          setContextMenu({ sx: Math.min(sx, rect.width - 230), sy: Math.min(sy, rect.height - 150), via: { signal: hitVia.signal, viaId: hitVia.viaId } });
+        } else if (hitText && (!hitTrace || hitText.dist <= hitTrace.dist)) {
           setHoverCard(null);
           setSelectedBoardText(hitText.target);
           setContextMenu({
@@ -3616,6 +3617,89 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
     const hitPad = findNearestPad(raw.wx, raw.wy);
     const hitVia = findNearestVia(raw.wx, raw.wy);
     const hitAirwire = findNearestAirwire(raw.wx, raw.wy);
+    const primitiveWins = primitive && (!hitTrace || primitive.distance <= hitTrace.dist) &&
+      (!hitBoardText || primitive.distance <= hitBoardText.dist);
+    const selectedPrimitives = [...primitivesForExtra(groupedExtra),
+      ...groupedTraces.map(t => ({ kind: 'trace' as const, id: t.wireId, signal: t.signal })),
+      ...groupedEls.map(id => ({ kind: 'element' as const, id }))];
+    if ((activeTool === 'rotate' || activeTool === 'mirror') && selectedPrimitives.length > 1) {
+      onTransformBoardObjects(selectedPrimitives, activeTool, { x: snappedX, y: snappedY });
+      return;
+    }
+
+    if (!primitiveWins && (activeTool === 'rotate' || activeTool === 'mirror')) {
+      const target: BoardPrimitiveRef | null = hitBoardText
+        ? hitBoardText.target.kind === 'plain' ? { kind: 'text', id: hitBoardText.target.textId }
+          : { kind: 'attribute', id: hitBoardText.target.attrName, elementName: hitBoardText.target.elementName }
+        : hitTrace ? { kind: 'trace', id: hitTrace.wireId, signal: hitTrace.signal } : hitEl ? { kind: 'element', id: hitEl.name } : null;
+      if (target) {
+        const element = target.kind === 'element' ? liveBoard.elements.find(e => e.name === target.id) : null;
+        if (hitBoardText && activeTool === 'rotate') onRotateBoardText?.(hitBoardText.target);
+        else onTransformBoardObjects([target],
+          activeTool, element ? { x: element.x, y: element.y } : hitBoardText ? { x: hitBoardText.x, y: hitBoardText.y } : { x: snappedX, y: snappedY });
+        return;
+      }
+    }
+
+    if (activeTool === 'move' && polygonHandle) {
+      if (Math.abs(dragDelta.dx) > 0.001 || Math.abs(dragDelta.dy) > 0.001)
+        onMoveElementsAndTracesGroup([], [], polygonHandleMoves(polygonHandle, dragDelta.dx, dragDelta.dy));
+      setPolygonHandle(null);
+      setDragOriginWorld(null);
+      setDragDelta({ dx: 0, dy: 0 });
+      justCommittedDragRef.current = true;
+      return;
+    }
+
+    if (primitiveWins && primitive) {
+      const target = primitive.target;
+      const editing = ['move', 'delete', 'rotate', 'mirror', 'name', 'ripup'].includes(activeTool);
+      if (editing && isLayerLocked(primitive.layer)) {
+        onNotify('Objekt je v zamčené vrstvě. Nejprve vrstvu odemkněte.');
+        return;
+      }
+      if (activeTool === 'delete' || activeTool === 'ripup' && target.kind === 'via') {
+        deletePrimitive(primitive);
+        return;
+      }
+      if (activeTool === 'info' || activeTool === 'show') {
+        setGroupedEls([]); setGroupedTraces([]); setGroupedExtra(extraForPrimitive(target));
+        setSelectedBoardText(null); onSelectElement(null); onSelectTrace(null);
+        onSelectSignal('signal' in target ? target.signal ?? null : null);
+        if (activeTool === 'info' && target.kind === 'polygon' && !isLayerLocked(primitive.layer)) onOpenPolygonProperties?.(target.id, target.signal);
+        if (activeTool === 'info' && target.kind === 'via' && !isLayerLocked(18)) onOpenViaProperties?.(target.signal, target.id);
+        if (activeTool === 'info' && target.kind === 'hole') {
+          const hole = liveBoard.holes.find(h => h.id === target.id);
+          if (hole) onNotify(`Otvor: vrtání ${hole.drill} mm; X ${hole.x}, Y ${hole.y} mm. Vybrán pro posun a Delete.`);
+        } else if (activeTool === 'info' && target.kind !== 'polygon' && target.kind !== 'via') onNotify(`Objekt ${target.kind}, vrstva ${primitive.layer}. Vybrán pro posun a Delete.`);
+        if (activeTool === 'show' && 'signal' in target && target.signal) onToggleIsolatedSignal?.(target.signal, 'only');
+        return;
+      }
+      if (activeTool === 'name' && 'signal' in target && target.signal) {
+        onRenameSignalPrompt?.(target.signal); return;
+      }
+      if (activeTool === 'rotate' || activeTool === 'mirror') {
+        onTransformBoardObjects([target], activeTool, { x: snappedX, y: snappedY });
+        return;
+      }
+      if (activeTool === 'move' && !dragOriginWorld) {
+        const selected = primitivesForExtra(groupedExtra);
+        const inGroup = selected.some(t => samePrimitive(t, target));
+        if (inGroup && selected.length + groupedEls.length + groupedTraces.length > 1) {
+          setDraggingEls(groupedEls.filter(n => !project.board.elements.find(el => el.name === n)?.locked));
+          setDraggingTraces(groupedTraces); setDraggingExtra(groupedExtra);
+        } else {
+          setGroupedEls([]); setGroupedTraces([]); setGroupedExtra(extraForPrimitive(target));
+          onSelectElement(null); onSelectTrace(null); setSelectedBoardText(null);
+          setDraggingEls([]); setDraggingTraces([]);
+          if (target.kind === 'polygon' && !e.ctrlKey && !e.metaKey) {
+            setPolygonHandle(primitive); setDraggingExtra(EMPTY_GROUPED_BOARD_EXTRA);
+          } else setDraggingExtra(extraForPrimitive(target));
+        }
+        setDragOriginWorld({ x: snappedX, y: snappedY }); setDragDelta({ dx: 0, dy: 0 });
+        return;
+      }
+    }
 
     // Ctrl+Click (or Cmd+Click) on any trace, pad, via, or airwire toggles that signal in Multi-Signal Isolation Mode!
     if ((e.ctrlKey || e.metaKey) && e.button === 0 && onToggleIsolatedSignal) {
@@ -3864,6 +3948,15 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
     }
 
     if (activeTool === 'info' || activeTool === 'show') {
+      if (hitVia) {
+        onSelectTrace(null);
+        onSelectElement(null);
+        onSelectSignal(hitVia.signal);
+        setSelectedBoardText(null);
+        if (activeTool === 'info') onOpenViaProperties?.(hitVia.signal, hitVia.viaId);
+        else if (isolateModeActive) onToggleIsolatedSignal?.(hitVia.signal, 'only');
+        return;
+      }
       // Prioritize direct trace click when very close to trace!
       if (hitTrace && (!hitEl || hitTrace.dist < 0.75)) {
         onSelectTrace({ signal: hitTrace.signal, wireId: hitTrace.wireId });
@@ -3902,12 +3995,6 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
         onSelectSignal(hitPad.signal);
         onSelectElement(hitPad.element);
         onSelectTrace(null);
-      } else if (hitVia && hitVia.signal) {
-        setSelectedBoardText(null);
-        onSelectSignal(hitVia.signal);
-        if (isolateModeActive && onToggleIsolatedSignal) {
-          onToggleIsolatedSignal(hitVia.signal, 'only');
-        }
       } else if (hitAirwire && hitAirwire.signal) {
         setSelectedBoardText(null);
         onSelectSignal(hitAirwire.signal);
@@ -4149,7 +4236,7 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
   const handleMouseUp = (e: React.MouseEvent<HTMLCanvasElement>) => {
     // CRITICAL: Releasing right mouse button (e.button === 2, e.g. after rotating a component)
     // or middle mouse button must NEVER interrupt or drop an active drag!
-    if (e.button === 1 && isPanning) {
+    if ((e.button === 1 || e.button === 0) && isPanning) {
       setIsPanning(false);
       panStartRef.current = null;
       return;
@@ -4159,6 +4246,13 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
     }
     if (justCommittedDragRef.current) {
       justCommittedDragRef.current = false;
+      return;
+    }
+    if (polygonHandle) {
+      if (Math.abs(dragDelta.dx) > 0.001 || Math.abs(dragDelta.dy) > 0.001) {
+        onMoveElementsAndTracesGroup([], [], polygonHandleMoves(polygonHandle, dragDelta.dx, dragDelta.dy));
+        setPolygonHandle(null); setDragOriginWorld(null); setDragDelta({ dx: 0, dy: 0 });
+      }
       return;
     }
 
@@ -4188,10 +4282,6 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
       }
       setFreehandDraw(null);
       return;
-    }
-    if (isPanning) {
-      setIsPanning(false);
-      panStartRef.current = null;
     }
     if (zoomBoxStart && zoomBoxEnd) {
       const el = containerRef.current;
@@ -4250,6 +4340,7 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
 
         const matchedEls = project.board.elements
           .filter((el) => {
+            if (el.locked || !isLayerVisible(el.mirrored ? 16 : 1) || isLayerLocked(el.mirrored ? 16 : 1)) return false;
             const bbox = getBoardElementBBox(el, libraries);
             return isCrossing ? boxIntersectsRect(bbox, selRect) : boxInsideRect(bbox, selRect);
           })
@@ -4259,6 +4350,12 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
         const matchedTraces: SelectedBoardTrace[] = [];
         const matchedSignalPolygons: { signal: string; polygonId: string }[] = [];
         const matchedVias: { signal: string; viaId: string }[] = [];
+        const wireMatchesRect = (wire: EagleWire, crossing = isCrossing) => {
+          const points = computeEagleArcPoints(wire.x1, wire.y1, wire.x2, wire.y2, wire.curve, 64);
+          return crossing
+            ? points.some((point, index) => index > 0 && segmentIntersectsRect(points[index - 1].x, points[index - 1].y, point.x, point.y, selRect))
+            : points.every(point => pointInRect(point.x, point.y, selRect));
+        };
 
         const polygonMatchesRect = (vertices: { x: number; y: number }[]) => {
           if (vertices.length < 3) return false;
@@ -4286,9 +4383,7 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
         for (const sig of project.board.signals) {
           for (const w of sig.wires) {
             if (!isLayerVisible(w.layer) || isLayerLocked(w.layer)) continue;
-            const hit = isCrossing
-              ? segmentIntersectsRect(w.x1, w.y1, w.x2, w.y2, selRect)
-              : segmentInsideRect(w.x1, w.y1, w.x2, w.y2, selRect);
+            const hit = wireMatchesRect(w);
             if (hit) matchedTraces.push({ signal: sig.name, wireId: w.id });
           }
           for (const poly of sig.polygons) {
@@ -4324,7 +4419,7 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
           }
         }
         for (const el of project.board.elements) {
-          if (matchedElSet.has(el.name) || !el.smashed || !el.attributes) continue;
+          if (el.locked || matchedElSet.has(el.name) || !el.smashed || !el.attributes) continue;
           for (const attr of el.attributes) {
             if (!isLayerVisible(attr.layer) || isLayerLocked(attr.layer)) continue;
             if (pointInRect(attr.x, attr.y, selRect)) {
@@ -4341,25 +4436,21 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
           const isOuterDim =
             pw.layer === 20 &&
             Math.hypot(pw.x2 - pw.x1, pw.y2 - pw.y1) >= Math.min(project.board.widthMm, project.board.heightMm) * 0.75;
-          const hit =
-            isCrossing && !isOuterDim
-              ? segmentIntersectsRect(pw.x1, pw.y1, pw.x2, pw.y2, selRect)
-              : segmentInsideRect(pw.x1, pw.y1, pw.x2, pw.y2, selRect);
+          const hit = wireMatchesRect(pw, isCrossing && !isOuterDim);
           if (hit) matchedPlainWires.push(pw.id);
         }
 
         const matchedPlainRects: string[] = [];
-        for (const pr of project.board.plainRects || []) {
-          if (!pr.id || !isLayerVisible(pr.layer) || isLayerLocked(pr.layer)) continue;
-          const rBox = normalizeRect(pr.x1, pr.y1, pr.x2, pr.y2);
-          if (isCrossing ? boxIntersectsRect(rBox, selRect) : boxInsideRect(rBox, selRect)) {
-            matchedPlainRects.push(pr.id);
+        for (const [index, pr] of (project.board.plainRects || []).entries()) {
+          if (!isLayerVisible(pr.layer) || isLayerLocked(pr.layer)) continue;
+          if (polygonMatchesRect(boardRectangleVertices(pr))) {
+            matchedPlainRects.push(pr.id || `bpr_${index}`);
           }
         }
 
         const matchedPlainCircles: string[] = [];
-        for (const pc of project.board.plainCircles || []) {
-          if (!pc.id || !isLayerVisible(pc.layer) || isLayerLocked(pc.layer)) continue;
+        for (const [index, pc] of (project.board.plainCircles || []).entries()) {
+          if (!isLayerVisible(pc.layer) || isLayerLocked(pc.layer)) continue;
           const cBox = {
             minX: pc.x - pc.radius,
             maxX: pc.x + pc.radius,
@@ -4367,7 +4458,7 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
             maxY: pc.y + pc.radius,
           };
           if (isCrossing ? boxIntersectsRect(cBox, selRect) : boxInsideRect(cBox, selRect)) {
-            matchedPlainCircles.push(pc.id);
+            matchedPlainCircles.push(pc.id || `bpc_${index}`);
           }
         }
 
@@ -4613,7 +4704,7 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
       </aside>
 
       {/* PCB Viewport + Contextual Parameter Bar */}
-      <div className="flex-1 flex flex-col min-w-0 min-h-0">
+      <div className="relative flex-1 flex flex-col min-w-0 min-h-0">
         {/* Main 2-Row Top Parameter Bar (EAGLE Route / Via / Clearance / Ground Plane / AutoRouter controls — No horizontal scrollbar!) */}
         <div className="bg-[#1B1F26] border-b border-[#2E3440] px-3 py-1.5 flex flex-col gap-1.5 text-xs shrink-0 select-none">
           {/* ROW 1: Copper Layers (1–16) + Dim/Isolate/Solo + Bend Styles (0..6 Hand-Drawn) + Unit (mm/mil) + Airwires + Group Selection */}
@@ -4786,15 +4877,14 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
 
               <span className="text-[#94A3B8] font-mono-cad whitespace-nowrap">
                 Airwires:{' '}
-                <strong className={airwires.length > 0 ? 'text-amber-400' : 'text-emerald-400'}>
-                  {airwires.length}
+                <strong className={analysisPending || analysisError || airwires.length > 0 ? 'text-amber-400' : 'text-emerald-400'}>
+                  {airwireCountLabel}
                 </strong>
               </span>
 
               {hasGroupSelection && (
                 <>
-                  <div className="h-4 w-px bg-[#2E3440]" />
-                  <div className="flex items-center gap-2 text-sky-300 font-mono-cad whitespace-nowrap">
+                  <div className="absolute bottom-8 left-3 right-3 z-20 flex flex-wrap items-center gap-2 bg-[#161A22]/95 border border-sky-500/40 rounded px-2 py-1 text-sky-300 font-mono-cad">
                     <span>
                       Výběr: {groupedEls.length} souč., {groupedTraces.length} tras
                       {groupedExtra.texts.length > 0 ? `, ${groupedExtra.texts.length} textů` : ''}
@@ -4963,6 +5053,8 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
                 <Sparkles className="w-3.5 h-3.5" />
                 {realisticPreview ? 'CAD pohled' : 'Náhled DPS'}
               </button>
+              <button aria-pressed={showCopperLabels} title="Názvy signálů na trasách, čísla padů a vrstvy prokovů podle přiblížení" onClick={() => setShowCopperLabels(value => !value)} className={`px-2 py-0.5 rounded text-xs ${showCopperLabels ? 'bg-[#2E7DDF] text-white' : 'bg-[#252A34] text-[#C5CCD6]'}`}>Popisky mědi</button>
+              <button onClick={() => { setDrawLayer(201); setPolygonDrawMode('zone'); setShowDrawLayersPanel(true); setShowGroundPlanePanel(false); onSelectTool('polygon'); }} className="px-2 py-0.5 rounded text-xs bg-[#252A34] text-amber-200" title="Nakreslit limits1; další oblasti limits2–5 vyberete ve vrstvě kreslení">Pravidla oblasti</button>
             </div>
           </div>
 
@@ -5182,7 +5274,7 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
                 onChange={(e) => {
                   const val = parseInt(e.target.value, 10);
                   setDrawLayer(val);
-                  const opt = BOARD_DRAW_LAYER_OPTIONS.find((o) => o.layer === val);
+                  const opt = drawLayerOptions.find((o) => o.layer === val);
                   if (opt) setDrawLineWidthMm(opt.defaultWidthMm);
                   if (!['wire', 'rect', 'circle', 'polygon'].includes(activeTool)) {
                     onSelectTool([39, 40, 41, 42, 43, -4142].includes(val) ? 'rect' : 'wire');
@@ -5357,7 +5449,7 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
               <span className="hidden xl:inline">
                 {drawLayer === -4142
                   ? 'Blokuje AutoRouter & měď na vrstvě 1 Top i 16 Bottom'
-                  : BOARD_DRAW_LAYER_OPTIONS.find((o) => o.layer === drawLayer)?.hint || ''}
+                  : drawLayerOptions.find((o) => o.layer === drawLayer)?.hint || ''}
               </span>
               <button
                 type="button"
@@ -5378,6 +5470,7 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
                 <Pentagon className="w-3.5 h-3.5" />
                 POLYGON / Ground Plane:
               </span>
+              <span className="text-[#8B95A5]">Polygon → signál GND → Ratsnest. Výplň i propojení se aktualizují také průběžně.</span>
 
               {/* Signal Name */}
               <div className="flex items-center gap-1">
@@ -5665,7 +5758,7 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
                 onClick={onOpenAutorouterModal}
                 className="px-3 py-1 bg-emerald-600 hover:bg-emerald-500 text-white rounded font-medium text-xs whitespace-nowrap transition-colors shadow"
               >
-                Varianty &amp; PathFinder ({airwires.length} airwires)
+                Varianty &amp; PathFinder ({airwireCountLabel} airwires)
               </button>
               <button
                 onClick={onRunAutorouter}
@@ -5758,6 +5851,9 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
 
         {/* Canvas Container */}
         <div ref={containerRef} className="relative flex-1 min-w-0 min-h-0 overflow-hidden">
+          {analysisPending && <div role="status" className="absolute z-10 top-2 left-2 right-2 pointer-events-none text-xs text-sky-200 bg-[#1E2229]/95 border border-sky-600/50 rounded px-3 py-2">Počítám měď a spoje na pozadí… Desku můžete dál prohlížet.</div>}
+          {analysisError && <div role="alert" className="absolute z-10 top-2 left-2 right-2 text-xs text-red-200 bg-[#1E2229]/95 border border-red-600/50 rounded px-3 py-2">Výpočet desky selhal: {analysisError}</div>}
+          {(copperResult.errors.length > 0 || copperResult.warnings.length > 0) && <div role="status" className="absolute z-10 top-2 left-2 right-2 pointer-events-none text-xs text-amber-200 bg-[#1E2229]/95 border border-amber-600/50 rounded px-3 py-2">{[...copperResult.errors, ...copperResult.warnings].join(' ')}</div>}
           <canvas
             ref={canvasRef}
             onMouseMove={handleMouseMove}
@@ -5857,7 +5953,7 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
               className="absolute z-40 w-56 bg-[#1E222A] border border-[#3B4454] rounded shadow-2xl py-1 text-xs text-[#E6E9EF]"
             >
               <div className="px-3 py-1 text-[10px] font-mono-cad text-[#8B95A5] border-b border-[#2E3440]">
-                {contextMenu.signalPolygon ? `Polygon ${contextMenu.signalPolygon.signal}` : contextMenu.boardText
+                {contextMenu.via ? `Prokov ${contextMenu.via.signal}` : contextMenu.signalPolygon ? `Polygon ${contextMenu.signalPolygon.signal}` : contextMenu.boardText
                   ? contextMenu.boardText.kind === 'plain'
                     ? 'Text na desce (Rich Text)'
                     : `Popisek součástky (${contextMenu.boardTextLabel || contextMenu.elementName})`
@@ -5869,11 +5965,22 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
                   ? `Objekt (${resolvePlainLayerStyle(contextMenu.plainShape.layer).label})`
                   : `Pouzdro ${contextMenu.elementName}${contextMenu.isLocked ? ' (Zamčeno)' : ''}`}
               </div>
-              {onOpenPolygonProperties && (contextMenu.signalPolygon || contextMenu.plainShape?.kind === 'polygon') && <button onClick={() => {
+              {contextMenu.via && <button disabled={isLayerLocked(18)} className="w-full px-3 py-1.5 text-left text-[#A6CFFF] hover:bg-[#2E7DDF] hover:text-white disabled:opacity-40" onClick={() => {
+                onOpenViaProperties?.(contextMenu.via!.signal, contextMenu.via!.viaId); setContextMenu(null);
+              }}>Vlastnosti prokovu…</button>}
+              {contextMenu.primitive && <>
+                <button disabled={isLayerLocked(contextMenu.primitive.layer)} className="w-full px-3 py-1.5 text-left hover:bg-[#2E7DDF] disabled:opacity-40" onClick={() => {
+                  onSelectTool('move'); setContextMenu(null);
+                }}>Posunout (M; Ctrl = celý polygon)</button>
+                <button disabled={isLayerLocked(contextMenu.primitive.layer)} className="w-full px-3 py-1.5 text-left hover:bg-red-700 text-red-300 disabled:opacity-40" onClick={() => {
+                  deletePrimitive(contextMenu.primitive!); setContextMenu(null);
+                }}>{contextMenu.primitive.target.kind === 'polygon' ? 'Smazat polygon' : contextMenu.primitive.target.kind === 'via' ? 'Smazat prokov' : contextMenu.primitive.target.kind === 'hole' ? 'Smazat otvor' : 'Smazat objekt'}</button>
+              </>}
+              {onOpenPolygonProperties && (contextMenu.signalPolygon || contextMenu.plainShape?.kind === 'polygon') && <button disabled={!!contextMenu.primitive && isLayerLocked(contextMenu.primitive.layer)} onClick={() => {
                 if (contextMenu.signalPolygon) onOpenPolygonProperties(contextMenu.signalPolygon.polygonId, contextMenu.signalPolygon.signal);
                 else if (contextMenu.plainShape) onOpenPolygonProperties(contextMenu.plainShape.id);
                 setContextMenu(null);
-              }} className="w-full px-3 py-1.5 text-left text-[#A6CFFF] hover:bg-[#2E7DDF] hover:text-white">Vlastnosti polygonu…</button>}
+              }} className="w-full px-3 py-1.5 text-left text-[#A6CFFF] hover:bg-[#2E7DDF] hover:text-white disabled:opacity-40">Vlastnosti polygonu…</button>}
               {(contextMenu.boardText || contextMenu.plainTextId) && (
                 <>
                   {contextMenu.plainTextId && onEditBoardPlainText && (
@@ -5948,7 +6055,7 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
                       </div>
                     </div>
                   )}
-                  {onDeleteBoardPlainShape && (
+                  {onDeleteBoardPlainShape && !contextMenu.primitive && (
                     <>
                       <div className="h-px bg-[#2E3440] my-1" />
                       <button

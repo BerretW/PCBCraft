@@ -390,6 +390,11 @@ export interface EaglePolygon {
   spacing?: number;
   rank?: number;
   vertices: { x: number; y: number }[];
+  routingRules?: {
+    noVias: boolean;
+    minWidthMm?: number;
+    traceStyle?: AutorouterTraceStyle;
+  };
 }
 
 export type AutorouterEffort = 'low' | 'medium' | 'high' | 'ultra';
@@ -847,6 +852,7 @@ export const STANDARD_EAGLE_LAYERS: EagleLayer[] = [
   { number: 95, name: 'Names', color: '#6B7280', fill: 1, visible: true, active: true },
   { number: 96, name: 'Values', color: '#6B7280', fill: 1, visible: true, active: true },
   { number: 97, name: 'Info', color: '#94A3B8', fill: 1, visible: true, active: true },
+  ...Array.from({ length: 5 }, (_, i) => ({ number: 201 + i, name: `limits${i + 1}`, color: '#FBBF24', fill: 4, visible: true, active: true, custom: true })),
 ];
 
 export interface BoardDrawLayerOption {

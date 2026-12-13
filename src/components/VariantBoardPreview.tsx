@@ -78,7 +78,7 @@ export const VariantBoardPreview: React.FC<VariantBoardPreviewProps> = ({
 
   const { board } = project;
 
-  const airwires = useMemo(() => computeAirwires(board, libraries), [board, libraries]);
+  const airwires = useMemo(() => computeAirwires(board, libraries, undefined, project), [board, libraries, project]);
   const drcViolations = useMemo(() => runDrc(project, libraries), [project, libraries]);
 
   const diffPairSignals = useMemo(() => {

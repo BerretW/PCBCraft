@@ -3,6 +3,11 @@ import { resolveDeviceVariant } from './engine/deviceVariants';
 import { createCustomFootprintLibrary } from './engine/customFootprints';
 import { FootprintDialog, type FootprintRequest } from './components/FootprintDialog';
 import { PolygonDialog, type PolygonTarget } from './components/PolygonDialog';
+import { ViaDialog, type ViaTarget } from './components/ViaDialog';
+import { validateVia } from './engine/copperPour';
+import { analyzeBoardInWorker } from './engine/boardAnalysis';
+import { boardPrimitiveLayer, transformBoardPrimitives, type BoardPrimitiveRef } from './engine/boardInteraction';
+import { findViaRoutingRegion, isLimitsLayer, regionalMinWidth } from './engine/routingRegions';
 import { AuthDialog } from './components/AuthDialog';
 import { ShareProjectDialog } from './components/ShareProjectDialog';
 import { STANDARD_EAGLE_LIBRARIES } from './data/standardLibraries';
@@ -277,6 +282,7 @@ export default function App({ initialUser }: { initialUser: AuthUser }) {
   const [addDialogOpen, setAddDialogOpen] = useState(false);
   const [footprintRequest, setFootprintRequest] = useState<FootprintRequest | null>(null);
   const [polygonTarget, setPolygonTarget] = useState<PolygonTarget | null>(null);
+  const [viaTarget, setViaTarget] = useState<ViaTarget | null>(null);
   const [gitModalOpen, setGitModalOpen] = useState(false);
   const [gitModalTab, setGitModalTab] = useState<'settings' | 'push' | 'pull' | 'history'>('push');
   const [camModalOpen, setCamModalOpen] = useState(false);
@@ -331,6 +337,8 @@ export default function App({ initialUser }: { initialUser: AuthUser }) {
     return Array.from(map.values());
   }, [projectEmbeddedLibraries, cloudLibraries, builtInLibraries]);
   const placementLibraries = useMemo(() => mergePlacementLibraries(editorLibraries, allLibraries), [editorLibraries, allLibraries]);
+  const ratsnestController = useRef<AbortController | null>(null);
+  useEffect(() => () => { ratsnestController.current?.abort(); }, [project.board, editorLibraries, user?.uid, mode]);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -413,13 +421,12 @@ export default function App({ initialUser }: { initialUser: AuthUser }) {
     const subscribedId = project.id;
     const unsub = subscribeProjectFiles(uid, subscribedId, (remote) => {
       if (remote.projectId !== subscribedId) return;
-      if (remote.embeddedLibraries.length > 0) {
-        setProjectEmbeddedLibraries(remote.embeddedLibraries);
-      }
-
       // Ignore echoes of our own device's write
       if (remote.updatedByDevice === deviceId && remote.revision <= lastSavedRevisionRef.current) {
         return;
+      }
+      if (remote.embeddedLibraries.length > 0) {
+        setProjectEmbeddedLibraries(remote.embeddedLibraries);
       }
       if (!remote.parsedSchematic && !remote.parsedBoard) return;
 
@@ -586,20 +593,20 @@ export default function App({ initialUser }: { initialUser: AuthUser }) {
       if (past.length === 0) return past;
       const previous = past[past.length - 1];
       setHistoryFuture((fut) => [project, ...fut.slice(0, 29)]);
-      setProject(previous);
+      mutateProject(() => previous, false);
       return past.slice(0, -1);
     });
-  }, [project]);
+  }, [project, mutateProject]);
 
   const handleRedo = useCallback(() => {
     setHistoryFuture((fut) => {
       if (fut.length === 0) return fut;
       const next = fut[0];
       setHistoryPast((past) => [...past.slice(-29), project]);
-      setProject(next);
+      mutateProject(() => next, false);
       return fut.slice(1);
     });
-  }, [project]);
+  }, [project, mutateProject]);
 
   const triggerZoom = useCallback((action: 'in' | 'out' | 'fit') => {
     setZoomCommand((prev) => ({ action, seq: prev.seq + 1 }));
@@ -612,6 +619,10 @@ export default function App({ initialUser }: { initialUser: AuthUser }) {
         setAltPressed(true);
       }
 
+      const isSaveShortcut = (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's';
+      if (!isSaveShortcut && (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement || e.target instanceof HTMLSelectElement ||
+        e.target instanceof HTMLElement && (e.target.isContentEditable || e.target.closest('[role="dialog"]')))) return;
+
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && !e.shiftKey) {
         e.preventDefault();
         handleUndo();
@@ -622,7 +633,7 @@ export default function App({ initialUser }: { initialUser: AuthUser }) {
         handleRedo();
         return;
       }
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+      if (isSaveShortcut) {
         e.preventDefault();
         if (uid) {
           void triggerCloudAndGitSave(project, editorLibraries);
@@ -651,14 +662,6 @@ export default function App({ initialUser }: { initialUser: AuthUser }) {
       if (e.key === 'F6' && (mode === 'schematic' || mode === 'board')) {
         e.preventDefault();
         setGridDialogOpen(true);
-        return;
-      }
-
-      if (
-        e.target instanceof HTMLInputElement ||
-        e.target instanceof HTMLTextAreaElement ||
-        e.target instanceof HTMLSelectElement
-      ) {
         return;
       }
 
@@ -1180,6 +1183,7 @@ export default function App({ initialUser }: { initialUser: AuthUser }) {
   };
 
   const handleDeleteBoardElement = (elementName: string) => {
+    if (!ensureBoardEditable({ kind: 'element', id: elementName })) return;
     if (project.hasSchematic !== false) {
       showToast(
         `Součástku ${elementName} nelze smazat jen na desce — smažte ji ve schématu (${project.name}.sch), aby zůstala zachována F/B konzistence`
@@ -1196,7 +1200,7 @@ export default function App({ initialUser }: { initialUser: AuthUser }) {
             ...sig,
             contactrefs: sig.contactrefs.filter((c) => c.element !== elementName),
           }))
-          .filter((sig) => sig.contactrefs.length > 0 || sig.wires.length > 0 || sig.polygons.length > 0),
+          .filter((sig) => sig.contactrefs.length > 0 || sig.wires.length > 0 || sig.polygons.length > 0 || sig.vias.length > 0),
       },
     }));
     if (selectedPartName === elementName) setSelectedPartName(null);
@@ -2250,6 +2254,7 @@ export default function App({ initialUser }: { initialUser: AuthUser }) {
 
   const handleMoveBoardText = (target: SelectedBoardText, dx: number, dy: number) => {
     if (Math.abs(dx) < 1e-6 && Math.abs(dy) < 1e-6) return;
+    if (!ensureBoardEditable(boardTextPrimitive(target))) return;
     if (target.kind === 'plain') {
       mutateProject((prev) => ({
         ...prev,
@@ -2289,6 +2294,7 @@ export default function App({ initialUser }: { initialUser: AuthUser }) {
   };
 
   const handleRotateBoardText = (target: SelectedBoardText) => {
+    if (!ensureBoardEditable(boardTextPrimitive(target))) return;
     if (target.kind === 'plain') {
       mutateProject((prev) => ({
         ...prev,
@@ -2336,6 +2342,7 @@ export default function App({ initialUser }: { initialUser: AuthUser }) {
   };
 
   const handleDeleteBoardText = (target: SelectedBoardText) => {
+    if (!ensureBoardEditable(boardTextPrimitive(target))) return;
     if (target.kind === 'plain') {
       handleDeleteBoardPlainText(target.textId);
       return;
@@ -2423,6 +2430,21 @@ export default function App({ initialUser }: { initialUser: AuthUser }) {
   };
 
   // Board-specific mutations
+  const canEditBoardPrimitive = (target: BoardPrimitiveRef, board = project.board) => {
+    const layer = boardPrimitiveLayer(board, target);
+    if (layer === undefined || layers.some(l => l.number === layer && l.locked)) return false;
+    if (target.kind === 'element') return !board.elements.find(e => e.name === target.id)?.locked;
+    if (target.kind === 'attribute') return !board.elements.find(e => e.name === target.elementName)?.locked;
+    return true;
+  };
+  const ensureBoardEditable = (target: BoardPrimitiveRef) => {
+    if (canEditBoardPrimitive(target)) return true;
+    showToast('Objekt je zamčený nebo již neexistuje.');
+    return false;
+  };
+  const boardTextPrimitive = (target: SelectedBoardText): BoardPrimitiveRef => target.kind === 'plain'
+    ? { kind: 'text', id: target.textId } : { kind: 'attribute', id: target.attrName, elementName: target.elementName };
+
   const handleMoveElementsAndTracesGroup = (
     elementMoves: { name: string; dx: number; dy: number }[],
     traceMoves: { signal: string; wireId: string; dx: number; dy: number }[],
@@ -2430,8 +2452,32 @@ export default function App({ initialUser }: { initialUser: AuthUser }) {
   ) => {
     mutateProject((prev) => ({
       ...prev,
-      board: moveBoardGroupContinuous(prev.board, editorLibraries, elementMoves, traceMoves, false, [], extraMoves),
+      board: moveBoardGroupContinuous(prev.board, editorLibraries,
+        elementMoves.filter(m => canEditBoardPrimitive({ kind: 'element', id: m.name }, prev.board)),
+        traceMoves.filter(m => canEditBoardPrimitive({ kind: 'trace', id: m.wireId, signal: m.signal }, prev.board)), false, [],
+        extraMoves && {
+          texts: extraMoves.texts?.filter(m => canEditBoardPrimitive(m.target.kind === 'plain' ? { kind: 'text', id: m.target.textId }
+            : { kind: 'attribute', id: m.target.attrName, elementName: m.target.elementName }, prev.board)),
+          signalPolygons: extraMoves.signalPolygons?.filter(m => canEditBoardPrimitive({ kind: 'polygon', id: m.polygonId, signal: m.signal }, prev.board)),
+          plainPolygons: extraMoves.plainPolygons?.filter(m => canEditBoardPrimitive({ kind: 'polygon', id: m.id }, prev.board)),
+          plainWires: extraMoves.plainWires?.filter(m => canEditBoardPrimitive({ kind: 'wire', id: m.id }, prev.board)),
+          plainRects: extraMoves.plainRects?.filter(m => canEditBoardPrimitive({ kind: 'rect', id: m.id }, prev.board)),
+          plainCircles: extraMoves.plainCircles?.filter(m => canEditBoardPrimitive({ kind: 'circle', id: m.id }, prev.board)),
+          vias: extraMoves.vias?.filter(m => canEditBoardPrimitive({ kind: 'via', id: m.viaId, signal: m.signal }, prev.board)),
+          holes: extraMoves.holes?.filter(m => canEditBoardPrimitive({ kind: 'hole', id: m.id }, prev.board)),
+        }),
     }));
+  };
+
+  const handleTransformBoardObjects = (targets: BoardPrimitiveRef[], operation: 'rotate' | 'mirror', origin: { x: number; y: number }) => {
+    const prepare = (board: EagleProject['board'], selected: BoardPrimitiveRef[]) => ({ ...board, elements: board.elements.map(element =>
+      selected.some(target => target.kind === 'attribute' && target.elementName === element.name) && (!element.smashed || !element.attributes?.length)
+        ? { ...element, smashed: true, attributes: getDefaultElementAttributeTemplates(element, editorLibraries) } : element) });
+    const source = prepare(project.board, targets);
+    const transformed = operation === 'mirror' ? transformBoardPrimitives(source, targets, operation, origin) : source;
+    const editable = targets.filter(target => canEditBoardPrimitive(target) && canEditBoardPrimitive(target, transformed));
+    if (editable.length !== targets.length) showToast('Zamčené objekty nebyly změněny.');
+    if (editable.length) mutateProject(previous => ({ ...previous, board: transformBoardPrimitives(prepare(previous.board, editable), editable, operation, origin) }));
   };
 
   const handleUpdateBoardTrace = (
@@ -2439,6 +2485,10 @@ export default function App({ initialUser }: { initialUser: AuthUser }) {
     wireId: string,
     updates: { layer?: number; width?: number; x1?: number; y1?: number; x2?: number; y2?: number }
   ) => {
+    if (!ensureBoardEditable({ kind: 'trace', id: wireId, signal })) return;
+    if (updates.layer !== undefined && layers.some(layer => layer.number === updates.layer && layer.locked)) {
+      showToast('Cílová vrstva je zamčená.'); return;
+    }
     mutateProject((prev) => ({
       ...prev,
       board: {
@@ -2474,12 +2524,12 @@ export default function App({ initialUser }: { initialUser: AuthUser }) {
             ? s
             : {
                 ...s,
-                wires: s.wires.map((w) => ({ ...w, width })),
+                wires: s.wires.map((w) => layers.some(layer => layer.number === w.layer && layer.locked) ? w : { ...w, width }),
               }
         ),
       },
     }));
-    showToast(`Šířka všech tras signálu ${signalName} nastavena na ${width} mm`);
+    showToast(`Šířka odemčených tras signálu ${signalName} nastavena na ${width} mm`);
   };
 
   const handleDeleteTracesGroup = (
@@ -2496,17 +2546,17 @@ export default function App({ initialUser }: { initialUser: AuthUser }) {
       holes?: string[];
     }
   ) => {
-    const delSet = new Set(traces.map((t) => `${t.signal}::${t.wireId}`));
-    const delPolySet = new Set((extraDeletes?.signalPolygons || []).map((p) => `${p.signal}::${p.polygonId}`));
-    const delViaSet = new Set((extraDeletes?.vias || []).map((v) => `${v.signal}::${v.viaId}`));
-    const delTextSet = new Set(extraDeletes?.plainTextIds || []);
-    const delPlainWireSet = new Set(extraDeletes?.plainWires || []);
-    const delPlainRectSet = new Set(extraDeletes?.plainRects || []);
-    const delPlainCircleSet = new Set(extraDeletes?.plainCircles || []);
-    const delPlainPolySet = new Set(extraDeletes?.plainPolygons || []);
-    const delHoleSet = new Set(extraDeletes?.holes || []);
+    const delSet = new Set(traces.filter(t => canEditBoardPrimitive({ kind: 'trace', id: t.wireId, signal: t.signal })).map((t) => `${t.signal}::${t.wireId}`));
+    const delPolySet = new Set((extraDeletes?.signalPolygons || []).filter(p => canEditBoardPrimitive({ kind: 'polygon', id: p.polygonId, signal: p.signal })).map((p) => `${p.signal}::${p.polygonId}`));
+    const delViaSet = new Set((extraDeletes?.vias || []).filter(v => canEditBoardPrimitive({ kind: 'via', id: v.viaId, signal: v.signal })).map((v) => `${v.signal}::${v.viaId}`));
+    const delTextSet = new Set((extraDeletes?.plainTextIds || []).filter(id => canEditBoardPrimitive({ kind: 'text', id })));
+    const delPlainWireSet = new Set((extraDeletes?.plainWires || []).filter(id => canEditBoardPrimitive({ kind: 'wire', id })));
+    const delPlainRectSet = new Set((extraDeletes?.plainRects || []).filter(id => canEditBoardPrimitive({ kind: 'rect', id })));
+    const delPlainCircleSet = new Set((extraDeletes?.plainCircles || []).filter(id => canEditBoardPrimitive({ kind: 'circle', id })));
+    const delPlainPolySet = new Set((extraDeletes?.plainPolygons || []).filter(id => canEditBoardPrimitive({ kind: 'polygon', id })));
+    const delHoleSet = new Set((extraDeletes?.holes || []).filter(id => canEditBoardPrimitive({ kind: 'hole', id })));
     const delElementSet = new Set(
-      project.hasSchematic === false ? extraDeletes?.elementNames || [] : []
+      project.hasSchematic === false ? (extraDeletes?.elementNames || []).filter(id => canEditBoardPrimitive({ kind: 'element', id })) : []
     );
 
     mutateProject((prev) => ({
@@ -2528,11 +2578,11 @@ export default function App({ initialUser }: { initialUser: AuthUser }) {
         plainRects:
           delPlainRectSet.size === 0 || !prev.board.plainRects
             ? prev.board.plainRects
-            : prev.board.plainRects.filter((pr) => !delPlainRectSet.has(pr.id || '')),
+            : prev.board.plainRects.filter((pr, i) => !delPlainRectSet.has(pr.id || `bpr_${i}`)),
         plainCircles:
           delPlainCircleSet.size === 0 || !prev.board.plainCircles
             ? prev.board.plainCircles
-            : prev.board.plainCircles.filter((pc) => !delPlainCircleSet.has(pc.id || '')),
+            : prev.board.plainCircles.filter((pc, i) => !delPlainCircleSet.has(pc.id || `bpc_${i}`)),
         plainPolygons:
           delPlainPolySet.size === 0 || !prev.board.plainPolygons
             ? prev.board.plainPolygons
@@ -2578,27 +2628,13 @@ export default function App({ initialUser }: { initialUser: AuthUser }) {
   };
 
   const handleRotateElement = (name: string) => {
-    mutateProject((prev) => ({
-      ...prev,
-      board: {
-        ...prev.board,
-        elements: prev.board.elements.map((e) =>
-          e.name === name && !e.locked ? { ...e, rot: (e.rot + 90) % 360 } : e
-        ),
-      },
-    }));
+    const element = project.board.elements.find(e => e.name === name);
+    if (element) handleTransformBoardObjects([{ kind: 'element', id: name }], 'rotate', element);
   };
 
   const handleMirrorElement = (name: string) => {
-    mutateProject((prev) => ({
-      ...prev,
-      board: {
-        ...prev.board,
-        elements: prev.board.elements.map((e) =>
-          e.name === name && !e.locked ? { ...e, mirrored: !e.mirrored } : e
-        ),
-      },
-    }));
+    const element = project.board.elements.find(e => e.name === name);
+    if (element) handleTransformBoardObjects([{ kind: 'element', id: name }], 'mirror', element);
   };
 
   const handleAddTraceSegmentsBatch = (
@@ -2629,6 +2665,8 @@ export default function App({ initialUser }: { initialUser: AuthUser }) {
       showToast(`Trasa nevložena: zakázaná zóna ${zone.layer} ${zone.layerName}.`);
       return false;
     }
+    const minRegionWidth = Math.max(...newWires.map(wire => regionalMinWidth(project.board, wire)));
+    if (width + 0.00001 < minRegionWidth) { showToast(`Oblast limits vyžaduje šířku trasy nejméně ${minRegionWidth} mm.`); return false; }
     mutateProject((prev) => {
       const exists = prev.board.signals.some((s) => s.name === signalName);
       const nextSignals = exists
@@ -2672,6 +2710,8 @@ export default function App({ initialUser }: { initialUser: AuthUser }) {
       return false;
     }
     const zone = findViaRestrictZone(collectBoardRestrictZones(project.board, editorLibraries), { x, y, diameter }, signalName);
+    const region = findViaRoutingRegion(project.board, { x, y, diameter });
+    if (region) { showToast(`Prokov nevložen: ${region.zone.layerName} zakazuje via.`); return false; }
     if (zone) {
       showToast(`Prokov nevložen: zakázaná zóna ${zone.layer} ${zone.layerName}.`);
       return false;
@@ -2773,7 +2813,7 @@ export default function App({ initialUser }: { initialUser: AuthUser }) {
               ? {
                   ...s,
                   // Replace existing full-board pour on the same layer for this signal so repeated clicks update parameters cleanly
-                  polygons: [...s.polygons.filter((p) => p.layer !== targetLayer), poly],
+                  polygons: [...s.polygons.filter((p) => !(p.layer === targetLayer && p.id.startsWith(`poly_gnd_${targetLayer}_`))), poly],
                 }
               : s
           )
@@ -2786,6 +2826,7 @@ export default function App({ initialUser }: { initialUser: AuthUser }) {
   };
 
   const handleDeletePolygonPour = (signalName: string, polygonId: string) => {
+    if (!ensureBoardEditable({ kind: 'polygon', id: polygonId, signal: signalName })) return;
     mutateProject((prev) => ({
       ...prev,
       board: {
@@ -2796,6 +2837,23 @@ export default function App({ initialUser }: { initialUser: AuthUser }) {
       },
     }));
     showToast(`Měděná plocha (${signalName}) byla odstraněna`);
+  };
+
+  const handleRunRatsnest = async () => {
+    ratsnestController.current?.abort();
+    const controller = new AbortController();
+    ratsnestController.current = controller;
+    showToast('Ratsnest: počítám měď a spoje na pozadí…');
+    try {
+      const { copper: result, airwires } = await analyzeBoardInWorker(project, editorLibraries, controller.signal);
+      if (controller.signal.aborted) return;
+      if (result.errors.length || result.warnings.length) showToast([...result.errors, ...result.warnings].join(' '));
+      else showToast(`Ratsnest: ${result.pours.reduce((count, pour) => count + pour.islands.length, 0)} měděných oblastí, ${airwires.length} nepropojených spojů.`);
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      console.error('Ratsnest analysis failed:', error);
+      showToast(`Ratsnest selhal: ${error instanceof Error ? error.message : String(error)}`);
+    }
   };
 
   const handleAddBoardPlainWire = (x1: number, y1: number, x2: number, y2: number, layer = 21, width = 0.15) => {
@@ -2876,6 +2934,7 @@ export default function App({ initialUser }: { initialUser: AuthUser }) {
             layer: l,
             width: Math.max(0.05, width),
             isolate: 0,
+            ...(isLimitsLayer(l) ? { routingRules: { noVias: true } } : {}),
             vertices,
           })),
         ],
@@ -2884,6 +2943,7 @@ export default function App({ initialUser }: { initialUser: AuthUser }) {
   };
 
   const handleDeleteBoardPlainShape = (kind: 'wire' | 'rect' | 'circle' | 'polygon', id: string) => {
+    if (!ensureBoardEditable({ kind, id })) return;
     mutateProject((prev) => {
       if (kind === 'wire') {
         return {
@@ -2911,6 +2971,7 @@ export default function App({ initialUser }: { initialUser: AuthUser }) {
   };
 
   const handleRipupTrace = (signalName: string, wireId: string) => {
+    if (!ensureBoardEditable({ kind: 'trace', signal: signalName, id: wireId })) return;
     mutateProject((prev) => ({
       ...prev,
       board: {
@@ -2927,10 +2988,13 @@ export default function App({ initialUser }: { initialUser: AuthUser }) {
       ...prev,
       board: {
         ...prev.board,
-        signals: prev.board.signals.map((s) => (s.name === signalName ? { ...s, wires: [], vias: [] } : s)),
+        signals: prev.board.signals.map((s) => (        s.name === signalName ? { ...s,
+          wires: s.wires.filter(w => layers.some(l => l.number === w.layer && l.locked)),
+          vias: layers.some(l => l.number === 18 && l.locked) ? s.vias : [],
+        } : s)),
       },
     }));
-    showToast(`Signál ${signalName} byl celý rozpojen (RIPUP)`);
+    showToast(`Odemčené spoje signálu ${signalName} byly rozpojeny (RIPUP)`);
   };
 
   const handleRipupAll = () => {
@@ -2938,10 +3002,13 @@ export default function App({ initialUser }: { initialUser: AuthUser }) {
       ...prev,
       board: {
         ...prev.board,
-        signals: prev.board.signals.map((s) => ({ ...s, wires: [], vias: [] })),
+        signals: prev.board.signals.map((s) => ({ ...s,
+          wires: s.wires.filter(w => layers.some(l => l.number === w.layer && l.locked)),
+          vias: layers.some(l => l.number === 18 && l.locked) ? s.vias : [],
+        })),
       },
     }));
-    showToast('Všechny měděné spoje a prokovy odstraněny (RIPUP ;)');
+    showToast('Odemčené měděné spoje a prokovy odstraněny (RIPUP ;)');
   };
 
   const handleStopQuickAutorouter = () => {
@@ -3333,7 +3400,7 @@ export default function App({ initialUser }: { initialUser: AuthUser }) {
     } else if (cmd === 'CLASS' || cmd === 'NETCLASS' || cmd === 'DIFFPAIR') {
       handleOpenNetClasses(arg ? arg.trim().toUpperCase() : highlightedNetName);
     } else if (cmd === 'RATSNEST') {
-      showToast('Ratsnest přepočítán — všechny nejkratší airwires a GND plocha aktualizovány');
+      handleRunRatsnest();
     } else if (cmd === 'LAYER' || cmd === 'DISPLAY') {
       setLayerDialogOpen(true);
     } else if (cmd === 'GRID') {
@@ -4353,6 +4420,9 @@ export default function App({ initialUser }: { initialUser: AuthUser }) {
   };
 
   const handleFlipSignalTracesLayer = (signalName: string) => {
+    if (layers.some(layer => (layer.number === 1 || layer.number === 16) && layer.locked)) {
+      showToast('Nejprve odemkněte vrstvy Top i Bottom.'); return;
+    }
     mutateProject((prev) => ({
       ...prev,
       board: {
@@ -4401,19 +4471,19 @@ export default function App({ initialUser }: { initialUser: AuthUser }) {
     }
     if (mode === 'board') {
       const map: Record<BoardTool, string> = {
-        info: 'INFO (I): Klikněte na pouzdro nebo měděnou trasu pro úpravu · Ctrl+klik na trasu/pad/airwire = izolovat signál (přidat další)',
+        info: 'INFO (I): Výběr pouzdra, trasy, textu, prokovu, otvoru nebo obrysu tvaru/polygonu · Polygon a prokov otevřou vlastnosti',
         pan: 'RUČIČKA / PAN (Q): Táhněte levým tlačítkem (nebo touchpadem) pro plynulý posun pohledu desky',
         zoom: 'LUPA / ZOOM WINDOW (Z): Tažením označte obdélník, který se přiblíží na celé okno · Levý klik = přiblížit · Pravý klik / Alt+klik = oddálit · F2 = celá deska',
-        show: 'SHOW (S): Klikněte na pad nebo trasu pro zvýraznění · Ctrl+klik přidá signál do izolovaného režimu (Esc = zobrazit vše)',
-        group: 'GROUP (G): AutoCAD výběr — zleva doprava (modré) vybere jen celé součástky a trasy, zprava doleva (zelené) i částečně dotčené',
+        show: 'SHOW (S): Výběr objektu a zvýraznění signálu padu, trasy, prokovu nebo polygonu · Esc = zobrazit vše',
+        group: 'GROUP (G): Výběr součástek, tras, textů, polygonů, tvarů, prokovů i otvorů — zleva doprava celé objekty, zprava doleva i dotčené',
         add: 'ADD (A) [Deska bez schématu]: Klikněte na desku pro vložení vybraného pouzdra · Pravý klik = otočit 90° · Esc = konec',
         signal: 'SIGNAL (Airwire) [Deska bez schématu]: Klikněte na první pad a poté na druhý pad pro propojení elektrickým signálem (vytvoří Airwire pro AutoRouter/ROUTE)',
-        move: 'MOVE (M): Přesouvejte pouzdra, trasy i popisky za jejich anchor bod (+) · Pravý klik při tažení = otočit 90° · Ctrl+klik na signál = izolovat',
-        mirror: 'MIRROR (F): Přesune součástku na opačnou stranu DPS (Top ↔ Bottom)',
-        rotate: 'ROTATE (R): Klikněte na anchor bod (+) součástky, textu nebo odděleného popisku pro otočení o 90°',
+        move: 'MOVE (M): Polygon za vrchol = posun vrcholu, za hranu = posun hrany, Ctrl = celý polygon · Přesun také pro pouzdra, trasy, texty, prokovy, otvory a tvary · Esc = zrušit',
+        mirror: 'MIRROR (F): Zrcadlí objekt nebo vybranou skupinu a přepne odpovídající horní/spodní vrstvy',
+        rotate: 'ROTATE (R): Otočí objekt o 90°; u vybrané skupiny je středem bod kliknutí',
         lock: 'LOCK (L): Klikněte na součástku pro zamknutí/odemknutí pozice proti nechtěnému posunu',
         route: 'ROUTE (U): Klikněte na pad nebo airwire · Pravý klik mění Wire Bend (0–4) · Mezerník = vložit Via a přepnout vrstvu (1–16) · Esc = konec',
-        ripup: 'RIPUP (K): Klikněte na segment trasy pro odstranění · Pravý klik na trasu → Ripup celý signál nebo izolovat',
+        ripup: 'RIPUP (K): Klikněte na trasu nebo prokov pro odstranění · Hromadné rozpojení zachovává zamčené vrstvy',
         via: 'VIA (V): Klikněte pro vložení prokovu skrz vrstvy 1–16',
         polygon: 'POLYGON (P): Naklikejte rohy měděné plochy (GND Plane na vrstvě 1–16) nebo zakázané zóny Restrict/Keepout · Dvojklik uzavře plochu',
         wire: 'LINE / WIRE (W): Kreslení čar v aktivní vrstvě (20 Dimension, 41/42/43 Restrict, 39/40 Keepout, 46 Milling, 21 tPlace) · Pravý klik mění Wire Bend',
@@ -4427,8 +4497,8 @@ export default function App({ initialUser }: { initialUser: AuthUser }) {
         smash: 'SMASH (X): Klikněte na součástku pro oddělení >NAME a >VALUE — získají vlastní anchor bod (+) pro samostatný posun a otočení',
         delete:
           project.hasSchematic === false
-            ? 'DELETE (D): Klikněte na součástku, trasu, text, čáru (Dimension) nebo zónu Keepout/Restrict pro odstranění'
-            : 'DELETE (D): Klikněte na trasu, text, čáru (Dimension) nebo zónu Keepout/Restrict pro odstranění (součástky se mažou ve schématu)',
+            ? 'DELETE (D): Klikněte na hranu polygonu/tvaru, prokov, otvor, součástku, trasu nebo text'
+            : 'DELETE (D): Klikněte na hranu polygonu/tvaru, prokov, otvor, trasu nebo text (součástky se mažou ve schématu)',
       };
       return map[boardTool];
     }
@@ -4465,7 +4535,7 @@ export default function App({ initialUser }: { initialUser: AuthUser }) {
           setErcViolations(res);
           showToast(`ERC kontrola dokončena (${res.length} nálezů)`);
         }}
-        onRunRatsnest={() => showToast('Ratsnest přepočítán — nejkratší airwires aktualizovány')}
+        onRunRatsnest={handleRunRatsnest}
         onRunAutorouter={() => {
           setMode('board');
           setAutorouterModalOpen(true);
@@ -4778,6 +4848,8 @@ export default function App({ initialUser }: { initialUser: AuthUser }) {
         {mode === 'board' && (
           <>
             <BoardCanvas
+              onTransformBoardObjects={handleTransformBoardObjects}
+              onNotify={showToast}
               project={project}
               libraries={editorLibraries}
               layers={layers}
@@ -4807,6 +4879,11 @@ export default function App({ initialUser }: { initialUser: AuthUser }) {
                 if (name) setSelectedBoardTrace(null);
               }}
               onOpenFootprint={handleOpenFootprint}
+              onOpenViaProperties={(signal, viaId) => {
+                const via = project.board.signals.find(candidate => candidate.name === signal)?.vias.find(via => via.id === viaId);
+                if (via) setViaTarget({ signal, via });
+                else showToast('Prokov již není v projektu dostupný.');
+              }}
               onOpenPolygonProperties={(polygonId, signal) => {
                 const polygon = signal === undefined ? project.board.plainPolygons?.find((polygon) => polygon.id === polygonId)
                   : project.board.signals.find((candidate) => candidate.name === signal)?.polygons.find((polygon) => polygon.id === polygonId);
@@ -4901,7 +4978,7 @@ export default function App({ initialUser }: { initialUser: AuthUser }) {
               onConnectBoardPads={handleConnectBoardPads}
               onOpenLayerDialog={() => setLayerDialogOpen(true)}
               onOpenDrcDialog={() => setDrcDialogOpen(true)}
-              onRunRatsnest={() => showToast('Ratsnest přepočítán — nejkratší airwires aktualizovány')}
+              onRunRatsnest={handleRunRatsnest}
               onRunAutorouter={handleRunAutorouter}
               onOpenAutorouterModal={() => setAutorouterModalOpen(true)}
               onOpenNetClasses={handleOpenNetClasses}
@@ -4996,6 +5073,24 @@ export default function App({ initialUser }: { initialUser: AuthUser }) {
       )}
 
       {/* Dialogs */}
+      {viaTarget && <ViaDialog target={viaTarget} board={project.board} onClose={() => setViaTarget(null)} onDelete={() => {
+        handleDeleteTracesGroup([], { vias: [{ signal: viaTarget.signal, viaId: viaTarget.via.id }] });
+        setViaTarget(null);
+      }} onApply={(via, signalName) => {
+        const error = validateVia(via, project.board);
+        const zone = findViaRestrictZone(collectBoardRestrictZones(project.board, editorLibraries), via, signalName);
+        const region = findViaRoutingRegion(project.board, via);
+        if (error || zone || region) { showToast(error || (region ? `${region.zone.layerName} zakazuje via.` : `Prokov zasahuje do ${zone!.layer} ${zone!.layerName}.`)); return; }
+        mutateProject(previous => {
+          const signals = previous.board.signals.map(signal => ({ ...signal, vias: signal.name === viaTarget.signal ? signal.vias.filter(candidate => candidate.id !== viaTarget.via.id) : signal.vias }));
+          const destination = signals.find(signal => signal.name === signalName);
+          if (destination) destination.vias = [...destination.vias, via];
+          else signals.push({ name: signalName, contactrefs: [], wires: [], polygons: [], vias: [via] });
+          return { ...previous, board: { ...previous.board, signals } };
+        });
+        setViaTarget(null);
+        showToast('Prokov upraven. Ratsnest aktualizován; zkontrolujte DRC.');
+      }} />}
       {polygonTarget && <PolygonDialog
         target={polygonTarget}
         layers={layers}

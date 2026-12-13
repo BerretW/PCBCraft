@@ -13,8 +13,9 @@ interface AddPartDialogProps {
   onManageLibraries: () => void;
 }
 
+const libraryKey = (library: EagleLibrary) => library.name.replace(/\.lbr$/i, '').toLowerCase();
 const entryKey = (library: EagleLibrary, deviceset: EagleDeviceSet, deviceName: string) =>
-  JSON.stringify([library.id, deviceset.name, deviceName]);
+  JSON.stringify([libraryKey(library), deviceset.name, deviceName]);
 
 export const AddPartDialog: React.FC<AddPartDialogProps> = ({
   open,
@@ -150,12 +151,13 @@ export const AddPartDialog: React.FC<AddPartDialogProps> = ({
               </div>
             ) : (
               grouped.map(({ library, devices }) => {
-                const isOpen = expandedLibs[library.id] ?? Boolean(query.trim());
+                const key = libraryKey(library);
+                const isOpen = expandedLibs[key] ?? Boolean(query.trim());
                 return (
-                  <div key={library.id}>
+                  <div key={key}>
                     <button
                       aria-expanded={isOpen}
-                      onClick={() => setExpandedLibs((prev) => ({ ...prev, [library.id]: !isOpen }))}
+                      onClick={() => setExpandedLibs((prev) => ({ ...prev, [key]: !isOpen }))}
                       className="w-full flex items-center gap-1.5 px-2 py-1.5 rounded text-left font-semibold text-[#E6E9EF] hover:bg-[#262C36]"
                     >
                       {isOpen ? (
@@ -171,7 +173,7 @@ export const AddPartDialog: React.FC<AddPartDialogProps> = ({
                     {isOpen && (
                       <div className="pl-5 mt-0.5 space-y-0.5">
                         {devices.map(({ deviceset: ds, variants }) => {
-                          const familyKey = JSON.stringify([library.id, ds.name]);
+                          const familyKey = JSON.stringify([key, ds.name]);
                           const multiple = getDeviceVariants(ds).length > 1;
                           const expanded = expandedDevices[familyKey] ?? Boolean(query.trim());
                           const choose = (deviceName: string) => {

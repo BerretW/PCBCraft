@@ -7,7 +7,8 @@ import type {
   EagleWire,
   WireBendStyle,
 } from '../types/eagle';
-import { computeBendPoints, computeEagleArcPoints, findPackage, transformPoint } from './eagleCadOps';
+import { collectBoardRestrictZones, findTraceRestrictZone, computeBendPoints, computeEagleArcPoints, findPackage, transformPoint } from './eagleCadOps';
+import { regionalMinWidth } from './routingRegions';
 import { getClassPairClearanceMm, resolveSignalRules } from './netRules';
 
 export interface CurvedSegmentSpec {
@@ -641,9 +642,11 @@ export function applyHandDrawnStyleToBoard(
   libraries: EagleLibrary[],
   config: Partial<EagleRouteConfig>,
   style: AutorouterTraceStyle,
-  curvatureInput?: number
+  curvatureInput?: number,
+  selectWire: (wire: EagleWire) => boolean = () => true
 ): { board: EagleBoard; totalLengthMm: number; curvedSegmentsCount: number } {
   const board = project.board;
+  const restrictZones = collectBoardRestrictZones(board, libraries);
   const curvature = Math.max(0.2, Math.min(1.0, curvatureInput ?? config.handDrawnCurvature ?? 0.78));
   const baseClearance = Math.max(0.12, config.clearanceMm ?? board.drc?.minClearanceMm ?? 0.2);
 
@@ -788,6 +791,8 @@ export function applyHandDrawnStyleToBoard(
       const ay = pts[k].y;
       const bx = pts[k + 1].x;
       const by = pts[k + 1].y;
+      const probe = { id: '', x1: ax, y1: ay, x2: bx, y2: by, width, layer };
+      if (findTraceRestrictZone(restrictZones, probe, sigName) || regionalMinWidth(board, probe) > width + 0.00001) return false;
 
       // Stay inside board edge envelope (allow if endpoints were already near edge)
       if (
@@ -896,7 +901,8 @@ export function applyHandDrawnStyleToBoard(
         sigRules.targetLengthMm
     );
     const pinned = pinnedBySignal.get(sig.name) || new Set<string>();
-    const { chains, untouched } = extractTraceChains(sig.wires, pinned);
+    const { chains, untouched } = extractTraceChains(sig.wires.filter(selectWire), pinned);
+    untouched.push(...sig.wires.filter(wire => !selectWire(wire)));
 
     if (chains.length === 0) return sig;
 

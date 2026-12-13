@@ -96,7 +96,7 @@ export const LayerDialog: React.FC<LayerDialogProps> = ({
   const [moveToLayer, setMoveToLayer] = useState<number>(22);
   const [confirmClearLayer, setConfirmClearLayer] = useState<number | null>(null);
 
-  const layerCounts = useMemo(() => computeBoardLayerCounts(board, libraries), [board, libraries]);
+  const layerCounts = useMemo(() => open ? computeBoardLayerCounts(board, libraries) : new Map<number, number>(), [open, board, libraries]);
 
   const filteredLayers = useMemo(() => {
     const q = search.trim().toLowerCase();

@@ -15,6 +15,8 @@ import type {
 } from '../types/eagle';
 import { runSmartAutorouterSync } from './smartAutorouter';
 import { resolveDeviceVariant } from './deviceVariants';
+import { COPPER_SCALE, clipCopper, copperIslands, collectCopperContacts, computeCopperPours, intersectCopper, offsetCopper, type CopperPour } from './copperPour';
+import { findViaRoutingRegion, regionalMinWidth } from './routingRegions';
 import {
   computeClassCalculatedImpedanceOhm,
   computeCpwgWidthMm,
@@ -108,6 +110,30 @@ function sortLibrariesByPriority(libraries: EagleLibrary[]): EagleLibrary[] {
   return [...custom, ...builtIn];
 }
 
+const libraryIndexes = new WeakMap<EagleLibrary[], {
+  ordered: EagleLibrary[];
+  named: Map<string, EagleLibrary[]>;
+  packages: Map<string, EaglePackage | undefined>;
+}>();
+
+function getLibraryIndex(libraries: EagleLibrary[]) {
+  let index = libraryIndexes.get(libraries);
+  if (!index) {
+    const ordered = sortLibrariesByPriority(libraries);
+    const named = new Map<string, EagleLibrary[]>();
+    for (const library of ordered) {
+      const key = library.name.replace(/\.lbr$/i, '').toLowerCase();
+      const matches = named.get(key);
+      if (matches) matches.push(library);
+      else named.set(key, [library]);
+    }
+    // Library edits replace the array; weak keys release catalogs after project/account changes.
+    index = { ordered, named, packages: new Map() };
+    libraryIndexes.set(libraries, index);
+  }
+  return index;
+}
+
 function getCaseInsensitiveEntry<T>(record: Record<string, T>, key: string): T | undefined {
   if (!key) return undefined;
   if (record[key]) return record[key];
@@ -120,8 +146,7 @@ function getCaseInsensitiveEntry<T>(record: Record<string, T>, key: string): T |
 
 export function findLibrary(libraries: EagleLibrary[], libName: string): EagleLibrary | undefined {
   const clean = libName.replace(/\.lbr$/i, '').toLowerCase();
-  const ordered = sortLibrariesByPriority(libraries);
-  return ordered.find((l) => l.name.replace(/\.lbr$/i, '').toLowerCase() === clean);
+  return getLibraryIndex(libraries).named.get(clean)?.[0];
 }
 
 export function findDeviceSet(
@@ -132,26 +157,24 @@ export function findDeviceSet(
   deviceName?: string
 ): { library: EagleLibrary; deviceset: EagleDeviceSet; symbol?: EagleSymbol; pkg?: EaglePackage } | null {
   const clean = libName.replace(/\.lbr$/i, '').toLowerCase();
-  const ordered = sortLibrariesByPriority(libraries);
+  const index = getLibraryIndex(libraries);
 
   // 1. Prefer a library whose name matches libName AND actually contains devicesetName
   let matchedLib: EagleLibrary | undefined;
   let matchedDs: EagleDeviceSet | undefined;
 
-  for (const lib of ordered) {
-    if (lib.name.replace(/\.lbr$/i, '').toLowerCase() === clean) {
-      const ds = getCaseInsensitiveEntry(lib.devicesets, devicesetName);
-      if (ds) {
-        matchedLib = lib;
-        matchedDs = ds;
-        break;
-      }
+  for (const lib of index.named.get(clean) || []) {
+    const ds = getCaseInsensitiveEntry(lib.devicesets, devicesetName);
+    if (ds) {
+    matchedLib = lib;
+    matchedDs = ds;
+    break;
     }
   }
 
   // 2. Fallback: scan all libraries (custom/embedded before built-in) for devicesetName
   if (!matchedLib || !matchedDs) {
-    for (const lib of ordered) {
+    for (const lib of index.ordered) {
       const ds = getCaseInsensitiveEntry(lib.devicesets, devicesetName);
       if (ds) {
         matchedLib = lib;
@@ -201,21 +224,22 @@ export function mergePlacementLibraries(libraries: EagleLibrary[], activeLibrari
 
 export function findPackage(libraries: EagleLibrary[], libName: string, pkgName: string): EaglePackage | undefined {
   const clean = libName.replace(/\.lbr$/i, '').toLowerCase();
-  const ordered = sortLibrariesByPriority(libraries);
+  const index = getLibraryIndex(libraries);
+  const key = JSON.stringify([clean, pkgName]);
+  if (index.packages.has(key)) return index.packages.get(key);
 
   // 1. Prefer a library matching libName that actually contains pkgName
-  for (const lib of ordered) {
-    if (lib.name.replace(/\.lbr$/i, '').toLowerCase() === clean) {
-      const pkg = getCaseInsensitiveEntry(lib.packages, pkgName);
-      if (pkg) return pkg;
-    }
+  for (const lib of index.named.get(clean) || []) {
+    const pkg = getCaseInsensitiveEntry(lib.packages, pkgName);
+    if (pkg) { index.packages.set(key, pkg); return pkg; }
   }
 
   // 2. Fallback: any library containing pkgName
-  for (const lib of ordered) {
+  for (const lib of index.ordered) {
     const pkg = getCaseInsensitiveEntry(lib.packages, pkgName);
-    if (pkg) return pkg;
+    if (pkg) { index.packages.set(key, pkg); return pkg; }
   }
+  index.packages.set(key, undefined);
   return undefined;
 }
 
@@ -334,6 +358,11 @@ export function syncSchematicToBoard(project: EagleProject, libraries: EagleLibr
       polygons: prev?.polygons || [],
     };
   });
+  for (const signal of project.board.signals) {
+    if (!nextSignals.some(candidate => candidate.name === signal.name) && (signal.polygons.length || !signal.contactrefs.length && (signal.vias.length || signal.wires.length))) {
+      nextSignals.push({ ...signal, contactrefs: signal.contactrefs.filter(ref => nextElements.some(element => element.name === ref.element)) });
+    }
+  }
 
   return {
     ...project,
@@ -350,97 +379,41 @@ export function syncSchematicToBoard(project: EagleProject, libraries: EagleLibr
  * Pads already joined by copper traces & vias on the same signal are grouped into one copper island;
  * airwires are drawn only between disconnected islands.
  */
-export function computeAirwires(board: EagleBoard, libraries: EagleLibrary[]): EagleAirwire[] {
+export function computeAirwires(board: EagleBoard, libraries: EagleLibrary[], pours?: CopperPour[], project?: EagleProject): EagleAirwire[] {
   const airwires: EagleAirwire[] = [];
-  const EPS = 0.45; // copper touch tolerance in mm
-
+  const contacts = collectCopperContacts(board, libraries);
+  const copperPours = pours ?? computeCopperPours(board, libraries, project).pours;
   for (const sig of board.signals) {
-    const padNodes: { x: number; y: number }[] = [];
-    for (const ref of sig.contactrefs) {
-      const el = board.elements.find((e) => e.name === ref.element);
-      if (!el) continue;
-      const pt = getElementPadWorldCoords(el, ref.pad, libraries);
-      if (pt) padNodes.push(pt);
-    }
-    if (padNodes.length < 2) continue;
-
-    // Collect all graph vertices: pads + wire endpoints + vias
-    const vertices: { x: number; y: number }[] = [...padNodes];
-    const adj: number[][] = padNodes.map(() => []);
-
-    const addVertex = (x: number, y: number): number => {
-      for (let i = 0; i < vertices.length; i++) {
-        if (Math.hypot(vertices[i].x - x, vertices[i].y - y) <= EPS) {
-          return i;
-        }
+    const pads = contacts.filter(contact => contact.signal === sig.name && contact.padKey);
+    if (pads.length < 2) continue;
+    const nodes = [...pads, ...contacts.filter(contact => contact.signal === sig.name && !contact.padKey)];
+    for (const pour of copperPours.filter(pour => pour.signal === sig.name)) {
+      for (const island of pour.islands) {
+        nodes.push({ signal: sig.name, paths: island, layers: [pour.layer], x: island[0][0].X / 100000, y: island[0][0].Y / 100000 });
       }
-      vertices.push({ x, y });
-      adj.push([]);
-      return vertices.length - 1;
+    }
+    const parent = nodes.map((_, index) => index);
+    const root = (index: number): number => {
+      while (parent[index] !== index) { parent[index] = parent[parent[index]]; index = parent[index]; }
+      return index;
     };
-
-    const copperWireVerts: Array<{ w: EagleWire; a: number; b: number }> = [];
-    for (const w of sig.wires) {
-      // Layer 19 (Unrouted) airwire stubs from EAGLE XML are NOT routed copper traces
-      if (w.layer === 19) continue;
-      const a = addVertex(w.x1, w.y1);
-      const b = addVertex(w.x2, w.y2);
-      if (a !== b) {
-        adj[a].push(b);
-        adj[b].push(a);
-      }
-      copperWireVerts.push({ w, a, b });
-    }
-    for (const v of sig.vias) {
-      addVertex(v.x, v.y);
-    }
-
-    // T-junction & mid-segment copper connectivity: any pad, via, or trace endpoint
-    // touching the interior of a same-signal copper segment is electrically connected
-    for (let vi = 0; vi < vertices.length; vi++) {
-      const vx = vertices[vi].x;
-      const vy = vertices[vi].y;
-      for (let wi = 0; wi < copperWireVerts.length; wi++) {
-        const { w, a, b } = copperWireVerts[wi];
-        if (vi === a || vi === b) continue;
-        const dx = w.x2 - w.x1;
-        const dy = w.y2 - w.y1;
-        const lenSq = dx * dx + dy * dy;
-        if (lenSq < 1e-8) continue;
-        const t = Math.max(0, Math.min(1, ((vx - w.x1) * dx + (vy - w.y1) * dy) / lenSq));
-        const px = w.x1 + t * dx;
-        const py = w.y1 + t * dy;
-        if (Math.hypot(vx - px, vy - py) <= EPS) {
-          adj[vi].push(a);
-          adj[a].push(vi);
-        }
+    const bounds = nodes.map(node => {
+      const points = node.paths.flat();
+      return { minX: Math.min(...points.map(p => p.X)), maxX: Math.max(...points.map(p => p.X)), minY: Math.min(...points.map(p => p.Y)), maxY: Math.max(...points.map(p => p.Y)) };
+    });
+    for (let i = 0; i < nodes.length; i++) {
+      for (let j = i + 1; j < nodes.length; j++) {
+        if (root(i) === root(j) || !nodes[i].layers.some(layer => nodes[j].layers.includes(layer))) continue;
+        const a = bounds[i], b = bounds[j];
+        if (a.maxX + 50 < b.minX || b.maxX + 50 < a.minX || a.maxY + 50 < b.minY || b.maxY + 50 < a.minY) continue;
+        if (intersectCopper(offsetCopper(nodes[i].paths, 0.0005), nodes[j].paths).length) parent[root(j)] = root(i);
       }
     }
-
-    // Find connected components (copper islands)
-    const comp = new Array<number>(vertices.length).fill(-1);
-    let compCount = 0;
-    for (let i = 0; i < vertices.length; i++) {
-      if (comp[i] !== -1) continue;
-      const queue = [i];
-      comp[i] = compCount;
-      while (queue.length > 0) {
-        const cur = queue.shift()!;
-        for (const nxt of adj[cur]) {
-          if (comp[nxt] === -1) {
-            comp[nxt] = compCount;
-            queue.push(nxt);
-          }
-        }
-      }
-      compCount += 1;
-    }
-
-    // Filter only components that contain at least one pad
-    const padComps = Array.from(new Set(padNodes.map((_, idx) => comp[idx])));
+    const comp = nodes.map((_, index) => root(index));
+    const padComps = [...new Set(pads.map((_, index) => comp[index]))];
     if (padComps.length <= 1) continue;
-
-    // Prim's MST between disconnected copper islands
+    const anchors = nodes.flatMap((node, index) => [node, ...(node.end ? [node.end] : [])]
+      .map(point => ({ x: point.x, y: point.y, component: comp[index] })));
     const visited = new Set<number>([padComps[0]]);
     while (visited.size < padComps.length) {
       let bestDist = Infinity;
@@ -448,16 +421,16 @@ export function computeAirwires(board: EagleBoard, libraries: EagleLibrary[]): E
       let bestB: { x: number; y: number } | null = null;
       let bestComp = -1;
 
-      for (let i = 0; i < vertices.length; i++) {
-        if (!visited.has(comp[i])) continue;
-        for (let j = 0; j < vertices.length; j++) {
-          if (visited.has(comp[j]) || !padComps.includes(comp[j])) continue;
-          const d = Math.hypot(vertices[i].x - vertices[j].x, vertices[i].y - vertices[j].y);
+      for (const from of anchors) {
+        if (!visited.has(from.component)) continue;
+        for (const to of anchors) {
+          if (visited.has(to.component) || !padComps.includes(to.component)) continue;
+          const d = Math.hypot(from.x - to.x, from.y - to.y);
           if (d < bestDist) {
             bestDist = d;
-            bestA = vertices[i];
-            bestB = vertices[j];
-            bestComp = comp[j];
+            bestA = from;
+            bestB = to;
+            bestComp = to.component;
           }
         }
       }
@@ -566,7 +539,21 @@ export function runErc(project: EagleProject, libraries: EagleLibrary[]): RuleVi
 export function runDrc(project: EagleProject, libraries: EagleLibrary[]): RuleViolation[] {
   const violations: RuleViolation[] = [];
   const { board } = project;
-  const airwires = computeAirwires(board, libraries);
+  const copper = computeCopperPours(board, libraries, project);
+  const airwires = computeAirwires(board, libraries, copper.pours);
+  for (const [index, message] of [...copper.errors, ...copper.warnings].entries()) {
+    violations.push({ id: `drc_pour_${index}`, code: 'DRC-POUR', severity: index < copper.errors.length ? 'error' : 'warning', message });
+  }
+  for (const signal of board.signals) {
+    for (const via of signal.vias) {
+      const region = findViaRoutingRegion(board, via);
+      if (region) violations.push({ id: `drc_limits_via_${via.id}`, code: 'DRC-LIMITS', severity: 'error', message: `${region.zone.layerName} zakazuje prokovy.`, x: via.x, y: via.y, targetName: signal.name });
+    }
+    for (const wire of signal.wires.filter(wire => wire.layer >= 1 && wire.layer <= 16)) {
+      const width = regionalMinWidth(board, wire);
+      if (wire.width + 0.00001 < width) violations.push({ id: `drc_limits_width_${wire.id}`, code: 'DRC-LIMITS', severity: 'error', message: `Oblast limits vyžaduje šířku nejméně ${width} mm.`, x: (wire.x1 + wire.x2) / 2, y: (wire.y1 + wire.y2) / 2, targetName: signal.name });
+    }
+  }
 
   for (let i = 0; i < airwires.length; i++) {
     const aw = airwires[i];
@@ -2262,50 +2249,23 @@ export function generateGerberLayer(project: EagleProject, libraries: EagleLibra
 
   // Copper layers 1..16 (Top, Inner Route2..Route15, Bottom)
   if (layerNum >= 1 && layerNum <= 16) {
-    // Copper polygons (regions G36*..G37*)
-    for (const sig of board.signals) {
-      for (const poly of sig.polygons) {
-        if (poly.layer !== layerNum || poly.vertices.length < 3) continue;
-        body.push('G36*');
-        body.push(`X${toGerberCoord(poly.vertices[0].x)}Y${toGerberCoord(poly.vertices[0].y)}D02*`);
-        for (let i = 1; i < poly.vertices.length; i++) {
-          body.push(`X${toGerberCoord(poly.vertices[i].x)}Y${toGerberCoord(poly.vertices[i].y)}D01*`);
+    const result = computeCopperPours(board, libraries, project);
+    if (result.errors.length) throw new Error(result.errors.join(' '));
+    const paths = [
+      ...result.pours.filter(pour => pour.layer === layerNum).flatMap(pour => pour.islands.flat()),
+      ...collectCopperContacts(board, libraries).filter(contact => contact.layers.includes(layerNum) && (contact.padKey || contact.signal)).flatMap(contact => contact.paths),
+    ];
+    selectAperture(getCircleAperture(0.05));
+    for (const island of copperIslands(clipCopper(paths))) {
+      for (const [index, ring] of island.entries()) {
+        body.push(index === 0 ? '%LPD*%' : '%LPC*%', 'G36*');
+        for (const [vertex, point] of [...ring, ring[0]].entries()) {
+          body.push(`X${toGerberCoord(point.X / COPPER_SCALE)}Y${toGerberCoord(point.Y / COPPER_SCALE)}D${vertex === 0 ? '02' : '01'}*`);
         }
-        body.push(`X${toGerberCoord(poly.vertices[0].x)}Y${toGerberCoord(poly.vertices[0].y)}D01*`);
         body.push('G37*');
       }
     }
-
-    // Routed traces on this layer
-    for (const sig of board.signals) {
-      for (const w of sig.wires) {
-        if (w.layer === layerNum) drawWireWithArc(w, 0.254);
-      }
-    }
-
-    // Through-hole vias appear on every copper layer 1..16
-    for (const sig of board.signals) {
-      for (const v of sig.vias) {
-        selectAperture(getCircleAperture(v.diameter || 0.7));
-        body.push(`X${toGerberCoord(v.x)}Y${toGerberCoord(v.y)}D03*`);
-      }
-    }
-
-    // Pads: SMD pads on outer layers 1/16, THT pads on all copper layers 1..16
-    for (const el of board.elements) {
-      const pkg = findPackage(libraries, el.library, el.packageName);
-      if (!pkg) continue;
-      if (layerNum === 1 || layerNum === 16) {
-        for (const smd of pkg.smds) {
-          const effLayer = el.mirrored ? (smd.layer === 1 ? 16 : 1) : smd.layer;
-          if (effLayer !== layerNum) continue;
-          flashSmd(el, smd, 0);
-        }
-      }
-      for (const pad of pkg.pads) {
-        flashPad(el, pad, 0);
-      }
-    }
+    body.push('%LPD*%');
   }
 
   // Solder Mask (29 tStop / 30 bStop) — +0.08 mm expansion over exposed pads
@@ -3179,11 +3139,11 @@ export interface SchematicExtraGroupMoves {
 
 export interface BoardExtraGroupMoves {
   texts?: { target: SelectedBoardText; dx: number; dy: number }[];
-  signalPolygons?: { signal: string; polygonId: string; dx: number; dy: number }[];
+  signalPolygons?: { signal: string; polygonId: string; dx: number; dy: number; vertexIndices?: number[] }[];
   plainWires?: { id: string; dx: number; dy: number }[];
   plainRects?: { id: string; dx: number; dy: number }[];
   plainCircles?: { id: string; dx: number; dy: number }[];
-  plainPolygons?: { id: string; dx: number; dy: number }[];
+  plainPolygons?: { id: string; dx: number; dy: number; vertexIndices?: number[] }[];
   vias?: { signal: string; viaId: string; dx: number; dy: number }[];
   holes?: { id: string; dx: number; dy: number }[];
 }
@@ -3435,7 +3395,7 @@ export function moveBoardGroupContinuous(
   }
 
   const sigPolyMoveMap = new Map(
-    (extraMoves?.signalPolygons || []).map((m) => [`${m.signal}::${m.polygonId}`, { dx: m.dx, dy: m.dy }])
+    (extraMoves?.signalPolygons || []).map((m) => [`${m.signal}::${m.polygonId}`, m])
   );
   const viaMoveMap = new Map(
     (extraMoves?.vias || []).map((m) => [`${m.signal}::${m.viaId}`, { dx: m.dx, dy: m.dy }])
@@ -3450,7 +3410,7 @@ export function moveBoardGroupContinuous(
     (extraMoves?.plainCircles || []).map((m) => [m.id, { dx: m.dx, dy: m.dy }])
   );
   const plainPolyMoveMap = new Map(
-    (extraMoves?.plainPolygons || []).map((m) => [m.id, { dx: m.dx, dy: m.dy }])
+    (extraMoves?.plainPolygons || []).map((m) => [m.id, m])
   );
   const holeMoveMap = new Map(
     (extraMoves?.holes || []).map((m) => [m.id, { dx: m.dx, dy: m.dy }])
@@ -3507,8 +3467,8 @@ export function moveBoardGroupContinuous(
   const nextPlainRects =
     plainRectMoveMap.size === 0 || !board.plainRects
       ? board.plainRects
-      : board.plainRects.map((pr) => {
-          const mv = pr.id ? plainRectMoveMap.get(pr.id) : undefined;
+      : board.plainRects.map((pr, index) => {
+          const mv = plainRectMoveMap.get(pr.id || `bpr_${index}`);
           return mv
             ? { ...pr, x1: pr.x1 + mv.dx, y1: pr.y1 + mv.dy, x2: pr.x2 + mv.dx, y2: pr.y2 + mv.dy }
             : pr;
@@ -3517,8 +3477,8 @@ export function moveBoardGroupContinuous(
   const nextPlainCircles =
     plainCircleMoveMap.size === 0 || !board.plainCircles
       ? board.plainCircles
-      : board.plainCircles.map((pc) => {
-          const mv = pc.id ? plainCircleMoveMap.get(pc.id) : undefined;
+      : board.plainCircles.map((pc, index) => {
+          const mv = plainCircleMoveMap.get(pc.id || `bpc_${index}`);
           return mv ? { ...pc, x: pc.x + mv.dx, y: pc.y + mv.dy } : pc;
         });
 
@@ -3528,7 +3488,7 @@ export function moveBoardGroupContinuous(
       : board.plainPolygons.map((pp) => {
           const mv = plainPolyMoveMap.get(pp.id);
           return mv
-            ? { ...pp, vertices: pp.vertices.map((v) => ({ x: v.x + mv.dx, y: v.y + mv.dy })) }
+            ? { ...pp, vertices: pp.vertices.map((v, index) => !mv.vertexIndices || mv.vertexIndices.includes(index) ? { ...v, x: v.x + mv.dx, y: v.y + mv.dy } : v) }
             : pp;
         });
 
@@ -3584,7 +3544,7 @@ export function moveBoardGroupContinuous(
       : sig.polygons.map((p) => {
           const mv = sigPolyMoveMap.get(`${sig.name}::${p.id}`);
           return mv
-            ? { ...p, vertices: p.vertices.map((v) => ({ x: v.x + mv.dx, y: v.y + mv.dy })) }
+            ? { ...p, vertices: p.vertices.map((v, index) => !mv.vertexIndices || mv.vertexIndices.includes(index) ? { ...v, x: v.x + mv.dx, y: v.y + mv.dy } : v) }
             : p;
         });
 

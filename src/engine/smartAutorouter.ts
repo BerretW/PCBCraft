@@ -19,6 +19,7 @@ import {
   computeAirwires,
   computeEagleArcPoints,
   findPackage,
+  findTraceRestrictZone,
   pointTouchesRestrictZone,
   runDrc,
   segmentTouchesRestrictZone,
@@ -33,6 +34,8 @@ import {
   resolveSignalRules,
 } from './netRules';
 import { applyHandDrawnStyleToBoard } from './handDrawnTraces';
+import { applyRegionalWidths, findViaRoutingRegion, getRoutingRegions, regionalTraceStyle } from './routingRegions';
+import { collectCopperContacts, intersectCopper, offsetCopper, wireCopper } from './copperPour';
 
 // ============================================================================
 // Intelligent Multi-Variant PathFinder Rip-Up & Reroute PCB AutoRouter
@@ -588,7 +591,7 @@ export function solveSingleVariant(
     }
   }
 
-  const initialAirwiresAll = computeAirwires(workingBoard, libraries);
+  const initialAirwiresAll = computeAirwires(workingBoard, libraries, undefined, baseProject);
   const initialAirwires = initialAirwiresAll.filter((aw) => !skippedPolygonSignals.has(aw.signal));
   const totalAirwires = initialAirwires.length;
 
@@ -1686,6 +1689,8 @@ export function solveSingleVariant(
     traceWidth: number,
     attemptTag: string
   ): RoutedTrackRecord | null => {
+    const requestedWidth = traceWidth;
+    traceWidth = Math.max(traceWidth, ...getRoutingRegions(workingBoard).map(region => region.rules.minWidthMm || 0));
     const sigId = task.sigId;
     if (sigId <= 0) return null;
 
@@ -2004,6 +2009,7 @@ export function solveSingleVariant(
       if (gx < 0 || gx >= cols || gy < 0 || gy >= rows) return -1;
       const flatCenter = gy * cols + gx;
       if (viaRestrictMask[flatCenter] !== 0) return -1;
+      if (findViaRoutingRegion(workingBoard, { x: toWorldX(gx), y: toWorldY(gy), diameter: taskViaDiameter })) return -1;
       // Verify center cell is drill-legal on ALL active layers (through-hole via spans 1-16)
       for (let lIdx = 0; lIdx < numLayers; lIdx++) {
         const cMid = evalCell(lIdx, gx, gy, true);
@@ -2553,15 +2559,15 @@ export function solveSingleVariant(
 
     const pushSeg = (a: { layerIdx: number; x: number; y: number }, b: { layerIdx: number; x: number; y: number }) => {
       if (Math.hypot(b.x - a.x, b.y - a.y) < 0.005) return;
-      wires.push({
+      wires.push(...applyRegionalWidths(workingBoard, {
         id: `ar_${runStamp}_${task.id}_${attemptTag}_${segCounter++}`,
         x1: Number(a.x.toFixed(4)),
         y1: Number(a.y.toFixed(4)),
         x2: Number(b.x.toFixed(4)),
         y2: Number(b.y.toFixed(4)),
-        width: traceWidth,
+        width: requestedWidth,
         layer: activeLayers[a.layerIdx],
-      });
+      }));
     };
 
     // Emit short pad-center/Steiner micro-snap to the first grid vertex so grid runs never skew off-axis
@@ -3714,7 +3720,7 @@ export function solveSingleVariant(
 
   // Post-commit recovery pass: if any airwires remain (e.g. a Steiner branch shifted or a track was rejected by geometric guard),
   // attempt strict conflict-free routing (including DRC-legal neckdown) directly against the committed board!
-  const midAirwires = computeAirwires(workingBoard, libraries).filter(
+  const midAirwires = computeAirwires(workingBoard, libraries, undefined, baseProject).filter(
     (aw) => !skippedPolygonSignals.has(aw.signal)
   );
   if (midAirwires.length > 0) {
@@ -4131,6 +4137,7 @@ export function solveSingleVariant(
     const gx = toGx(vx);
     const gy = toGy(vy);
     if (viaRestrictMask[gy * cols + gx] !== 0) return false;
+    if (findViaRoutingRegion(workingBoard, { x: vx, y: vy, diameter: viaDia })) return false;
     if (restrictZones.length > 0) {
       for (let i = 0; i < restrictZones.length; i++) {
         const z = restrictZones[i];
@@ -4552,7 +4559,8 @@ export function solveSingleVariant(
       libraries,
       cfg,
       cfg.traceStyle,
-      cfg.handDrawnCurvature
+      cfg.handDrawnCurvature,
+      wire => regionalTraceStyle(finalProject.board, wire, cfg.traceStyle) === cfg.traceStyle
     );
     finalProject = {
       ...finalProject,
@@ -5222,7 +5230,7 @@ export function solveSingleVariant(
 
   // 6F. Fast Post-Sanitize Recovery: if 6E stripped any branches, try strict DRC-verified re-routing of the opened airwires!
   if (strippedBranchIn6E) {
-    const post6eAirwires = computeAirwires(finalProject.board, libraries).filter(
+    const post6eAirwires = computeAirwires(finalProject.board, libraries, undefined, finalProject).filter(
       (aw) => !skippedPolygonSignals.has(aw.signal)
     );
     if (post6eAirwires.length > 0 && post6eAirwires.length <= 64) {
@@ -5479,7 +5487,7 @@ export function solveSingleVariant(
       return true;
     };
 
-    let patchAirwires = computeAirwires(finalProject.board, libraries).filter(
+    let patchAirwires = computeAirwires(finalProject.board, libraries, undefined, finalProject).filter(
       (aw) => !skippedPolygonSignals.has(aw.signal)
     );
 
@@ -6182,7 +6190,7 @@ export function solveSingleVariant(
         }
 
         if (roundCommitted === 0) break;
-        patchAirwires = computeAirwires(finalProject.board, libraries).filter(
+        patchAirwires = computeAirwires(finalProject.board, libraries, undefined, finalProject).filter(
           (aw) => !skippedPolygonSignals.has(aw.signal)
         );
       }
@@ -6225,6 +6233,35 @@ export function solveSingleVariant(
     }
   }
 
+  if (getRoutingRegions(finalProject.board).length) {
+    const existingWires = new Set(preExistingProject.board.signals.flatMap(signal => signal.wires.map(wire => wire.id)));
+    const existingVias = new Set(preExistingProject.board.signals.flatMap(signal => signal.vias.map(via => via.id)));
+    finalProject = { ...finalProject, board: { ...finalProject.board, signals: finalProject.board.signals.map(signal => ({
+      ...signal,
+      wires: signal.wires.flatMap(wire => existingWires.has(wire.id) ? [wire] : applyRegionalWidths(finalProject.board, wire)),
+      vias: signal.vias.filter(via => existingVias.has(via.id) || !findViaRoutingRegion(finalProject.board, via)),
+    })) } };
+    for (const style of ['rounded', 'hand_drawn'] as const) {
+      if (getRoutingRegions(finalProject.board).some(region => region.rules.traceStyle === style)) {
+        const styled = applyHandDrawnStyleToBoard(finalProject, libraries, cfg, style, cfg.handDrawnCurvature,
+          wire => !existingWires.has(wire.id) && regionalTraceStyle(finalProject.board, wire, cfg.traceStyle) === style);
+        finalProject = { ...finalProject, board: styled.board };
+      }
+    }
+    // Late patch routes also pass through this gate: never keep a widened/curved route that shorts foreign copper.
+    const contacts = collectCopperContacts(finalProject.board, libraries);
+    const zones = collectBoardRestrictZones(finalProject.board, libraries);
+    finalProject = { ...finalProject, board: { ...finalProject.board, signals: finalProject.board.signals.map(signal => ({
+      ...signal,
+      wires: signal.wires.filter(wire => {
+        if (existingWires.has(wire.id) || wire.layer < 1 || wire.layer > 16) return true;
+        if (findTraceRestrictZone(zones, wire, signal.name)) return false;
+        const copper = offsetCopper(wireCopper(wire), resolveSignalRules(finalProject, signal.name, cfg).effectiveClearanceMm);
+        return !contacts.some(contact => contact.signal !== signal.name && contact.layers.includes(wire.layer) && intersectCopper(copper, contact.paths).length > 0);
+      }),
+    })) } };
+  }
+
   // Recompute exact final stats after DRC sanitization
   viaCount = 0;
   totalLengthMm = 0;
@@ -6237,7 +6274,7 @@ export function solveSingleVariant(
     }
   }
 
-  const remainingAirwires = computeAirwires(finalProject.board, libraries).filter(
+  const remainingAirwires = computeAirwires(finalProject.board, libraries, undefined, finalProject).filter(
     (aw) => !skippedPolygonSignals.has(aw.signal)
   );
   routedCount = Math.max(0, totalAirwires - remainingAirwires.length);

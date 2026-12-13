@@ -19,6 +19,7 @@ import type {
 import { getProjectNetClasses } from './netRules';
 import { parseDruLengthToMm, parseLayerSetupLayers } from './eagleDru';
 import { getDeviceVariants } from './deviceVariants';
+import { parseRoutingRegionRules, ROUTING_RULES_COMMENT } from './routingRegions';
 
 function esc(str: string): string {
   return str
@@ -789,7 +790,8 @@ export function serializeBoardToXml(project: EagleProject, libraries: EagleLibra
   const plainPolygonsXml = (board.plainPolygons || [])
     .map((p) => {
       const verts = p.vertices.map((v) => `          <vertex x="${fmt(v.x)}" y="${fmt(v.y)}"/>`).join('\n');
-      return `        <polygon width="${fmt(p.width)}" layer="${p.layer}">\n${verts}\n        </polygon>`;
+      const routing = p.routingRules ? `\n          <!--${ROUTING_RULES_COMMENT}${JSON.stringify(parseRoutingRegionRules(p.routingRules))}-->` : '';
+      return `        <polygon width="${fmt(p.width)}" layer="${p.layer}">${routing}\n${verts}\n        </polygon>`;
     })
     .join('\n');
   const plainTextsXml = board.plainTexts
@@ -1352,6 +1354,10 @@ export function parseBoardXml(xml: string): {
     layer: parseInt(p.getAttribute('layer') || '41', 10),
     width: parseFloat(p.getAttribute('width') || '0.2'),
     isolate: parseFloat(p.getAttribute('isolate') || '0'),
+    ...(() => {
+      const comment = Array.from(p.childNodes).find(node => node.nodeType === 8 && node.textContent?.startsWith(ROUTING_RULES_COMMENT));
+      return comment ? { routingRules: parseRoutingRegionRules(JSON.parse(comment.textContent!.slice(ROUTING_RULES_COMMENT.length))) } : {};
+    })(),
     vertices: Array.from(p.querySelectorAll('vertex')).map((v) => ({
       x: parseFloat(v.getAttribute('x') || '0'),
       y: parseFloat(v.getAttribute('y') || '0'),

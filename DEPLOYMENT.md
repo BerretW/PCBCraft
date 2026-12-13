@@ -68,6 +68,8 @@ EAGLE deviceset může obsahovat více variant zařízení s různými pouzdry a
 
 Dialog **ADD** se při každém otevření zobrazí se sbalenými knihovnami. Hledání odpovídající větve rozbalí; dostupný je filtr THT, SMD a součástek bez pouzdra, samostatné náhledy symbolu a pouzdra a tlačítko **Sbalit vše**.
 
+Ruční rozbalení zůstává zachované při pravidelné synchronizaci knihoven a projektu; nové interní ID importované knihovny nezpůsobí sbalení stromu.
+
 ### Vlastní virtuální footprint
 
 V **ADD** vyberte součástku a otevřete **Vlastní footprint a mapování pinů**. U již vložené součástky použijte **Změnit / vlastní footprint** v inspektoru nebo **Pouzdro / vlastní footprint** v kontextovém menu desky. Lze přepnout původní variantu nebo vybrat pouzdro z jiné načtené knihovny:
@@ -86,10 +88,56 @@ Ruční trasy i oblouky respektují `41 tRestrict`, `42 bRestrict` a frézován�
 
 Pravým klikem na hranu polygonu nebo polygonové zóny otevřete **Vlastnosti polygonu**: vrstva, šířka a vrcholy; u měděného polygonu navíc signál, izolace, výplň, rozteč, priorita, thermals a ostrůvky.
 
+#### Výběr a úpravy objektů desky
+
+- **Move (M)**: uchopení vrcholu polygonu posune pouze tento vrchol; uchopení hrany posune oba její konce, včetně poslední uzavírací hrany. **Ctrl + Move** přesune celý polygon. Funguje tažení i klik–posun–klik; **Esc** zruší nedokončený posun.
+- **Delete (D)** smaže objekt kliknutím; polygony, obdélníky a kružnice vybírejte za obrys, nikoli vyplněnou plochu. Polygon/prokov/otvor lze smazat také z kontextové nabídky nebo klávesou **Delete** po výběru. Velké pouzdro/rám již nepřebírá přesný zásah jejich obrysu.
+- **Info/Show** vybírá také měděné polygony, mechanické tvary a otvory; polygon a prokov mají vlastní dialog vlastností. **Name** přejmenuje signál polygonu, prokovu nebo trasy, nikoli součástku pod nimi.
+- **Rotate/Mirror** podporují vedle pouzder a textů také trasy, polygony, prokovy, otvory a mechanické tvary, jednotlivě i ve skupině. Zrcadlení přepíná odpovídající horní/spodní vrstvy a rozsah blind/buried prokovu. Při skupinové transformaci je středem bod kliknutí.
+- Skupinový výběr respektuje skryté a zamčené vrstvy i zamčená pouzdra. Posun, mazání a transformace skupin kontrolují zámky znovu při provedení; zamčená cílová vrstva blokuje zrcadlení příslušného objektu.
+- **Undo/Redo** změny také automaticky ukládají. Klávesy při zadávání do formuláře nemění objekty na pozadí. Stav výběru se zobrazuje nad plochou, aby jeho zobrazení neposouvalo desku během tažení.
+- Specializované příkazy zůstávají typově omezené: **Route/Ripup** pracují se spoji (Ripup také s prokovy), **Smash/Value/Lock pouzdra** se součástkami. Nejde o univerzální transformace všech objektů.
+
+### Groundplane a čitelnost desky
+
+1. Zvolte **GND Plane**, měděnou vrstvu (např. 16 Bottom) a signál přesně odpovídající síti, obvykle `GND`.
+2. Nakreslete **Polygon** a uzavřete jej dvojklikem, případně použijte vytvoření plochy přes celou desku. **Ratsnest** přepočítá propojení a vypíše počet nepropojených spojů. Výpočet se provádí také průběžně při editaci.
+3. Výplň respektuje skutečný uzavřený obrys Dimension včetně kružnic a výřezů, odstup od hrany, izolaci polygonu i odstupy DRC/tříd spojů, cizí trasy/pady/prokovy, otvory, restrict a milling zóny z desky i pouzder, cutout, prioritu polygonů, minimální šířku, šrafování a tepelná připojení. Dimension se načítá také z vložených pouzder/rámů (např. knihovna 19inch), včetně jejich posunu, otočení a zrcadlení; není nutné obrys překreslovat přímo na desku. Bez připojeného padu, prokovu, trasy nebo navazující plochy stejného signálu se ostrůvek při vypnuté volbě **Ponechat ostrůvky** odstraní; aplikace to vysvětlí nad deskou.
+4. Ratsnest a DRC počítají skutečné měděné ostrovy a respektují vrstvy SMD i rozsah prokovů. Stejná vypočtená geometrie se používá ve výrobním Gerber exportu; neexportuje se původní neizolovaný obrys polygonu. Neuzavřený Dimension blokuje rozlití a výrobní export.
+
+Živý výpočet mědi a spojů i tlačítko **Ratsnest** běží v samostatném Web Workeru, aby nezablokovaly otevření ani ovládání desky. Během výpočtu je vidět stavová zpráva a místo počtu airwires `…`; stará výplň se při změně geometrie dočasně skryje. Další změna nebo zavření desky zruší předchozí živý výpočet. Do workeru se předávají pouze pouzdra skutečně použitá na desce, nikoli celý katalog knihoven. Chyby výpočtu se zobrazí přímo v aplikaci i v konzoli prohlížeče.
+
+**Popisky mědi** zapínají názvy signálů opakované podél tras; při větším přiblížení také čísla padů, jejich signály a rozsahy vrstev prokovů. V náhledu fyzické DPS se tyto CAD informace nevykreslují.
+
+V nástroji **Info / Výběr** klikněte na prokov, nebo pravým klikem otevřete **Vlastnosti prokovu**. Lze změnit pouze jeho signál (bez přejmenování celé sítě), X/Y, vrtání, průměr, tvar a rozsah vrstev např. `1-16` či `2-15`, případně jej odstranit. Platí DRC minimum vrtání/mezikruží a zákazové oblasti. Změna signálu nepřepojí okolní trasy; po úpravě spusťte DRC. Blind/buried prokovy musí podporovat skladba DPS i výrobce.
+
+### Lokální oblasti autorouteru
+
+**Pravidla oblasti** přepnou na kreslení polygonu ve vrstvě `201 limits1`; v nabídce vrstev kreslení jsou dostupné také `202 limits2` až `205 limits5`. Po uzavření polygonu otevřete jeho vlastnosti pravým klikem na hranu:
+
+- zákaz prokovů kontroluje celý jejich průměr, platí pro automatické i ruční vkládání;
+- lokální minimální šířka nesnižuje globální/síťové minimum; autorouter rezervuje potřebný prostor a rozšíří místní úseky, příliš tenké ruční trasy se odmítnou;
+- styl Standard / Rounded / Hand-drawn je místní preference; bezpečné odstupy mají přednost před zakřivením;
+- překrývající se oblasti sčítají zákazy, používají největší minimální šířku a styl z vyššího čísla limits; platí na všech měděných vrstvách i při skrytí vrstvy oblasti.
+
+Pravidla se ukládají do XML komentáře `PCBCraft-routing` uvnitř příslušného polygonu. Přežijí uložení, sdílení a opětovný import v této aplikaci. Jde o rozšíření PCBCraft: původní EAGLE lokální pravidla nevynucuje a může komentáře při přeuložení odstranit. Importované/přesunuté kolize lokálních šířek a prokovů hlásí `DRC-LIMITS`.
+
+Sběrnice EAGLE `BUS` zatím není podporovaná (ani její elektrické odbočky). `NET` je elektrický spoj a `WIRE` dokumentační čára, nikoli náhrada sběrnice.
+
 ## Ověření změn při vývoji
+
+### Výkon a synchronizace knihoven
+
+Synchronizace po třech sekundách kontroluje pouze malý katalog metadat, nikoli XML všech knihoven. Katalog není omezen na 200 položek. XML se načte a parsuje pouze při prvním načtení nebo změně konkrétní knihovny, nejvýše ve čtyřech souběžných požadavcích. Nezměněné knihovny zachovávají objektovou identitu, takže nevyvolávají nové výpočty desky. Odhlášení nebo uzavření předplatného přeruší rozpracované přenosy.
+
+Otevřený projekt používá podmíněné HTTP požadavky s ETag; beze změny se vrací `304` bez XML. Oprávnění se kontrolují při každém požadavku, odpovědi zůstávají `no-store` a pracovní cache existuje jen v paměti daného předplatného. Vyhledávání pouzder používá index katalogu místo opakovaného třídění všech knihoven při každém překreslení. Zavřené dialogy autorouteru a vrstev neprovádějí DRC ani počítání objektů.
+
+`npm run test:sync` ověřuje 212 knihoven, opakované kontroly beze změn bez stahování/parsování XML, stažení pouze změněné knihovny, přidání/odebrání, zachování referencí, vzdálené změny projektu a přerušení požadavků.
+
+### Regresní testy
 
 Regresní testy výběru variant, pouzder, mapování pinů a exportu spusťte pomocí `npm run test:library`.
 
-`npm run test:routing` ověřuje restrict zóny, průměr prokovů, oblouky, transformace pouzder a respektování zákazů autorouterem.
+`npm run test:routing` ověřuje restrict zóny, průměr prokovů, oblouky, transformace pouzder, propojení a izolaci groundplane, thermals/cutout, rozsah prokovů, skutečný obsah Gerberů a lokální pravidla autorouteru.
 
 `npm run test:access` testuje skutečné API a migrace nad vloženým PostgreSQL enginem PGlite bez externí databáze. Obsahuje souběžné nastavení správce, izolaci dat, ověření přihlášení/CSRF a rozlišení prohlížecích a editačních odkazů. Dále spusťte `npm run lint`, `npm run build` a `npm run build:server`.

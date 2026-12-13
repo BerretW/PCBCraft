@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { getDeviceVariants, resolveDeviceVariant, updateDeviceVariant } from '../src/engine/deviceVariants.ts';
-import { findDeviceSet, mergePlacementLibraries, syncSchematicToBoard } from '../src/engine/eagleCadOps.ts';
+import { findDeviceSet, findPackage, mergePlacementLibraries, syncSchematicToBoard } from '../src/engine/eagleCadOps.ts';
 import { serializeLibraryToXml, serializeSchematicToXml } from '../src/engine/eagleXml.ts';
 import { createSampleProject } from '../src/data/sampleProject.ts';
 import { createCustomFootprintLibrary, validateCustomFootprint } from '../src/engine/customFootprints.ts';
@@ -38,6 +38,21 @@ function fixture(device = '/90') {
   project.board.signals = [];
   return { ds, library, project };
 }
+
+test('catalog indexes preserve library precedence, case-insensitive lookup and immutable footprint edits', () => {
+  const { library } = fixture();
+  const builtIn = { ...library, builtIn: true };
+  const custom = { ...structuredClone(library), id: 'custom' };
+  const libraries = [builtIn, custom];
+  assert.equal(findPackage(libraries, 'PINHEAD', 'straight'), custom.packages.STRAIGHT);
+  assert.equal(findPackage(libraries, 'not-installed', 'ANGLED'), custom.packages.ANGLED);
+  assert.equal(findPackage(libraries, 'pinhead', 'NEW'), undefined);
+  const replacement = { ...custom.packages.STRAIGHT, name: 'NEW' };
+  const edited = { ...custom, packages: { ...custom.packages, STRAIGHT: replacement, NEW: replacement } };
+  assert.equal(findPackage([builtIn, edited], 'pinhead.lbr', 'NEW'), replacement);
+  assert.equal(findPackage([builtIn, edited], 'pinhead.lbr', 'STRAIGHT'), replacement);
+  assert.equal(findPackage([builtIn], 'pinhead', 'STRAIGHT'), builtIn.packages.STRAIGHT);
+});
 
 test('named variants select the matching footprint and gate-qualified pinout', () => {
   const { ds, library, project } = fixture();

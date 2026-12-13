@@ -66,6 +66,7 @@ export const CamExportModal: React.FC<CamExportModalProps> = ({
 
   const [selectedStackup, setSelectedStackup] = useState<'auto' | string>('auto');
   const [lastExportMsg, setLastExportMsg] = useState<string | null>(null);
+  const [exportError, setExportError] = useState<string | null>(null);
 
   const exportCopperLayers = useMemo(() => {
     if (selectedStackup === 'auto') return detectedCopperLayers;
@@ -76,6 +77,14 @@ export const CamExportModal: React.FC<CamExportModalProps> = ({
   if (!open) return null;
 
   const slug = project.name.replace(/[^a-zA-Z0-9._\-]/g, '_') || 'eagle_project';
+  const exportSafely = (action: () => void) => {
+    setExportError(null);
+    try { action(); } catch (error) {
+      console.error('CAM export failed:', error);
+      setExportError(error instanceof Error ? error.message : 'Výrobní export selhal.');
+      setLastExportMsg(null);
+    }
+  };
 
   const handleDownloadFabZip = (vendor: FabCamVendor) => {
     const files = buildFabCamArchiveFiles(project, libraries, vendor, exportCopperLayers);
@@ -130,6 +139,7 @@ export const CamExportModal: React.FC<CamExportModalProps> = ({
         </div>
 
         <div className="p-5 overflow-y-auto space-y-5 text-xs">
+          {exportError && <p role="alert" className="px-3 py-2 rounded border border-red-500/60 text-red-200">{exportError}</p>}
           {lastExportMsg && (
             <div className="px-3.5 py-2 rounded bg-emerald-950/60 border border-emerald-600/50 text-emerald-200 flex items-center gap-2">
               <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
@@ -199,7 +209,7 @@ export const CamExportModal: React.FC<CamExportModalProps> = ({
                 <div className="space-y-1.5">
                   <button
                     type="button"
-                    onClick={() => handleDownloadFabZip('jlcpcb')}
+                    onClick={() => exportSafely(() => handleDownloadFabZip('jlcpcb'))}
                     className="w-full flex items-center justify-between px-3 py-2 bg-sky-700 hover:bg-sky-600 text-white rounded font-semibold transition-colors"
                   >
                     <span className="inline-flex items-center gap-2">
@@ -236,7 +246,7 @@ export const CamExportModal: React.FC<CamExportModalProps> = ({
 
                   <button
                     type="button"
-                    onClick={() => handleDownloadFabBundleAll('jlcpcb')}
+                    onClick={() => exportSafely(() => handleDownloadFabBundleAll('jlcpcb'))}
                     className="w-full flex items-center justify-center gap-1.5 px-3 py-1.5 bg-[#1B222E] hover:bg-[#242E3E] border border-sky-800/60 text-sky-200 rounded text-[11px]"
                   >
                     <Archive className="w-3.5 h-3.5" />
@@ -262,7 +272,7 @@ export const CamExportModal: React.FC<CamExportModalProps> = ({
                 <div className="space-y-1.5">
                   <button
                     type="button"
-                    onClick={() => handleDownloadFabZip('pcbway')}
+                    onClick={() => exportSafely(() => handleDownloadFabZip('pcbway'))}
                     className="w-full flex items-center justify-between px-3 py-2 bg-emerald-700 hover:bg-emerald-600 text-white rounded font-semibold transition-colors"
                   >
                     <span className="inline-flex items-center gap-2">
@@ -307,7 +317,7 @@ export const CamExportModal: React.FC<CamExportModalProps> = ({
 
                   <button
                     type="button"
-                    onClick={() => handleDownloadFabBundleAll('pcbway')}
+                    onClick={() => exportSafely(() => handleDownloadFabBundleAll('pcbway'))}
                     className="w-full flex items-center justify-center gap-1.5 px-3 py-1.5 bg-[#1B222E] hover:bg-[#242E3E] border border-emerald-800/60 text-emerald-200 rounded text-[11px]"
                   >
                     <Archive className="w-3.5 h-3.5" />
@@ -389,7 +399,7 @@ export const CamExportModal: React.FC<CamExportModalProps> = ({
                 return (
                   <button
                     key={`copper_${lNum}`}
-                    onClick={() => downloadText(`${slug}.${ext}`, generateGerberLayer(project, libraries, lNum))}
+                    onClick={() => exportSafely(() => downloadText(`${slug}.${ext}`, generateGerberLayer(project, libraries, lNum)))}
                     className="flex items-center justify-between px-2.5 py-2 bg-[#16191F] hover:bg-[#262C36] border border-[#2E3440] rounded text-left"
                   >
                     <span className="font-mono-cad text-[#E6E9EF] truncate text-[11px]">
