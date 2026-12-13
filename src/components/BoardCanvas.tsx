@@ -112,6 +112,8 @@ interface BoardCanvasProps {
   selectedTrace: SelectedBoardTrace | null;
   highlightedSignalName: string | null;
   onSelectElement: (name: string | null) => void;
+  onOpenFootprint?: (partName: string) => void;
+  onOpenPolygonProperties?: (polygonId: string, signal?: string) => void;
   onSelectTrace: (trace: SelectedBoardTrace | null) => void;
   onSelectSignal: (signal: string | null) => void;
   onMoveElementsAndTracesGroup: (
@@ -141,24 +143,14 @@ interface BoardCanvasProps {
   onRotateElement: (name: string) => void;
   onMirrorElement: (name: string) => void;
   onToggleElementLock: (name: string) => void;
-  onAddTraceSegment: (
-    signalName: string,
-    x1: number,
-    y1: number,
-    x2: number,
-    y2: number,
-    layer: number,
-    width: number,
-    curve?: number
-  ) => void;
-  onAddTraceSegmentsBatch?: (
+  onAddTraceSegmentsBatch: (
     signalName: string,
     segments: CurvedSegmentSpec[],
     layer: number,
     width: number
-  ) => void;
+  ) => boolean;
   onConvertBoardToHandDrawn?: (style: 'rounded' | 'hand_drawn') => void;
-  onAddVia: (signalName: string, x: number, y: number) => void;
+  onAddVia: (signalName: string, x: number, y: number) => boolean;
   onAddPolygonPour: (vertices: { x: number; y: number }[], layer: number) => void;
   onAddBoardPlainWire: (x1: number, y1: number, x2: number, y2: number, layer: number, width?: number) => void;
   onAddBoardPlainRect?: (x1: number, y1: number, x2: number, y2: number, layer: number) => void;
@@ -216,6 +208,7 @@ interface ContextMenuState {
   elementName?: string;
   trace?: SelectedBoardTrace & { layer: number; width: number };
   plainShape?: { kind: 'wire' | 'rect' | 'circle' | 'polygon'; id: string; layer: number };
+  signalPolygon?: { signal: string; polygonId: string };
   plainTextId?: string;
   boardText?: SelectedBoardText;
   boardTextLabel?: string;
@@ -392,6 +385,8 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
   selectedTrace,
   highlightedSignalName,
   onSelectElement,
+  onOpenFootprint,
+  onOpenPolygonProperties,
   onSelectTrace,
   onSelectSignal,
   onMoveElementsAndTracesGroup,
@@ -400,7 +395,6 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
   onRotateElement,
   onMirrorElement,
   onToggleElementLock,
-  onAddTraceSegment,
   onAddTraceSegmentsBatch,
   onConvertBoardToHandDrawn,
   onAddVia,
@@ -929,15 +923,9 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
           effBend,
           routeTangent
         );
-        if (onAddTraceSegmentsBatch && segs.length > 0) {
-          onAddTraceSegmentsBatch(routeStart.signal, segs, effLayer, effWidth);
-        } else {
-          for (const seg of segs) {
-            if (Math.hypot(seg.x2 - seg.x1, seg.y2 - seg.y1) > 0.02) {
-              onAddTraceSegment(routeStart.signal, seg.x1, seg.y1, seg.x2, seg.y2, effLayer, effWidth, seg.curve);
-            }
-          }
-        }
+        if (!onAddTraceSegmentsBatch(routeStart.signal, segs, effLayer, effWidth)) return;
+        setRouteStart({ x: mouseWorld.x, y: mouseWorld.y, signal: routeStart.signal });
+        setRouteTangent(segs.length > 0 ? getWireEndTangent(segs[segs.length - 1]) : null);
         // Cycle through allowed copper layers (or toggle active layer between Top & Bottom)
         const cycleLayers =
           sigRules.routingLayers && sigRules.routingLayers.length > 1
@@ -950,11 +938,9 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
         if (cycleLayers.length > 1) {
           const curIdx = cycleLayers.indexOf(effLayer);
           const nextLayer = cycleLayers[(curIdx + 1 + cycleLayers.length) % cycleLayers.length];
-          onAddVia(routeStart.signal, mouseWorld.x, mouseWorld.y);
+          if (!onAddVia(routeStart.signal, mouseWorld.x, mouseWorld.y)) return;
           onChangeRoutingLayer(nextLayer);
         }
-        setRouteStart({ x: mouseWorld.x, y: mouseWorld.y, signal: routeStart.signal });
-        setRouteTangent(segs.length > 0 ? getWireEndTangent(segs[segs.length - 1]) : null);
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -983,7 +969,7 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
     bendStyle,
     groupedTraces,
     selectedTrace,
-    onAddTraceSegment,
+    onAddTraceSegmentsBatch,
     onAddVia,
     onChangeRoutingLayer,
     onDeleteTracesGroup,
@@ -3591,6 +3577,7 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
         const hitTrace = findNearestTrace(raw.wx, raw.wy);
         const hitEl = findNearestElement(raw.wx, raw.wy);
         const hitPlain = findNearestPlainShape(raw.wx, raw.wy);
+        const hitPolygon = findNearestSignalPolygon(raw.wx, raw.wy);
         if (hitText && (!hitTrace || hitText.dist <= hitTrace.dist)) {
           setHoverCard(null);
           setSelectedBoardText(hitText.target);
@@ -3602,7 +3589,7 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
             boardTextLabel: hitText.label,
             elementName: hitText.elementName,
           });
-        } else if (hitTrace || hitEl || hitPlain) {
+        } else if (hitTrace || hitEl || hitPlain || hitPolygon) {
           setHoverCard(null);
           setContextMenu({
             sx: Math.min(sx, rect.width - 230),
@@ -3612,6 +3599,7 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
             trace: hitTrace
               ? { signal: hitTrace.signal, wireId: hitTrace.wireId, layer: hitTrace.layer, width: hitTrace.width }
               : undefined,
+            signalPolygon: !hitTrace && !hitEl && hitPolygon ? { signal: hitPolygon.signal, polygonId: hitPolygon.polygonId } : undefined,
             plainShape:
               !hitTrace && !hitEl && hitPlain
                 ? { kind: hitPlain.kind, id: hitPlain.id, layer: hitPlain.layer }
@@ -3998,15 +3986,7 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
           sigRules.noRightAngles && (bendStyle === 0 || bendStyle === 4) ? 1 : bendStyle;
 
         const segs = computeCurvedBendSegments(routeStart.x, routeStart.y, tx, ty, effBend, routeTangent);
-        if (onAddTraceSegmentsBatch && segs.length > 0) {
-          onAddTraceSegmentsBatch(routeStart.signal, segs, effLayer, effWidth);
-        } else {
-          for (const seg of segs) {
-            if (Math.hypot(seg.x2 - seg.x1, seg.y2 - seg.y1) > 0.02) {
-              onAddTraceSegment(routeStart.signal, seg.x1, seg.y1, seg.x2, seg.y2, effLayer, effWidth, seg.curve);
-            }
-          }
-        }
+        if (!onAddTraceSegmentsBatch(routeStart.signal, segs, effLayer, effWidth)) return;
         if (hitPad && hitPad.signal === routeStart.signal) {
           setRouteStart(null);
           setRouteTangent(null);
@@ -4192,21 +4172,9 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
             : freehandDraw.rawPts;
         const segs = fitFreehandStrokeToArcs(finalPts, 0.24);
         if (segs.length > 0) {
-          if (onAddTraceSegmentsBatch) {
-            onAddTraceSegmentsBatch(freehandDraw.signal, segs, freehandDraw.layer, freehandDraw.width);
-          } else {
-            for (const seg of segs) {
-              onAddTraceSegment(
-                freehandDraw.signal,
-                seg.x1,
-                seg.y1,
-                seg.x2,
-                seg.y2,
-                freehandDraw.layer,
-                freehandDraw.width,
-                seg.curve
-              );
-            }
+          if (!onAddTraceSegmentsBatch(freehandDraw.signal, segs, freehandDraw.layer, freehandDraw.width)) {
+            setFreehandDraw(null);
+            return;
           }
           const lastSeg = segs[segs.length - 1];
           if (endPad && endPad.signal === freehandDraw.signal) {
@@ -5889,7 +5857,7 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
               className="absolute z-40 w-56 bg-[#1E222A] border border-[#3B4454] rounded shadow-2xl py-1 text-xs text-[#E6E9EF]"
             >
               <div className="px-3 py-1 text-[10px] font-mono-cad text-[#8B95A5] border-b border-[#2E3440]">
-                {contextMenu.boardText
+                {contextMenu.signalPolygon ? `Polygon ${contextMenu.signalPolygon.signal}` : contextMenu.boardText
                   ? contextMenu.boardText.kind === 'plain'
                     ? 'Text na desce (Rich Text)'
                     : `Popisek součástky (${contextMenu.boardTextLabel || contextMenu.elementName})`
@@ -5901,6 +5869,11 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
                   ? `Objekt (${resolvePlainLayerStyle(contextMenu.plainShape.layer).label})`
                   : `Pouzdro ${contextMenu.elementName}${contextMenu.isLocked ? ' (Zamčeno)' : ''}`}
               </div>
+              {onOpenPolygonProperties && (contextMenu.signalPolygon || contextMenu.plainShape?.kind === 'polygon') && <button onClick={() => {
+                if (contextMenu.signalPolygon) onOpenPolygonProperties(contextMenu.signalPolygon.polygonId, contextMenu.signalPolygon.signal);
+                else if (contextMenu.plainShape) onOpenPolygonProperties(contextMenu.plainShape.id);
+                setContextMenu(null);
+              }} className="w-full px-3 py-1.5 text-left text-[#A6CFFF] hover:bg-[#2E7DDF] hover:text-white">Vlastnosti polygonu…</button>}
               {(contextMenu.boardText || contextMenu.plainTextId) && (
                 <>
                   {contextMenu.plainTextId && onEditBoardPlainText && (
@@ -6140,6 +6113,7 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
                   >
                     Vlastnosti součástky (INFO / Properties)
                   </button>
+                  {onOpenFootprint && <button onClick={() => { const name = contextMenu.elementName!; setContextMenu(null); onOpenFootprint(name); }} className="w-full px-3 py-1.5 text-left text-[#A6CFFF] hover:bg-[#2E7DDF] hover:text-white">Pouzdro / vlastní footprint…</button>}
                   {onRenameElementPrompt && (
                     <button
                       onClick={() => {

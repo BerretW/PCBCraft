@@ -9,6 +9,8 @@ interface AddPartDialogProps {
   libraries: EagleLibrary[];
   onClose: () => void;
   onSelectDevice: (library: EagleLibrary, deviceset: EagleDeviceSet, deviceName: string) => void;
+  onCustomFootprint: (library: EagleLibrary, deviceset: EagleDeviceSet, deviceName: string) => void;
+  onManageLibraries: () => void;
 }
 
 const entryKey = (library: EagleLibrary, deviceset: EagleDeviceSet, deviceName: string) =>
@@ -19,10 +21,13 @@ export const AddPartDialog: React.FC<AddPartDialogProps> = ({
   libraries,
   onClose,
   onSelectDevice,
+  onCustomFootprint,
+  onManageLibraries,
 }) => {
   const [query, setQuery] = useState('');
   const [expandedLibs, setExpandedLibs] = useState<Record<string, boolean>>({});
   const [expandedDevices, setExpandedDevices] = useState<Record<string, boolean>>({});
+  const [packageFilter, setPackageFilter] = useState('all');
   const enabledLibraries = useMemo(() => libraries.filter((l) => l.enabled), [libraries]);
 
   const grouped = useMemo(() => {
@@ -33,15 +38,22 @@ export const AddPartDialog: React.FC<AddPartDialogProps> = ({
           .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }))
           .map((deviceset) => {
             const familyMatches = !q || [deviceset.name, deviceset.description, lib.name].some((value) => value.toLowerCase().includes(q));
-            const variants = getDeviceVariants(deviceset).filter((variant) => familyMatches ||
-              [getDeviceVariantLabel(deviceset, variant), variant.name, variant.packageName].some((value) => value.toLowerCase().includes(q)));
+            const variants = getDeviceVariants(deviceset).filter((variant) => {
+              const pkg = lib.packages[variant.packageName];
+              const matchesPackage = packageFilter === 'all' ||
+                (packageFilter === 'tht' && Boolean(pkg?.pads.length)) ||
+                (packageFilter === 'smd' && Boolean(pkg?.smds.length)) ||
+                (packageFilter === 'none' && (!variant.packageName || variant.packageName === 'SUPPLY_NONE'));
+              return matchesPackage && (familyMatches ||
+                [getDeviceVariantLabel(deviceset, variant), variant.name, variant.packageName].some((value) => value.toLowerCase().includes(q)));
+            });
             return { deviceset, variants };
           })
           .filter(({ variants }) => variants.length > 0);
         return { library: lib, devices };
       })
       .filter((g) => g.devices.length > 0);
-  }, [enabledLibraries, query]);
+  }, [enabledLibraries, query, packageFilter]);
 
   const flatEntries = useMemo(
     () => grouped.flatMap((g) => g.devices.flatMap(({ deviceset, variants }) =>
@@ -58,20 +70,13 @@ export const AddPartDialog: React.FC<AddPartDialogProps> = ({
 
   useEffect(() => {
     if (open) {
-      const initExpanded: Record<string, boolean> = {};
-      enabledLibraries.forEach((l) => {
-        initExpanded[l.id] = true;
-      });
-      setExpandedLibs(initExpanded);
+      setExpandedLibs({});
+      setExpandedDevices({});
+      setQuery('');
+      setPackageFilter('all');
+      setSelectedKey('');
     }
-  }, [open, enabledLibraries.length]);
-
-  useEffect(() => {
-    if (flatEntries.length > 0 && !flatEntries.some((e) => entryKey(e.library, e.deviceset, e.variant.name) === selectedKey)) {
-      const first = flatEntries[0];
-      setSelectedKey(entryKey(first.library, first.deviceset, first.variant.name));
-    }
-  }, [flatEntries, selectedKey]);
+  }, [open]);
 
   // Draw auto-fitted multi-gate Symbol & Footprint previews
   useEffect(() => {
@@ -93,8 +98,9 @@ export const AddPartDialog: React.FC<AddPartDialogProps> = ({
         role="dialog"
         aria-label="Přidat součástku"
         aria-modal="true"
-        className="w-full max-w-3xl bg-[#1E2229] border border-[#343B47] rounded-lg shadow-2xl overflow-hidden flex flex-col max-h-[84vh]"
+        className="w-full max-w-6xl h-[84vh] bg-[#1E2229] border border-[#343B47] rounded-lg shadow-2xl overflow-hidden flex flex-col"
         onKeyDown={(e) => {
+          e.stopPropagation();
           if (e.key === 'Escape') onClose();
           if (e.key === 'Enter' && selected && !(e.target instanceof HTMLSelectElement) && !(e.target instanceof HTMLButtonElement)) {
             e.preventDefault();
@@ -110,33 +116,45 @@ export const AddPartDialog: React.FC<AddPartDialogProps> = ({
           </button>
         </div>
 
-        <div className="p-3 border-b border-[#2E3440]">
-          <div className="relative">
+        <div className="p-3 border-t border-[#2E3440] order-2 flex flex-wrap items-center gap-3">
+          <div className="relative flex-1 min-w-52">
             <Search className="w-4 h-4 text-[#8B95A5] absolute left-3 top-1/2 -translate-y-1/2" />
             <input
               type="text"
+              aria-label="Hledat součástku"
               autoFocus
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="Hledat *součástku* (např. GND, +3V3, 0603, 2N7002, SOIC-8, ESP32, USB-C)..."
+              placeholder="Hledat název, popis, knihovnu nebo pouzdro…"
               className="w-full bg-[#13161B] border border-[#343B47] rounded pl-9 pr-3 py-2 text-xs text-white focus:outline-none focus:border-[#2E7DDF]"
             />
           </div>
+          <select aria-label="Typ pouzdra" value={packageFilter} onChange={(e) => setPackageFilter(e.target.value)} className="bg-[#13161B] border border-[#343B47] rounded px-2 py-2 text-xs text-white">
+            <option value="all">Všechna pouzdra</option>
+            <option value="tht">THT — vývodové</option>
+            <option value="smd">SMD — povrchové</option>
+            <option value="none">Bez pouzdra</option>
+          </select>
+          <span className="text-xs text-[#8B95A5]">{grouped.length} knihoven / {flatEntries.length} variant</span>
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-12 flex-1 min-h-0 overflow-hidden">
           {/* Authentic Collapsible Library Tree */}
-          <div className="md:col-span-6 border-r border-[#2E3440] overflow-y-auto p-2 space-y-1 text-xs select-none">
+          <div className="md:col-span-7 border-r border-[#2E3440] overflow-y-auto p-2 space-y-1 text-xs select-none">
+            <div className="sticky top-0 z-10 grid grid-cols-2 gap-2 px-2 py-2 bg-[#242A34] text-[#8B95A5] border-b border-[#343B47]">
+              <span>Knihovna / součástka / varianta</span><span className="text-right">Pouzdro</span>
+            </div>
             {grouped.length === 0 ? (
               <div className="text-xs text-[#8B95A5] p-4 text-center">
                 Žádná součástka neodpovídá filtru. Zkontrolujte aktivní knihovny (USE) v Control Panelu.
               </div>
             ) : (
               grouped.map(({ library, devices }) => {
-                const isOpen = expandedLibs[library.id] ?? true;
+                const isOpen = expandedLibs[library.id] ?? Boolean(query.trim());
                 return (
                   <div key={library.id}>
                     <button
+                      aria-expanded={isOpen}
                       onClick={() => setExpandedLibs((prev) => ({ ...prev, [library.id]: !isOpen }))}
                       className="w-full flex items-center gap-1.5 px-2 py-1.5 rounded text-left font-semibold text-[#E6E9EF] hover:bg-[#262C36]"
                     >
@@ -209,7 +227,7 @@ export const AddPartDialog: React.FC<AddPartDialogProps> = ({
           </div>
 
           {/* Dual Symbol + Footprint Preview */}
-          <div className="md:col-span-6 p-4 flex flex-col gap-3 overflow-y-auto bg-[#181B20]">
+          <div className="md:col-span-5 p-4 flex flex-col gap-3 overflow-y-auto bg-[#181B20]">
             {selected ? (
               <>
                 <label className="text-xs text-[#C5CCD6]">
@@ -220,7 +238,10 @@ export const AddPartDialog: React.FC<AddPartDialogProps> = ({
                     onChange={(e) => {
                       const key = entryKey(selected.library, selected.deviceset, e.target.value);
                       setSelectedKey(key);
-                      if (!flatEntries.some((entry) => entryKey(entry.library, entry.deviceset, entry.variant.name) === key)) setQuery('');
+                      if (!flatEntries.some((entry) => entryKey(entry.library, entry.deviceset, entry.variant.name) === key)) {
+                        setQuery('');
+                        setPackageFilter('all');
+                      }
                     }}
                     className="mt-1 w-full bg-[#13161B] border border-[#343B47] rounded px-2 py-1.5 text-white font-mono-cad"
                   >
@@ -238,9 +259,9 @@ export const AddPartDialog: React.FC<AddPartDialogProps> = ({
                     </div>
                     <canvas
                       ref={symCanvasRef}
-                      width={185}
-                      height={145}
-                      className="w-full h-[145px] rounded border border-[#2E3440]"
+                      width={400}
+                      height={320}
+                      className="w-full h-auto rounded border border-[#2E3440]"
                     />
                   </div>
                   <div>
@@ -249,12 +270,15 @@ export const AddPartDialog: React.FC<AddPartDialogProps> = ({
                     </div>
                     <canvas
                       ref={pkgCanvasRef}
-                      width={185}
-                      height={145}
-                      className="w-full h-[145px] rounded border border-[#2E3440]"
+                      width={400}
+                      height={320}
+                      className="w-full h-auto rounded border border-[#2E3440]"
                     />
                   </div>
                 </div>
+                <button onClick={() => onCustomFootprint(selected.library, selected.deviceset, selected.variant.name)} className="px-3 py-2 text-xs text-[#A6CFFF] border border-[#425875] rounded hover:bg-[#26384F]">
+                  Vlastní footprint a mapování pinů…
+                </button>
                 <div className="text-xs space-y-1.5 text-[#C5CCD6] bg-[#1D2128] border border-[#2E3440] rounded p-3">
                   <div className="font-semibold text-white font-mono-cad">{selected.deviceset.name}</div>
                   <div>{selected.deviceset.description}</div>
@@ -270,8 +294,12 @@ export const AddPartDialog: React.FC<AddPartDialogProps> = ({
           </div>
         </div>
 
-        <div className="px-4 py-3 bg-[#16191F] border-t border-[#2E3440] flex items-center justify-between text-xs">
-          <span className="text-[#8B95A5]">Tip: Dvojklikem nebo klávesou Enter součástku ihned vyberete (Pravé tlačítko = otočit)</span>
+        <div className="px-4 py-3 bg-[#16191F] border-t border-[#2E3440] order-3 flex flex-wrap gap-2 items-center justify-between text-xs">
+          <div className="flex items-center gap-3">
+            <button onClick={onManageLibraries} className="text-[#A6CFFF] hover:text-white">Správa knihoven</button>
+            <button onClick={() => { setExpandedLibs(Object.fromEntries(grouped.map(({ library }) => [library.id, false]))); setExpandedDevices({}); }} className="text-[#8B95A5] hover:text-white">Sbalit vše</button>
+            <span className="text-[#8B95A5] hidden lg:inline">Dvojklik nebo Enter vloží vybranou variantu.</span>
+          </div>
           <div className="flex items-center gap-2">
             <button onClick={onClose} className="px-4 py-1.5 bg-[#262C36] hover:bg-[#323A47] text-[#C5CCD6] font-medium rounded">
               Zrušit

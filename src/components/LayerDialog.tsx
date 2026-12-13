@@ -146,7 +146,7 @@ export const LayerDialog: React.FC<LayerDialogProps> = ({
 
   return (
     <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4">
-      <div className="w-full max-w-3xl bg-[#1E2229] border border-[#343B47] rounded-lg shadow-2xl overflow-hidden flex flex-col max-h-[86vh]">
+      <div role="dialog" aria-modal="true" aria-label="Správce vrstev" onKeyDown={(event) => { event.stopPropagation(); if (event.key === 'Escape') onClose(); }} className="w-full max-w-3xl bg-[#1E2229] border border-[#343B47] rounded-lg shadow-2xl overflow-hidden flex flex-col max-h-[86vh]">
         {/* Header */}
         <div className="px-4 py-3 bg-[#15181E] border-b border-[#2E3440] flex items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
@@ -263,6 +263,16 @@ export const LayerDialog: React.FC<LayerDialogProps> = ({
         </div>
 
         {/* Search, Category Filter & Batch Tools */}
+        <div className="px-4 py-2 flex flex-wrap items-center gap-3 text-[11px] border-b border-[#2E3440]">
+          <span className="text-[#8B95A5]">Výsledek filtru: {filteredLayers.length} vrstev</span>
+          <button className="text-[#A6CFFF] hover:text-white" onClick={() => onApplyVisibleLayerSet([...new Set([...layers.filter((layer) => layer.visible).map((layer) => layer.number), ...filteredLayers.map((layer) => layer.number)])], 'Zobrazit filtrované')}>Zobrazit filtrované</button>
+          <button className="text-[#A6CFFF] hover:text-white" onClick={() => {
+            const hidden = new Set(filteredLayers.map((layer) => layer.number));
+            onApplyVisibleLayerSet(layers.filter((layer) => layer.visible && !hidden.has(layer.number)).map((layer) => layer.number), 'Skrýt filtrované');
+          }}>Skrýt filtrované</button>
+          <button className="text-[#A6CFFF] hover:text-white" onClick={() => onApplyVisibleLayerSet(filteredLayers.map((layer) => layer.number), 'Pouze filtrované')}>Pouze filtrované</button>
+          <span className="text-amber-300/90">Skrytí ani zámek vrstvy nevypíná její Restrict / DRC pravidla.</span>
+        </div>
         <div className="px-4 py-2 bg-[#161920] border-b border-[#2E3440] flex flex-wrap items-center justify-between gap-2 text-xs">
           <div className="flex flex-wrap items-center gap-1">
             {CATEGORY_TABS.map((t) => (
@@ -287,6 +297,8 @@ export const LayerDialog: React.FC<LayerDialogProps> = ({
               <input
                 type="text"
                 value={search}
+                aria-label="Hledat vrstvu"
+                autoFocus
                 onChange={(e) => setSearch(e.target.value)}
                 placeholder="Hledat č. nebo název..."
                 className="w-44 bg-[#12151B] border border-[#343B47] rounded pl-7 pr-2 py-1 text-xs text-white focus:outline-none focus:border-[#58A6FF]"

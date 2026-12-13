@@ -13,7 +13,8 @@
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
     "test:access": "node --experimental-test-module-mocks --import tsx --test tests/access.test.mjs",
-    "test:library": "node --import tsx --test tests/library-variants.test.mjs"
+    "test:library": "node --import tsx --test tests/library-variants.test.mjs",
+    "test:routing": "node --import tsx --test tests/routing-restrict.test.mjs"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

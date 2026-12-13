@@ -66,8 +66,30 @@ Neodstraňujte volumes při běžné aktualizaci. Příkaz `docker compose down 
 
 EAGLE deviceset může obsahovat více variant zařízení s různými pouzdry a mapováním pinů. V dialogu **ADD** rozbalte součástku a vyberte variantu (např. rovný konektor nebo `/90`); hledání zahrnuje i názvy variant a pouzder. Variantu lze přepnout také v náhledu knihovny, editoru knihovny a inspektoru vložené součástky. Každá varianta má vlastní propojení pinů; u vícebranových zařízení vybírejte při úpravě CONNECT také bránu. XML import i export zachovávají všechny varianty. Starší projekty s názvem pouzdra místo identifikátoru varianty zůstávají čitelné.
 
+Dialog **ADD** se při každém otevření zobrazí se sbalenými knihovnami. Hledání odpovídající větve rozbalí; dostupný je filtr THT, SMD a součástek bez pouzdra, samostatné náhledy symbolu a pouzdra a tlačítko **Sbalit vše**.
+
+### Vlastní virtuální footprint
+
+V **ADD** vyberte součástku a otevřete **Vlastní footprint a mapování pinů**. U již vložené součástky použijte **Změnit / vlastní footprint** v inspektoru nebo **Pouzdro / vlastní footprint** v kontextovém menu desky. Lze přepnout původní variantu nebo vybrat pouzdro z jiné načtené knihovny:
+
+- Vyberte pin (včetně brány) vlevo a klikáním na pady nastavte jeho propojení. Jeden pin může být spojen s více pady; opakovaný klik propojení odebere.
+- **Přiřadit shodná jména** nahradí mapování podle jednoznačných shod názvů pinů a padů. Opakované názvy pinů různých bran přiřaďte ručně. Před použitím musí být přiřazeny všechny piny kromě NC.
+- **Upravit rozmístění padů** umožní vybrat pad a přesunout jej kliknutím do náhledu nebo zadáním X/Y v mm.
+- Vznikne projektová knihovna s vlastní variantou `CUSTOM`; původní knihovna, její varianty i jiné součástky se nemění. Pouzdro a mapování se ukládají do EAGLE XML projektu, včetně automatického ukládání a sdílení.
+- Na samostatné desce bez schématu lze stejně vybrat a upravit pouzdro, bez schématického mapování. Po změně pouzdra zůstávají staré trasy zachované; zkontrolujte Ratsnest a DRC a případně přeroutujte.
+
+### Vrstvy a pravidla routování
+
+Horní inženýrská lišta zpřístupňuje ADD, vrstvy, mřížku, třídy spojů, ERC/DRC a na desce také Ratsnest, autorouter a Ripup. Správce vrstev podporuje hledání, kategorie, zobrazení/skrytí filtrovaných vrstev, solo, ztlumení ostatních vrstev, barvy, zámky a vlastní presety.
+
+Ruční trasy i oblouky respektují `41 tRestrict`, `42 bRestrict` a frézování `46 Milling`. Prokovy navíc respektují `43 vRestrict`; kontroluje se celý průměr prokovu, nikoli jen jeho střed. Neplatné vložení se odmítne s upozorněním a nepřepne routovací vrstvu. Importované či přesunuté kolize najde DRC jako `DRC-RESTRICT`. Stejné zóny používá autorouter; platí i ve skrytých nebo zamčených vrstvách a uvnitř natočených/zrcadlených pouzder. Keepout 39/40 slouží pro umisťování součástek, nikoli jako zákaz měděných spojů.
+
+Pravým klikem na hranu polygonu nebo polygonové zóny otevřete **Vlastnosti polygonu**: vrstva, šířka a vrcholy; u měděného polygonu navíc signál, izolace, výplň, rozteč, priorita, thermals a ostrůvky.
+
 ## Ověření změn při vývoji
 
 Regresní testy výběru variant, pouzder, mapování pinů a exportu spusťte pomocí `npm run test:library`.
+
+`npm run test:routing` ověřuje restrict zóny, průměr prokovů, oblouky, transformace pouzder a respektování zákazů autorouterem.
 
 `npm run test:access` testuje skutečné API a migrace nad vloženým PostgreSQL enginem PGlite bez externí databáze. Obsahuje souběžné nastavení správce, izolaci dat, ověření přihlášení/CSRF a rozlišení prohlížecích a editačních odkazů. Dále spusťte `npm run lint`, `npm run build` a `npm run build:server`.

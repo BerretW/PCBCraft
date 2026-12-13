@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { getDeviceVariants, resolveDeviceVariant, updateDeviceVariant } from '../src/engine/deviceVariants.ts';
-import { findDeviceSet, syncSchematicToBoard } from '../src/engine/eagleCadOps.ts';
+import { findDeviceSet, mergePlacementLibraries, syncSchematicToBoard } from '../src/engine/eagleCadOps.ts';
 import { serializeLibraryToXml, serializeSchematicToXml } from '../src/engine/eagleXml.ts';
 import { createSampleProject } from '../src/data/sampleProject.ts';
+import { createCustomFootprintLibrary, validateCustomFootprint } from '../src/engine/customFootprints.ts';
 
 function fixture(device = '/90') {
   const symbol = { name: 'HEADER', wires: [], rects: [], circles: [], texts: [],
@@ -98,4 +99,60 @@ test('legacy package-name selections and libraries without explicit variants rem
   assert.equal(getDeviceVariants(legacy)[0].name, '');
   const updated = updateDeviceVariant(legacy, '', { connects: [] });
   assert.match(serializeLibraryToXml({ ...library, devicesets: { [ds.name]: updated } }), /<technology name="HEADER"\/>/);
+});
+
+test('virtual footprints keep gate-qualified multi-pad maps, original variants and project-local geometry', () => {
+  const { ds, library, project } = fixture();
+  const before = structuredClone(library);
+  const pkg = structuredClone(library.packages.ANGLED);
+  pkg.pads[0].x = 12.5;
+  const connects = [{ gate: 'A', pin: '1', pad: '1 2' }, { gate: 'B', pin: '1', pad: '2' }];
+  const custom = createCustomFootprintLibrary(library, ds, pkg, connects, 'test');
+  const customDs = Object.values(custom.devicesets)[0];
+  const variant = resolveDeviceVariant(customDs);
+  assert.equal(variant.name, 'CUSTOM');
+  assert.deepEqual(customDs.variants.slice(1), ds.variants);
+  assert.equal(custom.packages[variant.packageName].pads[0].x, 12.5);
+  assert.deepEqual(library, before);
+  project.schematic.parts[0] = { ...project.schematic.parts[0], library: custom.name, deviceset: customDs.name, device: variant.name };
+  project.schematic.parts.push({ ...project.schematic.parts[0], name: 'J2', library: 'pinhead', deviceset: ds.name, device: '/90' });
+  project.schematic.parts.push({ ...project.schematic.parts[0], name: 'J3', library: 'missing-library', deviceset: ds.name, device: '/90' });
+  const synced = syncSchematicToBoard(project, [custom, library]);
+  assert.equal(synced.board.elements[0].packageName, variant.packageName);
+  assert.equal(synced.board.elements[1].packageName, 'ANGLED');
+  assert.equal(synced.board.elements[2].packageName, 'ANGLED');
+  assert.deepEqual(synced.board.signals[0].contactrefs, [{ element: 'J1', pad: '1' }, { element: 'J1', pad: '2' }]);
+  const xml = serializeSchematicToXml(synced, [custom, library]);
+  assert.match(xml, /library="virtual_test".*device="CUSTOM"/);
+  assert.match(xml, /<connect gate="A" pin="1" pad="1 2"\/>/);
+  assert.match(xml, /name="ANGLED_CUSTOM"/);
+  assert.match(xml, /x="12.5"/);
+});
+
+test('virtual footprints reject incomplete or invalid mappings without mutating their source', () => {
+  const { ds, library } = fixture();
+  const pkg = library.packages.STRAIGHT;
+  for (const connects of [[], [{ gate: 'A', pin: '1', pad: 'missing' }], [
+    { gate: 'A', pin: '1', pad: '1' }, { gate: 'A', pin: '1', pad: '2' }, { gate: 'B', pin: '1', pad: '2' },
+  ]]) {
+    assert.ok(validateCustomFootprint(library, ds, pkg, connects).length);
+    assert.throws(() => createCustomFootprintLibrary(library, ds, pkg, connects, 'bad'));
+  }
+  assert.ok(validateCustomFootprint(library, ds, { ...pkg, pads: [{ ...pkg.pads[0], x: NaN }] }, ds.connects).length);
+});
+
+test('placement lists merge embedded and installed libraries without duplicate names or losing USE settings', () => {
+  const { library, ds } = fixture();
+  const builtin = { ...structuredClone(library), id: 'builtin', builtIn: true };
+  builtin.devicesets.EXTRA = { ...structuredClone(ds), name: 'EXTRA' };
+  const embedded = { ...structuredClone(library), id: 'embedded', name: 'PINHEAD', packages: { ANGLED: library.packages.ANGLED } };
+  embedded.devicesets[ds.name].description = 'Project-specific pinout';
+  const before = structuredClone([builtin, embedded]);
+  const active = [{ ...builtin, enabled: false }];
+  const merged = mergePlacementLibraries([embedded, builtin], active);
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].enabled, false);
+  assert.equal(findDeviceSet(merged, 'pinhead', ds.name, 'A', '/90').deviceset.description, 'Project-specific pinout');
+  assert.equal(findDeviceSet(merged, 'pinhead', 'EXTRA', 'A', '').pkg.name, 'STRAIGHT');
+  assert.deepEqual([builtin, embedded], before);
 });

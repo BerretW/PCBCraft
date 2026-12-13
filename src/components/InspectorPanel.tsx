@@ -80,6 +80,7 @@ interface InspectorPanelProps {
     updates: { newName?: string; value?: string; x?: number; y?: number; rot?: number; mirrored?: boolean; locked?: boolean }
   ) => void;
   onChangePartPackage?: (partName: string, newPackageName: string) => void;
+  onOpenFootprint?: (partName: string) => void;
   onSmashElement?: (elementName: string) => void;
   onInvokeGate?: (partName: string, gateName: string) => void;
   onOpenInvokeModal?: (partName: string) => void;
@@ -141,6 +142,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   onSelectNet,
   onUpdatePartProp,
   onChangePartPackage,
+  onOpenFootprint,
   onSmashElement,
   onInvokeGate,
   onOpenInvokeModal,
@@ -879,6 +881,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                           </div>
                         );
                       })()}
+                      {onOpenFootprint && <button onClick={() => onOpenFootprint(part.name)} className="w-full mt-2 py-1.5 px-2 text-[11px] text-[#A6CFFF] border border-[#425875] rounded hover:bg-[#26384F]">Změnit / vlastní footprint…</button>}
                     </div>
                   </div>
 

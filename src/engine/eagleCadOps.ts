@@ -181,6 +181,24 @@ export function findDeviceSet(
   };
 }
 
+export function mergePlacementLibraries(libraries: EagleLibrary[], activeLibraries: EagleLibrary[]): EagleLibrary[] {
+  const keyOf = (library: EagleLibrary) => library.name.replace(/\.lbr$/i, '').toLowerCase();
+  const enabled = new Map([...sortLibrariesByPriority(activeLibraries)].reverse().map((library) => [keyOf(library), library.enabled]));
+  const merged = new Map<string, EagleLibrary>();
+  for (const library of sortLibrariesByPriority(libraries)) {
+    const key = keyOf(library);
+    const previous = merged.get(key);
+    merged.set(key, {
+      ...library, ...previous,
+      enabled: enabled.get(key) ?? library.enabled,
+      packages: { ...library.packages, ...previous?.packages },
+      symbols: { ...library.symbols, ...previous?.symbols },
+      devicesets: { ...library.devicesets, ...previous?.devicesets },
+    });
+  }
+  return [...merged.values()];
+}
+
 export function findPackage(libraries: EagleLibrary[], libName: string, pkgName: string): EaglePackage | undefined {
   const clean = libName.replace(/\.lbr$/i, '').toLowerCase();
   const ordered = sortLibrariesByPriority(libraries);
@@ -1705,16 +1723,7 @@ export function runDrc(project: EagleProject, libraries: EagleLibrary[]): RuleVi
   if (restrictZones.length > 0) {
     for (const sig of board.signals) {
       for (const w of sig.wires) {
-        if (w.layer !== 1 && w.layer !== 16) continue;
-        const margin = (w.width || 0.254) / 2;
-        const hitZone = restrictZones.find((z) => {
-          const blocks = w.layer === 1 ? z.blocksTop : z.blocksBottom;
-          if (!blocks) return false;
-          // Plated slotted holes (Layer 46 Milling inside a component's own pad, e.g. USB-C shield / DC jack)
-          // belong to that pad's copper and MUST NOT trigger DRC-RESTRICT for the pad's own signal.
-          if (z.layer === 46 && z.platedSlotSignal && z.platedSlotSignal === sig.name) return false;
-          return segmentTouchesRestrictZone(w.x1, w.y1, w.x2, w.y2, margin, z);
-        });
+        const hitZone = findTraceRestrictZone(restrictZones, w, sig.name);
         if (hitZone) {
           violations.push({
             id: `drc_restrict_wire_${w.id}`,
@@ -1728,12 +1737,7 @@ export function runDrc(project: EagleProject, libraries: EagleLibrary[]): RuleVi
         }
       }
       for (const v of sig.vias) {
-        const margin = (v.diameter || 0.7) / 2;
-        const hitZone = restrictZones.find((z) => {
-          if (!z.blocksVias && !z.blocksTop && !z.blocksBottom) return false;
-          if (z.layer === 46 && z.platedSlotSignal && z.platedSlotSignal === sig.name) return false;
-          return pointTouchesRestrictZone(v.x, v.y, margin, z);
-        });
+        const hitZone = findViaRestrictZone(restrictZones, v, sig.name);
         if (hitZone) {
           violations.push({
             id: `drc_restrict_via_${v.id}`,
@@ -1799,6 +1803,38 @@ export interface BoardRestrictZone {
   x2?: number;
   y2?: number;
   width?: number;
+}
+
+export function findTraceRestrictZone(
+  zones: BoardRestrictZone[],
+  wire: Pick<EagleWire, 'x1' | 'y1' | 'x2' | 'y2' | 'width' | 'layer' | 'curve'>,
+  signal: string
+): BoardRestrictZone | undefined {
+  if (wire.layer < 1 || wire.layer > 16) return undefined;
+  const theta = Math.abs(wire.curve || 0) < 0.05 ? 0 : Math.abs(Math.max(-359.5, Math.min(359.5, wire.curve || 0))) * Math.PI / 180;
+  const radius = theta > 0 ? Math.hypot(wire.x2 - wire.x1, wire.y2 - wire.y1) / (2 * Math.sin(theta / 2)) : 0;
+  // Bound chord approximation error to 0.005 mm and include it in the collision margin.
+  const segments = radius > 0 ? Math.min(4096, Math.max(18, Math.ceil(theta / (2 * Math.acos(Math.max(-1, 1 - 0.005 / radius)))))) : 18;
+  const arcTolerance = radius > 0 ? radius * (1 - Math.cos(theta / segments / 2)) : 0;
+  const points = computeEagleArcPoints(wire.x1, wire.y1, wire.x2, wire.y2, wire.curve, segments);
+  return zones.find((zone) => {
+    if (!(zone.layer === 46 || (wire.layer === 1 && zone.blocksTop) || (wire.layer === 16 && zone.blocksBottom))) return false;
+    if (zone.layer === 46 && zone.platedSlotSignal === signal) return false;
+    return points.slice(1).some((point, index) =>
+      segmentTouchesRestrictZone(points[index].x, points[index].y, point.x, point.y, (wire.width || 0.254) / 2 + arcTolerance, zone));
+  });
+}
+
+export function findViaRestrictZone(
+  zones: BoardRestrictZone[],
+  via: { x: number; y: number; diameter: number },
+  signal: string
+): BoardRestrictZone | undefined {
+  return zones.find((zone) => {
+    if (!zone.blocksVias && !zone.blocksTop && !zone.blocksBottom) return false;
+    if (zone.layer === 46 && zone.platedSlotSignal === signal) return false;
+    return pointTouchesRestrictZone(via.x, via.y, (via.diameter || 0.7) / 2, zone);
+  });
 }
 
 function restrictLayerLabel(layer: number): string {

@@ -408,6 +408,23 @@ export const TopBar: React.FC<TopBarProps> = ({
       </div>
 
       {/* Authentic EAGLE Action Toolbar + Command Line */}
+      {(mode === 'schematic' || mode === 'board') && (
+        <div role="toolbar" aria-label="Inženýrské nástroje" className="flex flex-wrap items-center gap-1 px-3 py-1 bg-[#15181E] border-b border-[#343B47] text-[11px] text-[#C5CCD6]">
+          <button onClick={onOpenAddDialog} title="Přidat součástku (ADD)" className="px-2 py-1 hover:bg-[#2A303C] rounded text-[#A6CFFF]">ADD</button>
+          <span className="h-4 border-l border-[#343B47] mx-1" />
+          <button onClick={onOpenLayerDialog} title="Viditelnost, barvy, zámky a filtry vrstev (DISPLAY)" className="px-2 py-1 hover:bg-[#2A303C] rounded">Vrstvy</button>
+          <button onClick={onOpenGridDialog} title="Mřížka a jednotky (GRID)" className="px-2 py-1 hover:bg-[#2A303C] rounded">Mřížka</button>
+          <button onClick={onOpenNetClasses} title="Třídy spojů, clearance a diferenciální páry (CLASS)" className="px-2 py-1 hover:bg-[#2A303C] rounded">Třídy spojů</button>
+          <span className="h-4 border-l border-[#343B47] mx-1" />
+          {project.hasSchematic !== false && <button onClick={onRunErc} title="Elektrická kontrola schématu" className="px-2 py-1 hover:bg-[#2A303C] rounded">ERC</button>}
+          <button onClick={onOpenDrcDialog} title="Návrhová pravidla a kontrola desky" className="px-2 py-1 hover:bg-[#2A303C] rounded">DRC</button>
+          {mode === 'board' && <>
+            <button onClick={onRunRatsnest} title="Přepočítat airwires a polygony (RATSNEST)" className="px-2 py-1 hover:bg-[#2A303C] rounded">Ratsnest</button>
+            <button onClick={onRunAutorouter} title="Automatické routování se zvolenými pravidly a vrstvami" className="px-2 py-1 hover:bg-[#2A303C] rounded text-[#A6CFFF]">Autorouter</button>
+            <button onClick={onRipupAll} title="Odstranit všechny routované spoje (RIPUP ;)" className="px-2 py-1 hover:bg-[#2A303C] rounded text-red-300">Ripup vše</button>
+          </>}
+        </div>
+      )}
       <div className="h-9 bg-[#1B1F27] border-b border-[#2E3440] px-2.5 flex items-center justify-between gap-2.5 text-xs">
         <div className="flex items-center gap-1 shrink-0">
           <button

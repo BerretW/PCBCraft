@@ -1,11 +1,19 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { resolveDeviceVariant } from './engine/deviceVariants';
+import { createCustomFootprintLibrary } from './engine/customFootprints';
+import { FootprintDialog, type FootprintRequest } from './components/FootprintDialog';
+import { PolygonDialog, type PolygonTarget } from './components/PolygonDialog';
 import { AuthDialog } from './components/AuthDialog';
 import { ShareProjectDialog } from './components/ShareProjectDialog';
 import { STANDARD_EAGLE_LIBRARIES } from './data/standardLibraries';
 import { createSampleProject, SAMPLE_PROJECT_TEMPLATES } from './data/sampleProject';
 import {
   findPackage,
+  findDeviceSet,
+  mergePlacementLibraries,
+  collectBoardRestrictZones,
+  findTraceRestrictZone,
+  findViaRestrictZone,
   getDefaultElementAttributeTemplates,
   getNextPartName,
   moveBoardGroupContinuous,
@@ -71,6 +79,7 @@ import {
   STANDARD_EAGLE_LAYERS,
   type BoardLayerPreset,
   type BoardTool,
+  type EagleConnect,
   type EagleDeviceSet,
   type EagleDifferentialPair,
   type EagleDrcSettings,
@@ -79,6 +88,7 @@ import {
   type EagleLibrary,
   type EagleNetClass,
   type EagleNetRuleOverride,
+  type EaglePackage,
   type EaglePartAttachment,
   type EaglePolygonConfig,
   type EagleProject,
@@ -265,6 +275,8 @@ export default function App({ initialUser }: { initialUser: AuthUser }) {
 
   // Modals & Toast Feedback
   const [addDialogOpen, setAddDialogOpen] = useState(false);
+  const [footprintRequest, setFootprintRequest] = useState<FootprintRequest | null>(null);
+  const [polygonTarget, setPolygonTarget] = useState<PolygonTarget | null>(null);
   const [gitModalOpen, setGitModalOpen] = useState(false);
   const [gitModalTab, setGitModalTab] = useState<'settings' | 'push' | 'pull' | 'history'>('push');
   const [camModalOpen, setCamModalOpen] = useState(false);
@@ -318,6 +330,7 @@ export default function App({ initialUser }: { initialUser: AuthUser }) {
     for (const l of builtInLibraries) map.set(l.id, l);
     return Array.from(map.values());
   }, [projectEmbeddedLibraries, cloudLibraries, builtInLibraries]);
+  const placementLibraries = useMemo(() => mergePlacementLibraries(editorLibraries, allLibraries), [editorLibraries, allLibraries]);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -542,7 +555,7 @@ export default function App({ initialUser }: { initialUser: AuthUser }) {
   );
 
   const mutateProject = useCallback(
-    (updater: (prev: EagleProject) => EagleProject, recordHistory = true) => {
+    (updater: (prev: EagleProject) => EagleProject, recordHistory = true, saveLibraries?: EagleLibrary[]) => {
       setProject((prev) => {
         if (recordHistory) {
           setHistoryPast((past) => [...past.slice(-29), prev]);
@@ -559,7 +572,7 @@ export default function App({ initialUser }: { initialUser: AuthUser }) {
           if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
           setCloudSyncState('saving');
           saveTimerRef.current = window.setTimeout(() => {
-            void triggerCloudAndGitSave(next, editorLibraries);
+            void triggerCloudAndGitSave(next, saveLibraries || editorLibraries);
           }, 1400);
         }
         return next;
@@ -1527,6 +1540,65 @@ export default function App({ initialUser }: { initialUser: AuthUser }) {
       return syncSchematicToBoard(next, editorLibraries);
     });
     showToast(`Varianta / pouzdro součástky ${partName} změněno na ${deviceOrPackageName || '(výchozí)'}`);
+  };
+
+  const queueAddPart = (library: EagleLibrary, deviceset: EagleDeviceSet, deviceName: string) => {
+    setPendingAddPart({ library, deviceset, deviceName });
+    setAddDialogOpen(false);
+    if (project.hasSchematic === false) {
+      setBoardTool('add');
+      setMode('board');
+    } else {
+      setSchematicTool('add');
+      setMode('schematic');
+    }
+  };
+
+  const handleOpenFootprint = (partName: string) => {
+    const part = project.schematic.parts.find((candidate) => candidate.name === partName);
+    if (project.hasSchematic !== false && part) {
+      const source = findDeviceSet(editorLibraries, part.library, part.deviceset, undefined, part.device);
+      if (source) {
+        setFootprintRequest({ library: source.library, deviceset: source.deviceset, deviceName: part.device, partName });
+        return;
+      }
+    } else {
+      const element = project.board.elements.find((candidate) => candidate.name === partName);
+      const pkg = element && findPackage(editorLibraries, element.library, element.packageName);
+      const library = pkg && editorLibraries.find((lib) => Object.values(lib.packages).includes(pkg));
+      if (element && pkg && library) {
+        const deviceset: EagleDeviceSet = { name: pkg.name, prefix: '', description: pkg.description || '', symbolName: '', packageName: pkg.name, connects: [] };
+        setFootprintRequest({ library, deviceset, deviceName: '', partName });
+        return;
+      }
+    }
+    showToast(`Knihovna součástky ${partName} není dostupná. Nejprve ji načtěte.`);
+  };
+
+  const handleApplyCustomFootprint = (request: FootprintRequest, pkg: EaglePackage, connects: EagleConnect[]) => {
+    const library = createCustomFootprintLibrary(request.library, request.deviceset, pkg, connects, crypto.randomUUID().replace(/-/g, ''));
+    const deviceset = Object.values(library.devicesets)[0];
+    const variant = resolveDeviceVariant(deviceset);
+    const libraries = [library, ...editorLibraries];
+    setProjectEmbeddedLibraries((previous) => [...previous, library]);
+    if (request.partName) {
+      mutateProject((previous) => {
+        if (previous.hasSchematic === false) {
+          return {
+            ...previous,
+            board: { ...previous.board, elements: previous.board.elements.map((element) => element.name === request.partName
+              ? { ...element, library: library.name, packageName: variant.packageName } : element) },
+          };
+        }
+        return syncSchematicToBoard({
+          ...previous,
+          schematic: { ...previous.schematic, parts: previous.schematic.parts.map((part) => part.name === request.partName
+            ? { ...part, library: library.name, deviceset: deviceset.name, device: variant.name } : part) },
+        }, libraries);
+      }, true, libraries);
+      showToast(`Vlastní footprint součástky ${request.partName} uložen do projektu. Zkontrolujte DRC.`);
+    } else queueAddPart(library, deviceset, variant.name);
+    setFootprintRequest(null);
   };
 
   const handleAddSchematicPlainWire = (x1: number, y1: number, x2: number, y2: number, layer = 94) => {
@@ -2529,63 +2601,42 @@ export default function App({ initialUser }: { initialUser: AuthUser }) {
     }));
   };
 
-  const handleAddTraceSegment = (
-    signalName: string,
-    x1: number,
-    y1: number,
-    x2: number,
-    y2: number,
-    layer: number,
-    width: number,
-    curve?: number
-  ) => {
-    mutateProject((prev) => {
-      const exists = prev.board.signals.some((s) => s.name === signalName);
-      const wire = {
-        id: `tr_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
-        x1,
-        y1,
-        x2,
-        y2,
-        width,
-        layer,
-        ...(curve && Math.abs(curve) > 0.1 ? { curve } : {}),
-      };
-      const nextSignals = exists
-        ? prev.board.signals.map((s) => (s.name === signalName ? { ...s, wires: [...s.wires, wire] } : s))
-        : [...prev.board.signals, { name: signalName, contactrefs: [], wires: [wire], vias: [], polygons: [] }];
-      return { ...prev, board: { ...prev.board, signals: nextSignals } };
-    });
-  };
-
   const handleAddTraceSegmentsBatch = (
     signalName: string,
     segments: CurvedSegmentSpec[],
     layer: number,
     width: number
   ) => {
-    if (segments.length === 0) return;
+    if (segments.length === 0) return true;
+    if (!Number.isFinite(width) || width <= 0 || !Number.isInteger(layer) || layer < 1 || layer > 16 ||
+      segments.some((segment) => [segment.x1, segment.y1, segment.x2, segment.y2, segment.curve ?? 0].some((value) => !Number.isFinite(value)))) {
+      showToast('Trasa nevložena: zadejte platnou šířku, souřadnice a měděnou vrstvu 1–16.');
+      return false;
+    }
+    const stamp = Date.now().toString(36);
+    const newWires = segments
+      .filter((segment) => Math.hypot(segment.x2 - segment.x1, segment.y2 - segment.y1) > 0.02)
+      .map((segment, index) => ({
+        ...segment,
+        id: `tr_${stamp}_${index}_${Math.random().toString(36).slice(2, 5)}`,
+        width, layer,
+        curve: segment.curve && Math.abs(segment.curve) > 0.1 ? segment.curve : undefined,
+      }));
+    if (newWires.length === 0) return true;
+    const zones = collectBoardRestrictZones(project.board, editorLibraries);
+    const zone = newWires.map((wire) => findTraceRestrictZone(zones, wire, signalName)).find(Boolean);
+    if (zone) {
+      showToast(`Trasa nevložena: zakázaná zóna ${zone.layer} ${zone.layerName}.`);
+      return false;
+    }
     mutateProject((prev) => {
       const exists = prev.board.signals.some((s) => s.name === signalName);
-      const stamp = Date.now().toString(36);
-      const newWires = segments
-        .filter((seg) => Math.hypot(seg.x2 - seg.x1, seg.y2 - seg.y1) > 0.02)
-        .map((seg, idx) => ({
-          id: `tr_${stamp}_${idx}_${Math.random().toString(36).slice(2, 5)}`,
-          x1: seg.x1,
-          y1: seg.y1,
-          x2: seg.x2,
-          y2: seg.y2,
-          width,
-          layer,
-          ...(seg.curve && Math.abs(seg.curve) > 0.1 ? { curve: seg.curve } : {}),
-        }));
-      if (newWires.length === 0) return prev;
       const nextSignals = exists
         ? prev.board.signals.map((s) => (s.name === signalName ? { ...s, wires: [...s.wires, ...newWires] } : s))
         : [...prev.board.signals, { name: signalName, contactrefs: [], wires: newWires, vias: [], polygons: [] }];
       return { ...prev, board: { ...prev.board, signals: nextSignals } };
     });
+    return true;
   };
 
   const handleConvertBoardToHandDrawn = (style: 'rounded' | 'hand_drawn') => {
@@ -2613,14 +2664,25 @@ export default function App({ initialUser }: { initialUser: AuthUser }) {
   };
 
   const handleAddVia = (signalName: string, x: number, y: number) => {
+    const rules = resolveSignalRules(project, signalName, routeConfig);
+    const diameter = Math.max(routeConfig.viaDiameterMm, rules.viaDiameterMm);
+    const drill = Math.max(routeConfig.viaDrillMm, rules.viaDrillMm);
+    if (![x, y, diameter, drill].every(Number.isFinite) || drill <= 0 || diameter < drill) {
+      showToast('Prokov nevložen: zadejte platné souřadnice, vrtání a vnější průměr.');
+      return false;
+    }
+    const zone = findViaRestrictZone(collectBoardRestrictZones(project.board, editorLibraries), { x, y, diameter }, signalName);
+    if (zone) {
+      showToast(`Prokov nevložen: zakázaná zóna ${zone.layer} ${zone.layerName}.`);
+      return false;
+    }
     mutateProject((prev) => {
-      const sigRules = resolveSignalRules(prev, signalName, routeConfig);
       const via = {
         id: `via_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
         x,
         y,
-        drill: Math.max(routeConfig.viaDrillMm, sigRules.viaDrillMm),
-        diameter: Math.max(routeConfig.viaDiameterMm, sigRules.viaDiameterMm),
+        drill,
+        diameter,
         extent: '1-16',
         shape: routeConfig.viaShape,
       };
@@ -2630,6 +2692,7 @@ export default function App({ initialUser }: { initialUser: AuthUser }) {
         : [...prev.board.signals, { name: signalName, contactrefs: [], wires: [], vias: [via], polygons: [] }];
       return { ...prev, board: { ...prev.board, signals: nextSignals } };
     });
+    return true;
   };
 
   const handleAddPolygonPour = (vertices: { x: number; y: number }[], layer: number) => {
@@ -4687,6 +4750,7 @@ export default function App({ initialUser }: { initialUser: AuthUser }) {
               onSelectNet={setHighlightedNetName}
               onUpdatePartProp={handleUpdatePartProp}
               onChangePartPackage={handleChangePartPackage}
+              onOpenFootprint={handleOpenFootprint}
               onInvokeGate={handleStartPlaceInvokedGate}
               onOpenInvokeModal={handleOpenInvokeModal}
               onOpenPartAttachments={handleOpenPartAttachments}
@@ -4742,6 +4806,13 @@ export default function App({ initialUser }: { initialUser: AuthUser }) {
                 setSelectedPartName(name);
                 if (name) setSelectedBoardTrace(null);
               }}
+              onOpenFootprint={handleOpenFootprint}
+              onOpenPolygonProperties={(polygonId, signal) => {
+                const polygon = signal === undefined ? project.board.plainPolygons?.find((polygon) => polygon.id === polygonId)
+                  : project.board.signals.find((candidate) => candidate.name === signal)?.polygons.find((polygon) => polygon.id === polygonId);
+                if (polygon) setPolygonTarget({ polygon, signal });
+                else showToast('Polygon již není v projektu dostupný.');
+              }}
               onSelectTrace={(trace) => {
                 setSelectedBoardTrace(trace);
                 if (trace) setSelectedPartName(null);
@@ -4751,7 +4822,6 @@ export default function App({ initialUser }: { initialUser: AuthUser }) {
               onRotateElement={handleRotateElement}
               onMirrorElement={handleMirrorElement}
               onToggleElementLock={handleToggleElementLock}
-              onAddTraceSegment={handleAddTraceSegment}
               onAddTraceSegmentsBatch={handleAddTraceSegmentsBatch}
               onConvertBoardToHandDrawn={handleConvertBoardToHandDrawn}
               onAddVia={handleAddVia}
@@ -4873,6 +4943,7 @@ export default function App({ initialUser }: { initialUser: AuthUser }) {
               onSelectNet={setHighlightedNetName}
               onUpdatePartProp={handleUpdatePartProp}
               onChangePartPackage={handleChangePartPackage}
+              onOpenFootprint={handleOpenFootprint}
               onSmashElement={handleSmashElement}
               onInvokeGate={handleStartPlaceInvokedGate}
               onOpenInvokeModal={handleOpenInvokeModal}
@@ -4925,21 +4996,46 @@ export default function App({ initialUser }: { initialUser: AuthUser }) {
       )}
 
       {/* Dialogs */}
-      <AddPartDialog
-        open={addDialogOpen}
-        libraries={allLibraries}
-        onClose={() => setAddDialogOpen(false)}
-        onSelectDevice={(library, deviceset, deviceName) => {
-          setPendingAddPart({ library, deviceset, deviceName });
-          if (project.hasSchematic === false) {
-            setBoardTool('add');
-            setMode('board');
-          } else {
-            setSchematicTool('add');
-            setMode('schematic');
-          }
+      {polygonTarget && <PolygonDialog
+        target={polygonTarget}
+        layers={layers}
+        signals={project.board.signals.map((signal) => signal.name)}
+        onClose={() => setPolygonTarget(null)}
+        onApply={(polygon, signalName) => {
+          if (signalName !== undefined && !signalName) { showToast('Vyplňte signál polygonu.'); return; }
+          mutateProject((previous) => {
+            if (polygonTarget.signal === undefined) return { ...previous, board: { ...previous.board, plainPolygons: previous.board.plainPolygons?.map((candidate) => candidate.id === polygonTarget.polygon.id ? polygon : candidate) } };
+            const signals = previous.board.signals.map((signal) => ({ ...signal, polygons: signal.name === polygonTarget.signal ? signal.polygons.filter((candidate) => candidate.id !== polygonTarget.polygon.id) : signal.polygons }));
+            const destination = signals.find((signal) => signal.name === signalName);
+            if (destination) destination.polygons = [...destination.polygons, polygon];
+            else signals.push({ name: signalName!, contactrefs: [], wires: [], vias: [], polygons: [polygon] });
+            return { ...previous, board: { ...previous.board, signals } };
+          });
+          setPolygonTarget(null);
+          showToast('Vlastnosti polygonu uloženy. Spusťte Ratsnest / DRC pro kontrolu.');
         }}
+      />}
+      <AddPartDialog
+        open={addDialogOpen && !footprintRequest}
+        libraries={placementLibraries}
+        onClose={() => setAddDialogOpen(false)}
+        onSelectDevice={queueAddPart}
+        onCustomFootprint={(library, deviceset, deviceName) => setFootprintRequest({ library, deviceset, deviceName })}
+        onManageLibraries={() => { setAddDialogOpen(false); setMode('control-panel'); }}
       />
+
+      {footprintRequest && <FootprintDialog
+        request={footprintRequest}
+        libraries={placementLibraries}
+        onClose={() => setFootprintRequest(null)}
+        onVariant={(deviceName) => {
+          if (footprintRequest.partName) handleChangePartPackage(footprintRequest.partName, project.hasSchematic === false
+            ? resolveDeviceVariant(footprintRequest.deviceset, deviceName).packageName : deviceName);
+          else queueAddPart(footprintRequest.library, footprintRequest.deviceset, deviceName);
+          setFootprintRequest(null);
+        }}
+        onCustom={(pkg, connects) => handleApplyCustomFootprint(footprintRequest, pkg, connects)}
+      />}
 
       <GitSyncModal
         open={gitModalOpen}
