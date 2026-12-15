@@ -56,6 +56,35 @@ test('Ratsnest respects SMD sides and the edited extent of blind/buried vias', (
   assert.match(validateVia({ ...via, extent: '16-1' }, project.board), /Rozsah/);
 });
 
+test('DRC uses a placed footprint Dimension outline instead of the default board rectangle', () => {
+  const { project, libraries } = fixture();
+  project.board.plainWires = [];
+  project.board.elements = [
+    { id: 'frame', name: 'FRAME1', library: 'test', packageName: 'FRAME', x: 0, y: 0, rot: 0, mirrored: false, value: '' },
+    { id: 'inside', name: 'R1', library: 'test', packageName: 'SMD', x: -18, y: 32, rot: 0, mirrored: false, value: '' },
+    { id: 'outside', name: 'R2', library: 'test', packageName: 'SMD', x: -55, y: 32, rot: 0, mirrored: false, value: '' },
+  ];
+  project.board.signals = [];
+  const vertices = box(-50, -10, 50, 90);
+  libraries[0].packages.FRAME = {
+    name: 'FRAME', pads: [], smds: [], holes: [], rects: [], circles: [], texts: [],
+    wires: vertices.map((point, index) => ({
+      id: `frame${index}`,
+      x1: point.x,
+      y1: point.y,
+      x2: vertices[(index + 1) % vertices.length].x,
+      y2: vertices[(index + 1) % vertices.length].y,
+      width: 0.15,
+      layer: 20,
+    })),
+  };
+
+  assert.deepEqual(
+    runDrc(project, libraries).filter(violation => violation.code === 'DRC-DIMENSION').map(violation => violation.targetName),
+    ['R2'],
+  );
+});
+
 test('partially routed airwires start at the connected trace endpoint instead of the original pad', () => {
   const { project, libraries } = fixture();
   project.board.signals[0].wires = [{ id: 'partial', x1: 8, y1: 15, x2: 20, y2: 15, layer: 1, width: 0.3 }];

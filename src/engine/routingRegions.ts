@@ -15,6 +15,10 @@ export function parseRoutingRegionRules(value: unknown): NonNullable<EaglePolygo
     if (value.traceStyle !== 'standard' && value.traceStyle !== 'rounded' && value.traceStyle !== 'hand_drawn') throw new Error('Neplatný styl tras oblasti autorouteru.');
     rules.traceStyle = value.traceStyle;
   }
+  if ('traceDirection' in value && value.traceDirection !== undefined) {
+    if (value.traceDirection !== 'horizontal' && value.traceDirection !== 'vertical') throw new Error('Neplatný směr tras oblasti autorouteru.');
+    rules.traceDirection = value.traceDirection;
+  }
   return rules;
 }
 
@@ -26,7 +30,53 @@ export function getRoutingRegions(board: EagleBoard) {
       kind: 'polygon', layer: 46, layerName: `limits${polygon.layer - 200}`,
       blocksTop: true, blocksBottom: true, blocksVias: true, vertices: polygon.vertices,
     } satisfies BoardRestrictZone,
+    bounds: polygon.vertices.reduce((bounds, point) => ({
+      minX: Math.min(bounds.minX, point.x),
+      maxX: Math.max(bounds.maxX, point.x),
+      minY: Math.min(bounds.minY, point.y),
+      maxY: Math.max(bounds.maxY, point.y),
+    }), { minX: Infinity, maxX: -Infinity, minY: Infinity, maxY: -Infinity }),
   }));
+}
+
+type RoutingRegion = ReturnType<typeof getRoutingRegions>[number];
+
+function segmentPassesThroughRegion(x1: number, y1: number, x2: number, y2: number, region: RoutingRegion): boolean {
+  const minX = Math.min(x1, x2);
+  const maxX = Math.max(x1, x2);
+  const minY = Math.min(y1, y2);
+  const maxY = Math.max(y1, y2);
+  if (maxX < region.bounds.minX || minX > region.bounds.maxX ||
+    maxY < region.bounds.minY || minY > region.bounds.maxY) return false;
+
+  const dx = x2 - x1;
+  const dy = y2 - y1;
+  const sampleCount = Math.max(1, Math.ceil(Math.hypot(dx, dy) / 0.25));
+  for (let index = 0; index < sampleCount; index++) {
+    const t = (index + 0.5) / sampleCount;
+    if (pointTouchesRestrictZone(x1 + dx * t, y1 + dy * t, 0, region.zone)) return true;
+  }
+  return false;
+}
+
+export function isRegionalTraceDirectionAllowed(
+  regions: ReturnType<typeof getRoutingRegions>,
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number
+): boolean {
+  const dx = x2 - x1;
+  const dy = y2 - y1;
+  const horizontal = Math.abs(dy) < 1e-5;
+  const vertical = Math.abs(dx) < 1e-5;
+
+  for (const region of regions) {
+    const direction = region.rules.traceDirection;
+    if (direction && segmentPassesThroughRegion(x1, y1, x2, y2, region) &&
+      (direction === 'horizontal' ? !horizontal : !vertical)) return false;
+  }
+  return true;
 }
 
 export function findViaRoutingRegion(board: EagleBoard, via: { x: number; y: number; diameter: number }) {
@@ -40,7 +90,10 @@ export function regionalMinWidth(board: EagleBoard, wire: EagleWire): number {
 }
 
 export function regionalTraceStyle(board: EagleBoard, wire: EagleWire, fallback: 'standard' | 'rounded' | 'hand_drawn' = 'standard') {
-  const region = getRoutingRegions(board).filter(region => region.rules.traceStyle &&
+  const regions = getRoutingRegions(board);
+  if (regions.some(region => region.rules.traceDirection &&
+    segmentPassesThroughRegion(wire.x1, wire.y1, wire.x2, wire.y2, region))) return 'standard';
+  const region = regions.filter(region => region.rules.traceStyle &&
     pointTouchesRestrictZone((wire.x1 + wire.x2) / 2, (wire.y1 + wire.y2) / 2, 0, region.zone))
     .sort((a, b) => b.polygon.layer - a.polygon.layer)[0];
   return region?.rules.traceStyle ?? fallback;

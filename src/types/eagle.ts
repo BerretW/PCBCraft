@@ -394,6 +394,7 @@ export interface EaglePolygon {
     noVias: boolean;
     minWidthMm?: number;
     traceStyle?: AutorouterTraceStyle;
+    traceDirection?: 'horizontal' | 'vertical';
   };
 }
 

@@ -64,6 +64,7 @@ import {
   type SchematicExtraGroupMoves,
 } from '../engine/eagleCadOps';
 import { resolveSignalRules } from '../engine/netRules';
+import { resolveDeviceVariant } from '../engine/deviceVariants';
 import { estimateRichTextHitBoxMm, renderRichTextCanvas } from '../engine/richTextRender';
 import { CanvasHoverCard, type HoverCardInfo, type HoverCardTag } from './CanvasHoverCard';
 
@@ -1088,19 +1089,33 @@ export const SchematicCanvas: React.FC<SchematicCanvasProps> = ({
             ctx.stroke();
           }
 
-          const showPinName = pin.visible !== 'off' && pin.visible !== 'pad' && pin.length !== 'point';
-          if (showPinName && camera.scale >= 2.2) {
+          const variant = found?.deviceset ? resolveDeviceVariant(found.deviceset, deviceName) : null;
+          const padNumbers = (variant?.connects || [])
+            .filter((connect) => (!gateName || connect.gate === gateName) && connect.pin === pin.name)
+            .flatMap((connect) => connect.pad.trim().split(/\s+/))
+            .filter((padNumber) => Boolean(padNumber));
+          const padSuffix = padNumbers.length ? ` (${padNumbers.join(', ')})` : '';
+          const pinLabel =
+            pin.visible === 'off'
+              ? ''
+              : pin.visible === 'pad'
+              ? padNumbers.join(', ')
+              : pin.visible === 'both'
+              ? `${pin.name}${padSuffix}`
+              : `${pin.name}${padSuffix}`;
+          const showPinLabel = pinLabel && pin.visible !== 'off' && pin.length !== 'point';
+          if (showPinLabel && camera.scale >= 2.2) {
             ctx.fillStyle = darkCanvas ? '#CBD5E1' : '#334155';
             const pinFontPx = Math.max(4.5, Math.min(260, 1.2 * camera.scale));
             ctx.font = `500 ${pinFontPx}px "IBM Plex Mono", monospace`;
             const dx = sEnd.sx - sStart.sx;
             const dy = sEnd.sy - sStart.sy;
-            const tw = ctx.measureText(pin.name).width;
+            const tw = ctx.measureText(pinLabel).width;
             const pinGap = Math.max(2.5, 0.35 * camera.scale);
             const tx =
               sEnd.sx + (dx > 1 ? pinGap : dx < -1 ? -tw - pinGap : -tw / 2);
             const ty = sEnd.sy + (dy > 1 ? pinFontPx + pinGap * 0.4 : dy < -1 ? -pinGap : pinFontPx * 0.35);
-            ctx.fillText(pin.name, tx, ty);
+            ctx.fillText(pinLabel, tx, ty);
           }
         }
 

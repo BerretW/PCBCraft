@@ -3,7 +3,9 @@ import test from 'node:test';
 import { createSampleProject } from '../src/data/sampleProject.ts';
 import { collectBoardRestrictZones, findTraceRestrictZone, findViaRestrictZone, runDrc, computeEagleArcPoints, transformPoint } from '../src/engine/eagleCadOps.ts';
 import { boardOutline, subtractCopper, wireCopper } from '../src/engine/copperPour.ts';
-import { runSmartAutorouterAsync, runSmartAutorouterSync } from '../src/engine/smartAutorouter.ts';
+import { buildAutorouterVariants, compareAutorouterQuality, runSmartAutorouterAsync, runSmartAutorouterSync, simplifyOctilinearPath } from '../src/engine/smartAutorouter.ts';
+import { serializeBoardToXml } from '../src/engine/eagleXml.ts';
+import { getRoutingRegions, isRegionalTraceDirectionAllowed, parseRoutingRegionRules } from '../src/engine/routingRegions.ts';
 
 function fixture() {
   const project = createSampleProject();
@@ -18,6 +20,91 @@ function fixture() {
   project.board.signals = [{ name: 'TEST', wires: [], vias: [], contactrefs: [], polygons: [] }];
   return project;
 }
+
+test('autorouter prefers fully connected results over fewer vias', () => {
+  assert.ok(compareAutorouterQuality(
+    { unroutedCount: 0, drcCopperViolations: 2, viaCount: 120, totalLengthMm: 1800 },
+    { unroutedCount: 1, drcCopperViolations: 0, viaCount: 2, totalLengthMm: 20 },
+  ) < 0);
+  const completionVariant = buildAutorouterVariants({
+    topDirection: '-', bottomDirection: '|', effort: 'medium',
+  }).find(variant => variant.id === 'var_congested');
+  assert.equal(completionVariant?.viaCostMult, 0.15);
+});
+
+test('octilinear path simplification removes zigzags without collapsing across vias', () => {
+  const nodes = [
+    { lIdx: 0, x: 0, y: 0 },
+    { lIdx: 0, x: 1, y: 0 },
+    { lIdx: 0, x: 1, y: 1 },
+    { lIdx: 0, x: 2, y: 1 },
+    { lIdx: 0, x: 2, y: 2 },
+    { lIdx: 1, x: 2, y: 2 },
+    { lIdx: 1, x: 3, y: 2 },
+  ];
+  assert.deepEqual(simplifyOctilinearPath(nodes, () => true), [nodes[0], nodes[4], nodes[5], nodes[6]]);
+
+  const angledNodes = [
+    { lIdx: 0, x: 0, y: 0 },
+    { lIdx: 0, x: 1, y: 0 },
+    { lIdx: 0, x: 1, y: 1 },
+    { lIdx: 0, x: 2, y: 1 },
+    { lIdx: 0, x: 3, y: 1 },
+  ];
+  assert.deepEqual(simplifyOctilinearPath(angledNodes, () => true), [
+    angledNodes[0], { lIdx: 0, x: 2, y: 0 }, angledNodes[4],
+  ]);
+});
+
+test('directional routing region rules validate, serialize, and constrain trace directions', () => {
+  const horizontalRules = parseRoutingRegionRules({ noVias: false, traceDirection: 'horizontal' });
+  assert.equal(horizontalRules.traceDirection, 'horizontal');
+  assert.throws(() => parseRoutingRegionRules({ noVias: false, traceDirection: 'diagonal' }));
+  const project = fixture();
+  project.board.plainPolygons = [{
+    id: 'horizontal', layer: 201, width: 0.1, isolate: 0, vertices: [
+      { x: 10, y: 10 }, { x: 20, y: 10 }, { x: 20, y: 20 }, { x: 10, y: 20 },
+    ], routingRules: horizontalRules,
+  }];
+  const xml = serializeBoardToXml(project, []);
+  assert.match(xml, /PCBCraft-routing:\{"noVias":false,"traceDirection":"horizontal"\}/);
+
+  const regions = getRoutingRegions(project.board);
+  assert.equal(isRegionalTraceDirectionAllowed(regions, 12, 15, 18, 15), true);
+  assert.equal(isRegionalTraceDirectionAllowed(regions, 15, 12, 15, 18), false);
+  assert.equal(isRegionalTraceDirectionAllowed(regions, 12, 12, 18, 18), false);
+  assert.equal(isRegionalTraceDirectionAllowed(regions, 22, 12, 22, 18), true);
+});
+
+test('autorouter routes in the allowed horizontal and vertical directions', () => {
+  for (const traceDirection of ['horizontal', 'vertical']) {
+    const project = fixture();
+    const pkg = { name: 'SMD', pads: [], holes: [], wires: [], rects: [], circles: [], texts: [],
+      smds: [{ name: '1', x: 0, y: 0, dx: 1, dy: 1, layer: 1 }] };
+    const library = { id: 'test', name: 'test', enabled: true, description: '', packages: { SMD: pkg }, symbols: {}, devicesets: {} };
+    const horizontal = traceDirection === 'horizontal';
+    const endpoints = horizontal ? [{ x: 10, y: 20 }, { x: 30, y: 20 }] : [{ x: 20, y: 10 }, { x: 20, y: 30 }];
+    project.board.elements = endpoints.map(({ x, y }, index) => ({
+      id: `e${index}`, name: `U${index}`, library: 'test', packageName: 'SMD', x, y, rot: 0, mirrored: false,
+    }));
+    project.board.signals[0].contactrefs = [{ element: 'U0', pad: '1' }, { element: 'U1', pad: '1' }];
+    project.board.plainPolygons = [{
+      id: traceDirection, layer: 201, width: 0.1, isolate: 0, vertices: [
+        { x: 16, y: 14 }, { x: 24, y: 14 }, { x: 24, y: 26 }, { x: 16, y: 26 },
+      ], routingRules: { noVias: false, traceDirection },
+    }];
+
+    const result = runSmartAutorouterSync(project, [library], {
+      effort: 'low', routingGridMm: 0.5, topDirection: 'any', bottomDirection: 'off',
+      activeCopperLayers: [1], optimizeTraces: true,
+    });
+    assert.equal(result.unroutedCount, 0);
+    const regions = getRoutingRegions(result.project.board);
+    const wires = result.project.board.signals[0].wires;
+    assert.ok(wires.length);
+    assert.ok(wires.every(wire => isRegionalTraceDirectionAllowed(regions, wire.x1, wire.y1, wire.x2, wire.y2)), JSON.stringify(wires));
+  }
+});
 
 test('vRestrict checks the whole via diameter and DRC reports imported violations', () => {
   const project = fixture();

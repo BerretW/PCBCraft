@@ -18,6 +18,7 @@ import {
   runDrc,
   transformPoint,
 } from '../engine/eagleCadOps';
+import { boardOutline, COPPER_SCALE } from '../engine/copperPour';
 import { computeSignalCopperLengthMm, getProjectDiffPairs } from '../engine/netRules';
 
 interface VariantBoardPreviewProps {
@@ -63,6 +64,7 @@ export const VariantBoardPreview: React.FC<VariantBoardPreviewProps> = ({
 
   const [layerFilter, setLayerFilter] = useState<LayerFilter>('all');
   const [showParts, setShowParts] = useState(true);
+  const [showDimensions, setShowDimensions] = useState(true);
   const [showAirwires, setShowAirwires] = useState(true);
   const [highlightSpecial, setHighlightSpecial] = useState(true);
   const [camera, setCamera] = useState({ offsetX: 0, offsetY: 0, scale: 8 });
@@ -80,6 +82,13 @@ export const VariantBoardPreview: React.FC<VariantBoardPreviewProps> = ({
 
   const airwires = useMemo(() => computeAirwires(board, libraries, undefined, project), [board, libraries, project]);
   const drcViolations = useMemo(() => runDrc(project, libraries), [project, libraries]);
+  const dimensionOutline = useMemo(
+    () => boardOutline(board, libraries, false).map(path => path.map(point => ({
+      x: point.X / COPPER_SCALE,
+      y: point.Y / COPPER_SCALE,
+    }))),
+    [board, libraries]
+  );
 
   const diffPairSignals = useMemo(() => {
     const s = new Set<string>();
@@ -132,11 +141,8 @@ export const VariantBoardPreview: React.FC<VariantBoardPreviewProps> = ({
       if (y > maxY) maxY = y;
     };
 
-    for (const w of board.plainWires) {
-      if (w.layer === 20) {
-        pushPt(w.x1, w.y1);
-        pushPt(w.x2, w.y2);
-      }
+    for (const path of dimensionOutline) {
+      for (const point of path) pushPt(point.x, point.y);
     }
     for (const el of board.elements) {
       pushPt(el.x - 2, el.y - 2);
@@ -157,7 +163,7 @@ export const VariantBoardPreview: React.FC<VariantBoardPreviewProps> = ({
       maxY = board.heightMm || 40;
     }
     return { minX, minY, maxX, maxY };
-  }, [board]);
+  }, [board, dimensionOutline]);
 
   const fitToBoard = useCallback(() => {
     const container = containerRef.current;
@@ -252,14 +258,17 @@ export const VariantBoardPreview: React.FC<VariantBoardPreviewProps> = ({
     ctx.stroke();
 
     // 2. Board substrate subtle fill
-    const dimWires = board.plainWires.filter((pw) => pw.layer === 20);
-    if (dimWires.length >= 3) {
-      const dMinX = Math.min(...dimWires.flatMap((dw) => [dw.x1, dw.x2]));
-      const dMaxX = Math.max(...dimWires.flatMap((dw) => [dw.x1, dw.x2]));
-      const dMinY = Math.min(...dimWires.flatMap((dw) => [dw.y1, dw.y2]));
-      const dMaxY = Math.max(...dimWires.flatMap((dw) => [dw.y1, dw.y2]));
+    if (showDimensions && dimensionOutline.length) {
+      ctx.beginPath();
+      for (const path of dimensionOutline) {
+        path.forEach((point, index) => {
+          if (index === 0) ctx.moveTo(toSx(point.x), toSy(point.y));
+          else ctx.lineTo(toSx(point.x), toSy(point.y));
+        });
+        ctx.closePath();
+      }
       ctx.fillStyle = 'rgba(16, 29, 26, 0.55)';
-      ctx.fillRect(toSx(dMinX), toSy(dMaxY), (dMaxX - dMinX) * camera.scale, (dMaxY - dMinY) * camera.scale);
+      ctx.fill('evenodd');
     }
 
     const layerOrderBottomToTop = [16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1];
@@ -545,22 +554,18 @@ export const VariantBoardPreview: React.FC<VariantBoardPreviewProps> = ({
       ctx.stroke();
     }
 
-    // 8. Board Outline (Layer 20 Dimension)
-    ctx.strokeStyle = '#F59E0B';
-    ctx.lineWidth = 1.6;
-    for (const dw of dimWires) {
-      if (dw.curve && Math.abs(dw.curve) > 0.1) {
-        const pts = computeEagleArcPoints(dw.x1, dw.y1, dw.x2, dw.y2, dw.curve, 20);
+    // 8. Board Outline (Layer 20 Dimension), including placed frame footprints
+    if (showDimensions) {
+      ctx.strokeStyle = '#F59E0B';
+      ctx.lineWidth = 1.8;
+      for (const path of dimensionOutline) {
+        if (!path.length) continue;
         ctx.beginPath();
-        pts.forEach((p, idx) => {
-          if (idx === 0) ctx.moveTo(toSx(p.x), toSy(p.y));
-          else ctx.lineTo(toSx(p.x), toSy(p.y));
+        path.forEach((point, index) => {
+          if (index === 0) ctx.moveTo(toSx(point.x), toSy(point.y));
+          else ctx.lineTo(toSx(point.x), toSy(point.y));
         });
-        ctx.stroke();
-      } else {
-        ctx.beginPath();
-        ctx.moveTo(toSx(dw.x1), toSy(dw.y1));
-        ctx.lineTo(toSx(dw.x2), toSy(dw.y2));
+        ctx.closePath();
         ctx.stroke();
       }
     }
@@ -584,9 +589,11 @@ export const VariantBoardPreview: React.FC<VariantBoardPreviewProps> = ({
     camera,
     layerFilter,
     showParts,
+    showDimensions,
     showAirwires,
     highlightSpecial,
     airwires,
+    dimensionOutline,
     hoveredTrace,
     diffPairSignals,
     project.netRuleOverrides,
@@ -732,6 +739,20 @@ export const VariantBoardPreview: React.FC<VariantBoardPreviewProps> = ({
           })}
 
           <div className="h-3.5 w-px bg-[#2E3440] mx-0.5" />
+
+          <button
+            type="button"
+            aria-pressed={showDimensions}
+            onClick={() => setShowDimensions((value) => !value)}
+            title="Zobrazit/skrýt obrys desky z Layer 20 Dimension"
+            className={`px-1.5 py-0.5 rounded border transition-colors ${
+              showDimensions
+                ? 'bg-amber-950/60 border-amber-500/60 text-amber-200'
+                : 'bg-[#171B22] border-[#29303C] text-[#64748B]'
+            }`}
+          >
+            20 Dimension
+          </button>
 
           <button
             type="button"

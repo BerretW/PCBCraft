@@ -49,7 +49,14 @@ export function PolygonDialog({ target, layers, signals, onClose, onApply }: Pro
           <label className="block">Styl tras<select aria-label="Lokální styl tras" className={fieldClass} value={polygon.routingRules?.traceStyle ?? ''} onChange={event => setPolygon({ ...polygon, routingRules: { noVias: true, ...polygon.routingRules, traceStyle: event.target.value ? event.target.value as NonNullable<EaglePolygon['routingRules']>['traceStyle'] : undefined } })}>
             <option value="">Globální nastavení</option><option value="standard">Standardní</option><option value="rounded">Zaoblený</option><option value="hand_drawn">Hand-drawn</option>
           </select></label>
-          <p className="text-[#8B95A5]">Platí na všech měděných vrstvách i při skrytí oblasti. Při překryvu se zákazy sčítají a použije větší šířka; styl určuje vyšší číslo limits. Styl je preference, bezpečné odstupy mají přednost.</p>
+          <label className="block">Povolený směr tras<select aria-label="Povolený směr tras" className={fieldClass} value={polygon.routingRules?.traceDirection ?? ''} onChange={event => setPolygon({ ...polygon, routingRules: {
+            noVias: polygon.routingRules?.noVias ?? true,
+            ...polygon.routingRules,
+            traceDirection: event.target.value === 'horizontal' || event.target.value === 'vertical' ? event.target.value : undefined,
+          } })}>
+            <option value="">Bez omezení</option><option value="horizontal">Pouze vodorovně</option><option value="vertical">Pouze svisle</option>
+          </select></label>
+          <p className="text-[#8B95A5]">Platí na všech měděných vrstvách i při skrytí oblasti. Směr je závazný uvnitř zóny; při překryvu musí trasa vyhovět všem směrům. Zákazy se sčítají a použije se větší šířka; styl určuje vyšší číslo limits.</p>
         </fieldset>}
       </div>
       <div className="px-4 pb-4">

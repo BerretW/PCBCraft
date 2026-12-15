@@ -34,7 +34,7 @@ import {
   resolveSignalRules,
 } from './netRules';
 import { applyHandDrawnStyleToBoard } from './handDrawnTraces';
-import { applyRegionalWidths, findViaRoutingRegion, getRoutingRegions, regionalTraceStyle } from './routingRegions';
+import { applyRegionalWidths, findViaRoutingRegion, getRoutingRegions, isRegionalTraceDirectionAllowed, regionalTraceStyle } from './routingRegions';
 import { boardOutline, collectCopperContacts, COPPER_SCALE, intersectCopper, offsetCopper, wireCopper } from './copperPour';
 
 // ============================================================================
@@ -87,6 +87,78 @@ export interface VariantSpec {
   ordering: 'short-first' | 'bus-grouped' | 'congested-first' | 'long-first';
   viaCostMult: number;
   strategyLabel: string;
+}
+
+type RouteQuality = Pick<AutorouterVariantResult, 'unroutedCount' | 'drcCopperViolations' | 'viaCount' | 'totalLengthMm'>;
+
+export function compareAutorouterQuality(a: RouteQuality, b: RouteQuality): number {
+  return (
+    a.unroutedCount - b.unroutedCount ||
+    (a.drcCopperViolations ?? 0) - (b.drcCopperViolations ?? 0) ||
+    a.viaCount - b.viaCount ||
+    a.totalLengthMm - b.totalLengthMm
+  );
+}
+
+export function simplifyOctilinearPath(
+  nodes: Array<{ lIdx: number; x: number; y: number }>,
+  canShortcut: (start: { lIdx: number; x: number; y: number }, end: { lIdx: number; x: number; y: number }) => boolean,
+  maxLookahead = 96
+): Array<{ lIdx: number; x: number; y: number }> {
+  if (nodes.length <= 2) return nodes;
+  const simplified = [nodes[0]];
+  let current = 0;
+
+  while (current < nodes.length - 1) {
+    const start = nodes[current];
+    let lastOnLayer = current;
+    while (lastOnLayer + 1 < nodes.length && nodes[lastOnLayer + 1].lIdx === start.lIdx) lastOnLayer++;
+
+    let next = current + 1;
+    let replacement = [nodes[next]];
+    for (let candidate = Math.min(lastOnLayer, current + maxLookahead); candidate > current + 1; candidate--) {
+      const end = nodes[candidate];
+      const signedDx = end.x - start.x;
+      const signedDy = end.y - start.y;
+      const dx = Math.abs(signedDx);
+      const dy = Math.abs(signedDy);
+      const octilinear = dx < 0.02 || dy < 0.02 || Math.abs(dx - dy) < 0.04;
+      if (octilinear && canShortcut(start, end)) {
+        next = candidate;
+        replacement = [end];
+        break;
+      }
+      if (octilinear) continue;
+
+      const diagonal = Math.min(dx, dy);
+      const midpoints = [
+        dx >= dy
+          ? { lIdx: start.lIdx, x: start.x + Math.sign(signedDx) * (dx - diagonal), y: start.y }
+          : { lIdx: start.lIdx, x: start.x, y: start.y + Math.sign(signedDy) * (dy - diagonal) },
+        {
+          lIdx: start.lIdx,
+          x: start.x + Math.sign(signedDx) * diagonal,
+          y: start.y + Math.sign(signedDy) * diagonal,
+        },
+      ];
+      for (const midpoint of midpoints) {
+        if (
+          Math.hypot(midpoint.x - start.x, midpoint.y - start.y) < 0.02 ||
+          Math.hypot(end.x - midpoint.x, end.y - midpoint.y) < 0.02
+        ) continue;
+        if (canShortcut(start, midpoint) && canShortcut(midpoint, end)) {
+          next = candidate;
+          replacement = [midpoint, end];
+          break;
+        }
+      }
+      if (next === candidate) break;
+    }
+
+    simplified.push(...replacement);
+    current = next;
+  }
+  return simplified;
 }
 
 export interface SmartAutorouterCallbacks {
@@ -289,12 +361,12 @@ export function buildAutorouterVariants(cfg: EagleRouteConfig): VariantSpec[] {
     },
     {
       id: 'var_congested',
-      label: 'Varianta 4: Husté IC piny (Escape-First)',
+      label: 'Varianta 4: Dokončení spojů (flexibilní VIA)',
       topDirection: '*',
       bottomDirection: '*',
       ordering: 'congested-first',
-      viaCostMult: 0.72,
-      strategyLabel: 'Priorita hustých pouzder + nižší cena Via',
+      viaCostMult: 0.15,
+      strategyLabel: 'Přednost dokončení spojů před počtem VIA',
     },
     {
       id: 'var_min_via',
@@ -532,6 +604,8 @@ export function solveSingleVariant(
     ...baseProject.board,
     signals: workingSignals,
   };
+  const routingRegions = getRoutingRegions(workingBoard);
+  const directionalRoutingRegions = routingRegions.filter(region => region.rules.traceDirection);
   const preExistingProject: EagleProject = {
     ...baseProject,
     board: {
@@ -1514,7 +1588,7 @@ export function solveSingleVariant(
   ];
 
   const viaCellRadius = Math.max(0, Math.ceil((cfg.viaDiameterMm / 2 - baseTraceRadius) / step));
-  const effViaCost = Math.max(4, Math.round((cfg.viaCost || 14) * spec.viaCostMult));
+  const effViaCost = Math.max(1, Math.round((cfg.viaCost || 14) * spec.viaCostMult));
 
   // Pre-resolve per-signal rules (Net Classes, per-net overrides, Differential Pairs, High-Speed groups)
   const rulesBySigName = new Map<string, ResolvedSignalRules>();
@@ -2373,6 +2447,9 @@ export function solveSingleVariant(
           const nx = cx + dir.dx;
           const ny = cy + dir.dy;
           if (nx < boxMinGx || nx > boxMaxGx || ny < boxMinGy || ny > boxMaxGy) continue;
+          if (directionalRoutingRegions.length && !isRegionalTraceDirectionAllowed(
+            directionalRoutingRegions, toWorldX(cx), toWorldY(cy), toWorldX(nx), toWorldY(ny)
+          )) continue;
 
           let extra: number;
           if (d === 0) extra = cRight;
@@ -2409,8 +2486,11 @@ export function solveSingleVariant(
               stepCost *= dir.dy === 0 ? nonPrefOrth : nonPrefDiag;
             }
           }
-          if (prev >= 0 && (prevDx !== dir.dx || prevDy !== dir.dy)) {
-            stepCost += taskRules.noRightAngles ? 0.14 : 0.22;
+          if (prev >= 0 && !prevWasVia && (prevDx !== dir.dx || prevDy !== dir.dy)) {
+            const previousLength = Math.hypot(prevDx, prevDy);
+            const nextLength = Math.hypot(dir.dx, dir.dy);
+            const cosine = (prevDx * dir.dx + prevDy * dir.dy) / (previousLength * nextLength);
+            stepCost += 0.95 * (1 - cosine);
           }
 
           const tentativeG = currG + stepCost + extra;
@@ -3128,6 +3208,7 @@ export function solveSingleVariant(
     strictClearance: number
   ): boolean => {
     const r = width / 2;
+    if (directionalRoutingRegions.length && !isRegionalTraceDirectionAllowed(directionalRoutingRegions, x1, y1, x2, y2)) return false;
     if (mainOutline) {
       const startInside = pointInPolygon(x1, y1, mainOutline);
       const endInside = pointInPolygon(x2, y2, mainOutline);
@@ -5999,11 +6080,24 @@ export function solveSingleVariant(
               const cx = rem - cy * locCols;
               const cG = locG[curr];
               const lOff = cL * locLayerSize;
+              let prevDx = 0;
+              let prevDy = 0;
+              const prev = locParent[curr];
+              if (prev >= 0 && ((prev / locLayerSize) | 0) === cL) {
+                const prevRem = prev - cL * locLayerSize;
+                const prevY = (prevRem / locCols) | 0;
+                const prevX = prevRem - prevY * locCols;
+                prevDx = cx - prevX;
+                prevDy = cy - prevY;
+              }
 
               for (let d = 0; d < 8; d++) {
                 const nx = cx + DIRS[d].dx;
                 const ny = cy + DIRS[d].dy;
                 if (nx < 0 || nx >= locCols || ny < 0 || ny >= locRows) continue;
+                if (directionalRoutingRegions.length && !isRegionalTraceDirectionAllowed(
+                  directionalRoutingRegions, lToWx(cx), lToWy(cy), lToWx(nx), lToWy(ny)
+                )) continue;
                 const nIdx = lOff + ny * locCols + nx;
                 if (locClosed[nIdx] || locObs[nIdx] === 1) continue;
                 if (d >= 4) {
@@ -6015,7 +6109,14 @@ export function solveSingleVariant(
                     continue;
                   }
                 }
-                const nG = cG + DIRS[d].baseCost;
+                let nG = cG + DIRS[d].baseCost;
+                if ((prevDx !== 0 || prevDy !== 0) &&
+                  (prevDx !== DIRS[d].dx || prevDy !== DIRS[d].dy)) {
+                  const previousLength = Math.hypot(prevDx, prevDy);
+                  const nextLength = Math.hypot(DIRS[d].dx, DIRS[d].dy);
+                  const cosine = (prevDx * DIRS[d].dx + prevDy * DIRS[d].dy) / (previousLength * nextLength);
+                  nG += 0.95 * (1 - cosine);
+                }
                 if (nG < locG[nIdx]) {
                   locG[nIdx] = nG;
                   locParent[nIdx] = curr;
@@ -6077,12 +6178,27 @@ export function solveSingleVariant(
               y: exactEnd.y,
             };
 
+            const routingNodes = simplifyOctilinearPath(rawNodes, (start, end) => {
+              const layer = activeLayers[start.lIdx];
+              return isRegionalTraceDirectionAllowed(directionalRoutingRegions, start.x, start.y, end.x, end.y) &&
+                isSegmentClean(start.x, start.y, end.x, end.y, layer, tryW, sigId, Math.max(clearance, sigRules.clearanceMm)) &&
+                computeWireDrcDeficit({
+                  id: 'ar_p6g_simplify',
+                  x1: start.x,
+                  y1: start.y,
+                  x2: end.x,
+                  y2: end.y,
+                  width: tryW,
+                  layer,
+                }, sig.name, tryW, undefined) <= 0;
+            });
+
             // Merge collinear segments on same layer and emit vias
             const pTag = ++patchIdCounter;
             const newWires: EagleWire[] = [];
             const newVias: EagleVia[] = [];
-            let segStart = rawNodes[0];
-            let prevNd = rawNodes[1];
+            let segStart = routingNodes[0];
+            let prevNd = routingNodes[1];
             let wCnt = 0;
             let vCnt = 0;
             const emitWire = (a: { lIdx: number; x: number; y: number }, b: { lIdx: number; x: number; y: number }) => {
@@ -6097,8 +6213,8 @@ export function solveSingleVariant(
                 layer: activeLayers[a.lIdx],
               });
             };
-            for (let k = 2; k < rawNodes.length; k++) {
-              const cur = rawNodes[k];
+            for (let k = 2; k < routingNodes.length; k++) {
+              const cur = routingNodes[k];
               if (cur.lIdx !== prevNd.lIdx) {
                 emitWire(segStart, prevNd);
                 newVias.push({
@@ -6133,7 +6249,8 @@ export function solveSingleVariant(
             // Exact DRC verification of every wire and via before committing!
             let allClean = true;
             for (const w of newWires) {
-              if (computeWireDrcDeficit(w, sig.name, w.width, undefined) > 0) {
+              if (!isRegionalTraceDirectionAllowed(directionalRoutingRegions, w.x1, w.y1, w.x2, w.y2) ||
+                computeWireDrcDeficit(w, sig.name, w.width, undefined) > 0) {
                 allClean = false;
                 break;
               }
@@ -6592,13 +6709,7 @@ export async function runSmartAutorouterAsync(
     [...completed].sort((a, b) => {
       if (a.status === 'done' && b.status !== 'done') return -1;
       if (b.status === 'done' && a.status !== 'done') return 1;
-      if (b.completionPct !== a.completionPct) return b.completionPct - a.completionPct;
-      if (a.unroutedCount !== b.unroutedCount) return a.unroutedCount - b.unroutedCount;
-      if ((a.drcCopperViolations ?? 0) !== (b.drcCopperViolations ?? 0)) {
-        return (a.drcCopperViolations ?? 0) - (b.drcCopperViolations ?? 0);
-      }
-      if (a.viaCount !== b.viaCount) return a.viaCount - b.viaCount;
-      return a.totalLengthMm - b.totalLengthMm;
+      return compareAutorouterQuality(a, b);
     });
 
   const detectedCores = getDetectedCpuCores();
@@ -6922,11 +7033,7 @@ export function runSmartAutorouterSync(
     const res = solveSingleVariant(project, libraries, cfg, spec);
     if (
       !bestRes ||
-      res.unroutedCount < bestRes.unroutedCount ||
-      (res.unroutedCount === bestRes.unroutedCount && res.viaCount < bestRes.viaCount) ||
-      (res.unroutedCount === bestRes.unroutedCount &&
-        res.viaCount === bestRes.viaCount &&
-        res.totalLengthMm < bestRes.totalLengthMm)
+      compareAutorouterQuality(res, bestRes) < 0
     ) {
       bestRes = res;
       bestLabel = spec.label;

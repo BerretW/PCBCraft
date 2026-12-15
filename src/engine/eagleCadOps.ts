@@ -15,7 +15,7 @@ import type {
 } from '../types/eagle';
 import { runSmartAutorouterSync } from './smartAutorouter';
 import { resolveDeviceVariant } from './deviceVariants';
-import { COPPER_SCALE, clipCopper, copperIslands, collectCopperContacts, computeCopperPours, intersectCopper, offsetCopper, type CopperPour } from './copperPour';
+import { COPPER_SCALE, boardOutline, clipCopper, copperIslands, collectCopperContacts, computeCopperPours, intersectCopper, offsetCopper, type CopperPour } from './copperPour';
 import { findViaRoutingRegion, regionalMinWidth } from './routingRegions';
 import {
   computeClassCalculatedImpedanceOhm,
@@ -568,6 +568,22 @@ export function runDrc(project: EagleProject, libraries: EagleLibrary[]): RuleVi
     });
   }
 
+  const dimensionOutline = boardOutline(board, libraries, false);
+  const dimensionOutlineContains = (x: number, y: number): boolean => {
+    const px = x * COPPER_SCALE;
+    const py = y * COPPER_SCALE;
+    let inside = false;
+    for (const path of dimensionOutline) {
+      for (let i = 0, j = path.length - 1; i < path.length; j = i++) {
+        const a = path[i];
+        const b = path[j];
+        if ((a.Y > py) !== (b.Y > py) && px < ((b.X - a.X) * (py - a.Y)) / (b.Y - a.Y) + a.X) {
+          inside = !inside;
+        }
+      }
+    }
+    return inside;
+  };
   const dimWires = board.plainWires.filter((w) => w.layer === 20);
   let dimMinX = 0;
   let dimMinY = 0;
@@ -591,7 +607,10 @@ export function runDrc(project: EagleProject, libraries: EagleLibrary[]): RuleVi
   }
 
   for (const el of board.elements) {
-    if (el.x < dimMinX - 0.5 || el.y < dimMinY - 0.5 || el.x > dimMaxX + 0.5 || el.y > dimMaxY + 0.5) {
+    const outsideOutline = dimensionOutline.length
+      ? !dimensionOutlineContains(el.x, el.y)
+      : el.x < dimMinX - 0.5 || el.y < dimMinY - 0.5 || el.x > dimMaxX + 0.5 || el.y > dimMaxY + 0.5;
+    if (outsideOutline) {
       violations.push({
         id: `drc_oob_${el.name}`,
         severity: 'error',

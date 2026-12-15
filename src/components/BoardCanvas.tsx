@@ -1526,7 +1526,7 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
               const longSpan = Math.max(rw, rh);
               const shortSpan = Math.min(rw, rh);
               const detailed = shortSpan >= 24 && longSpan >= 32;
-              const label = smdSig || smd.name;
+              const label = smd.name;
               const fontPx = Math.min(14, Math.max(7, Math.min(shortSpan * (detailed ? 0.35 : 0.64), (longSpan * 1.45) / Math.max(2, label.length))));
               ctx.font = `700 ${fontPx}px "IBM Plex Mono", monospace`;
               ctx.textAlign = 'center';
@@ -1537,8 +1537,8 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
               ctx.fillStyle = smdHi ? '#FEF08A' : '#FFFFFF';
               ctx.fillText(label, 0, detailed ? fontPx * 0.55 : 0, Math.max(8, longSpan - 2));
               if (detailed && smdSig) {
-                ctx.strokeText(smd.name, 0, -fontPx * 0.65, longSpan - 2);
-                ctx.fillText(smd.name, 0, -fontPx * 0.65, longSpan - 2);
+                ctx.strokeText(smdSig, 0, -fontPx * 0.65, longSpan - 2);
+                ctx.fillText(smdSig, 0, -fontPx * 0.65, longSpan - 2);
               }
               ctx.restore();
             }
@@ -1644,12 +1644,12 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
               const ly = rOuter >= 16 ? sc.sy + fontPx * 1.1 : sc.sy - rOuter - 1.5;
               ctx.lineWidth = 2.6;
               ctx.strokeStyle = 'rgba(8, 11, 15, 0.94)';
-              ctx.strokeText(padSig || pad.name, sc.sx, ly);
+              ctx.strokeText(pad.name, sc.sx, ly);
               ctx.fillStyle = padHi ? '#FEF08A' : '#E2E8F0';
-              ctx.fillText(padSig || pad.name, sc.sx, ly);
+              ctx.fillText(pad.name, sc.sx, ly);
               if (rOuter >= 16 && padSig) {
-                ctx.strokeText(pad.name, sc.sx, sc.sy - fontPx * 0.1);
-                ctx.fillText(pad.name, sc.sx, sc.sy - fontPx * 0.1);
+                ctx.strokeText(padSig, sc.sx, sc.sy - fontPx * 0.1);
+                ctx.fillText(padSig, sc.sx, sc.sy - fontPx * 0.1);
               }
               ctx.restore();
             }
