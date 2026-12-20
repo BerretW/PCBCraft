@@ -505,6 +505,7 @@ export interface AutorouterVariantResult {
   ripupIterations: number;
   elapsedMs: number;
   status: 'queued' | 'running' | 'done' | 'stopped';
+  error?: string;
   phaseLabel?: string;
   project?: EagleProject;
   drcCopperViolations?: number;
@@ -565,6 +566,7 @@ export interface EagleDrcSettings {
   druName?: string;
   druDescription?: string;
   clearanceMatrix?: Partial<EagleClearanceMatrix>;
+  eagleParams?: Record<string, string>;
 }
 
 export type AllowedRoutingLayer = 'both' | 'top' | 'bottom';

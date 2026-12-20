@@ -17,7 +17,7 @@ import type {
   GridUnit,
 } from '../types/eagle';
 import { getProjectNetClasses } from './netRules';
-import { parseDruLengthToMm, parseLayerSetupLayers } from './eagleDru';
+import { parseDruLengthToMm, parseLayerSetupLayers, serializeEagleDruFile } from './eagleDru';
 import { getDeviceVariants } from './deviceVariants';
 import { parseRoutingRegionRules, ROUTING_RULES_COMMENT } from './routingRegions';
 
@@ -875,6 +875,22 @@ export function serializeBoardToXml(project: EagleProject, libraries: EagleLibra
     })
     .join('\n');
 
+  const designRuleDescriptions = Object.entries(board.drc.eagleParams || {})
+    .filter(([name]) => /^description\[[a-z]{2}\]$/i.test(name))
+    .map(([name, value]) => `        <description language="${esc(name.slice(12, -1))}">${esc(value.replace(/\\n/g, '\n'))}</description>`)
+    .join('\n');
+  const designRuleParams = serializeEagleDruFile(board.drc)
+    .split('\n')
+    .map((line) => {
+      const separator = line.indexOf('=');
+      if (separator < 1) return '';
+      const name = line.slice(0, separator).trim();
+      if (name.startsWith('description')) return '';
+      return `        <param name="${esc(name)}" value="${esc(line.slice(separator + 1).trim())}"/>`;
+    })
+    .filter(Boolean)
+    .join('\n');
+
   return `<?xml version="1.0" encoding="utf-8"?>
 <!DOCTYPE eagle SYSTEM "eagle.dtd">
 <eagle version="${esc(project.eagleVersion || '9.6.2')}">
@@ -894,6 +910,10 @@ ${embeddedLibs}
       <classes>
 ${classesXml}
       </classes>
+      <designrules name="${esc(board.drc.druName || 'default')}">
+${designRuleDescriptions}
+${designRuleParams}
+      </designrules>
       <elements>
 ${elementsXml}
       </elements>
@@ -943,6 +963,12 @@ function parseEagleBoardDesignRules(brdEl: Element): {
   const drEl = brdEl.querySelector('designrules');
   const rawParams: Record<string, string> = {};
   if (drEl) {
+    drEl.querySelectorAll('description').forEach((description) => {
+      const language = description.getAttribute('language');
+      if (language && description.textContent !== null) {
+        rawParams[`description[${language}]`] = description.textContent.replace(/\r?\n/g, '\\n');
+      }
+    });
     drEl.querySelectorAll('param').forEach((p) => {
       const k = p.getAttribute('name');
       const v = p.getAttribute('value');
@@ -998,6 +1024,7 @@ function parseEagleBoardDesignRules(brdEl: Element): {
       boardEdgeClearanceMm,
       annularRingMm,
       layerSetup,
+      ...(hasDr ? { eagleParams: rawParams } : {}),
       ...(druName ? { druName } : {}),
       ...(hasDr
         ? {

@@ -311,7 +311,8 @@ export const AutorouterModal: React.FC<AutorouterModalProps> = ({
           `Dokončeno! Nejlepší: ${bestDone.label} — ${bestDone.completionPct}% (${bestDone.routedCount} spojů, ${bestDone.viaCount} prokovů, DRC mědi: ${bestDone.drcCopperViolations ?? 0} kolizí)`
         );
       } else {
-        setStatusText('Routování ukončeno.');
+        const failure = sortedResults.find((variant) => variant.error);
+        setStatusText(failure ? `Routování selhalo: ${failure.error}` : 'Routování ukončeno.');
       }
     } catch (error) {
       setStatusText(`Routování selhalo: ${error instanceof Error ? error.message : String(error)}`);
@@ -1241,10 +1242,13 @@ export const AutorouterModal: React.FC<AutorouterModalProps> = ({
                         )}
                       </div>
                       <div className="text-[11px] text-[#8B95A5]">
-                        Signály rozlité měděnou plochou (např. GND) ponechá měděné ploše
+                        Signály s polygony (např. GND) ponechá měděné ploše. Nepřipojené vývody po rozlití nahlásí.
                       </div>
                     </div>
                   </label>
+                  <p className="text-[11px] text-[#8B95A5]">
+                    Během routování se měděné plochy nepřepočítávají; rozlijí se a zkontrolují až na závěr.
+                  </p>
                 </div>
               </div>
             </>
@@ -1351,6 +1355,7 @@ export const AutorouterModal: React.FC<AutorouterModalProps> = ({
                                       ({v.topDirection}/{v.bottomDirection})
                                     </span>
                                   </div>
+                                  {v.error && <div role="alert" className="text-[10px] text-red-300">{v.error}</div>}
                                   {v.status === 'running' && v.totalAirwires > 0 && (
                                     <div className="mt-1 w-full h-1 bg-[#11141A] rounded-full overflow-hidden">
                                       <div
@@ -1403,7 +1408,7 @@ export const AutorouterModal: React.FC<AutorouterModalProps> = ({
                                     </span>
                                   )}
                                   {v.status === 'queued' && <span className="text-[#64748B]">Čeká</span>}
-                                  {v.status === 'stopped' && <span className="text-amber-400">Stop</span>}
+                                  {v.status === 'stopped' && <span className={v.error ? 'text-red-400' : 'text-amber-400'}>{v.error ? 'Chyba' : 'Stop'}</span>}
                                   {v.status === 'done' && (
                                     <span className="text-[#94A3B8] font-mono-cad">{v.elapsedMs} ms</span>
                                   )}

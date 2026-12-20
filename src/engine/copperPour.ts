@@ -74,6 +74,7 @@ export interface CopperContact {
   y: number;
   end?: Point;
   padKey?: string;
+  sourceId?: string;
   drill?: number;
   clearanceKind?: 'pad' | 'smd' | 'via';
 }
@@ -113,10 +114,10 @@ export function collectCopperContacts(board: EagleBoard, libraries: EagleLibrary
   }
   for (const signal of board.signals) {
     for (const wire of signal.wires.filter(wire => wire.layer >= 1 && wire.layer <= 16)) {
-      contacts.push({ signal: signal.name, x: wire.x1, y: wire.y1, end: { x: wire.x2, y: wire.y2 }, paths: wireCopper(wire), layers: [wire.layer] });
+      contacts.push({ signal: signal.name, sourceId: wire.id, x: wire.x1, y: wire.y1, end: { x: wire.x2, y: wire.y2 }, paths: wireCopper(wire), layers: [wire.layer] });
     }
     for (const via of signal.vias) {
-      contacts.push({ signal: signal.name, x: via.x, y: via.y, paths: viaCopper(via), layers: viaLayers(via.extent), drill: via.drill, clearanceKind: 'via' });
+      contacts.push({ signal: signal.name, sourceId: via.id, x: via.x, y: via.y, paths: viaCopper(via), layers: viaLayers(via.extent), drill: via.drill, clearanceKind: 'via' });
     }
   }
   return contacts;

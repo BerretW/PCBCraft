@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createSampleProject } from '../src/data/sampleProject.ts';
-import { collectBoardRestrictZones, findTraceRestrictZone, findViaRestrictZone, runDrc, computeEagleArcPoints, transformPoint } from '../src/engine/eagleCadOps.ts';
+import { collectBoardRestrictZones, computeAirwires, findTraceRestrictZone, findViaRestrictZone, runDrc, computeEagleArcPoints, transformPoint } from '../src/engine/eagleCadOps.ts';
 import { boardOutline, subtractCopper, wireCopper } from '../src/engine/copperPour.ts';
-import { buildAutorouterVariants, compareAutorouterQuality, runSmartAutorouterAsync, runSmartAutorouterSync, simplifyOctilinearPath } from '../src/engine/smartAutorouter.ts';
+import { buildAutorouterVariants, compareAutorouterQuality, runSmartAutorouterAsync, runSmartAutorouterSync, simplifyOctilinearPath, solveSingleVariant } from '../src/engine/smartAutorouter.ts';
 import { serializeBoardToXml } from '../src/engine/eagleXml.ts';
 import { getRoutingRegions, isRegionalTraceDirectionAllowed, parseRoutingRegionRules } from '../src/engine/routingRegions.ts';
 
@@ -20,6 +20,67 @@ function fixture() {
   project.board.signals = [{ name: 'TEST', wires: [], vias: [], contactrefs: [], polygons: [] }];
   return project;
 }
+
+function polygonRoutingFixture() {
+  const project = fixture();
+  project.board.widthMm = 40;
+  project.board.heightMm = 30;
+  const pkg = { name: 'SMD', pads: [], holes: [], wires: [], rects: [], circles: [], texts: [],
+    smds: [{ name: '1', x: 0, y: 0, dx: 1, dy: 1, layer: 1 }] };
+  const library = { id: 'test', name: 'test', enabled: true, description: '', packages: { SMD: pkg }, symbols: {}, devicesets: {} };
+  project.board.elements = [8, 32].map((x, index) => ({
+    id: `e${index}`, name: `U${index}`, library: 'test', packageName: 'SMD', x, y: 15, rot: 0, mirrored: false,
+  }));
+  project.board.signals[0].contactrefs = [{ element: 'U0', pad: '1' }, { element: 'U1', pad: '1' }];
+  project.board.signals[0].polygons = [{
+    id: 'plane', layer: 1, width: 0.25, isolate: 0.3, thermals: false, orphans: false,
+    vertices: [{ x: 0, y: 0 }, { x: 40, y: 0 }, { x: 40, y: 30 }, { x: 0, y: 30 }],
+  }];
+  return { project, library };
+}
+
+test('autorouter routes without the pour and restores it for final connectivity verification', () => {
+  const { project, library } = polygonRoutingFixture();
+  const originalPolygons = structuredClone(project.board.signals[0].polygons);
+  assert.equal(computeAirwires(project.board, [library], undefined, project).length, 0);
+  const result = runSmartAutorouterSync(project, [library], {
+    effort: 'low', routingGridMm: 0.5, topDirection: 'any', bottomDirection: 'off',
+    activeCopperLayers: [1], optimizeTraces: false,
+  });
+  assert.ok(result.project.board.signals[0].wires.length > 0);
+  assert.deepEqual(result.project.board.signals[0].polygons, originalPolygons);
+  assert.deepEqual(project.board.signals[0].polygons, originalPolygons);
+  assert.equal(result.unroutedCount, computeAirwires(result.project.board, [library], undefined, result.project).length);
+});
+
+test('skipping polygon nets still reports connections left open after the final pour', () => {
+  const { project, library } = polygonRoutingFixture();
+  project.board.plainRects = [{ id: 'barrier', layer: 41, x1: 19, y1: -1, x2: 21, y2: 31 }];
+  const result = runSmartAutorouterSync(project, [library], {
+    effort: 'low', routingGridMm: 0.5, topDirection: 'any', bottomDirection: 'off',
+    activeCopperLayers: [1], skipPolygonNets: true,
+  });
+  assert.equal(computeAirwires(result.project.board, [library], undefined, result.project).length, 1);
+  assert.equal(result.unroutedCount, 1);
+  assert.equal(result.project.board.signals[0].wires.length, 0);
+});
+
+test('polygon errors are checked after routing and the final pour is reported as a separate phase', () => {
+  const { project, library } = polygonRoutingFixture();
+  project.board.signals[0].polygons[0].vertices.length = 2;
+  const config = {
+    effort: 'low', routingGridMm: 0.5, topDirection: '*', bottomDirection: 'off',
+    activeCopperLayers: [1], optimizeTraces: false, traceWidthMm: 0.25, powerTraceWidthMm: 0.4,
+    clearanceMm: 0.2, viaDrillMm: 0.35, viaDiameterMm: 0.7, viaShape: 'round', viaCost: 14,
+    ripupExisting: false, skipPolygonNets: false, respectBoardOutline: true,
+  };
+  const phases = [];
+  const result = solveSingleVariant(project, [library], config, buildAutorouterVariants(config)[0], progress => phases.push(progress.phaseLabel));
+  assert.ok(phases.includes('Rozlití mědi a závěrečná DRC'));
+  assert.equal(result.report.preFlightConflicts.some(v => v.code === 'DRC-POUR'), false);
+  assert.ok(result.report.postRouteCopperViolations.some(v => v.code === 'DRC-POUR' && v.severity === 'error'));
+  assert.equal(result.project.board.signals[0].polygons[0].vertices.length, 2);
+});
 
 test('autorouter prefers fully connected results over fewer vias', () => {
   assert.ok(compareAutorouterQuality(
@@ -240,6 +301,31 @@ test('autorouter reports an open footprint Dimension instead of ignoring it', as
   await assert.rejects(runSmartAutorouterAsync(project, [library], { effort: 'low', respectBoardOutline: true }), /Dimension/);
 });
 
+test('autorouter exposes worker failures instead of reporting a normal stop', async (t) => {
+  const previousWorker = globalThis.Worker;
+  t.after(() => {
+    if (previousWorker === undefined) delete globalThis.Worker;
+    else globalThis.Worker = previousWorker;
+  });
+  globalThis.Worker = class {
+    postMessage({ index }) {
+      queueMicrotask(() => this.onmessage({ data: {
+        type: 'error', index, elapsedMs: 42, error: 'Test worker failure',
+      } }));
+    }
+    terminate() {}
+  };
+  const updates = [];
+  const results = await runSmartAutorouterAsync(fixture(), [], {
+    effort: 'low', topDirection: 'any', bottomDirection: 'off',
+    maxThreads: 1, respectBoardOutline: false,
+  }, { onVariantUpdate: variant => updates.push(variant) });
+  assert.equal(results.length, 1);
+  assert.equal(results[0].status, 'stopped');
+  assert.equal(results[0].error, 'Test worker failure');
+  assert.equal(updates.at(-1).error, 'Test worker failure');
+});
+
 test('autorouter leaves a pad outside the Dimension outline unrouted', () => {
   const project = fixture();
   const pkg = { name: 'SMD', pads: [], holes: [], wires: [], rects: [], circles: [], texts: [],
@@ -253,4 +339,34 @@ test('autorouter leaves a pad outside the Dimension outline unrouted', () => {
     topDirection: 'any', bottomDirection: 'off', activeCopperLayers: [1], respectBoardOutline: true });
   assert.equal(result.unroutedCount, 1);
   assert.equal(result.project.board.signals[0].wires.length, 0);
+});
+
+test('autorouter does not commit traces inside the configured board-edge clearance', () => {
+  const project = fixture();
+  const pkg = { name: 'SMD', pads: [], holes: [], wires: [], rects: [], circles: [], texts: [],
+    smds: [{ name: '1', x: 0, y: 0, dx: 0.4, dy: 0.4, layer: 1 }] };
+  const library = { id: 'test', name: 'test', enabled: true, description: '', packages: { SMD: pkg }, symbols: {}, devicesets: {} };
+  project.board.plainWires = [[0, 0, 20, 0], [20, 0, 20, 20], [20, 20, 0, 20], [0, 20, 0, 0]]
+    .map(([x1, y1, x2, y2], i) => ({ id: `edge${i}`, layer: 20, width: 0, x1, y1, x2, y2 }));
+  project.board.drc.boardEdgeClearanceMm = 1;
+  project.board.elements = [5, 15].map((x, i) => ({
+    id: `e${i}`, name: `U${i}`, library: 'test', packageName: 'SMD', x, y: 0.6, rot: 0, mirrored: false,
+  }));
+  project.board.signals[0].contactrefs = [{ element: 'U0', pad: '1' }, { element: 'U1', pad: '1' }];
+  const config = {
+    effort: 'low', routingGridMm: 0.5, topDirection: 'any', bottomDirection: 'off',
+    activeCopperLayers: [1], respectBoardOutline: true,
+  };
+  const result = runSmartAutorouterSync(project, [library], config);
+  assert.ok(result.unroutedCount > 0, JSON.stringify({
+    unrouted: result.unroutedCount,
+    wires: result.project.board.signals[0].wires,
+    edgeErrors: runDrc(result.project, [library]).filter(v => v.code === 'DRC-COPPER-DIMENSION'),
+  }));
+  assert.equal(result.project.board.signals[0].wires.length, 0);
+
+  project.board.elements.forEach(element => { element.y = 1.6; });
+  const legal = runSmartAutorouterSync(project, [library], config);
+  assert.equal(legal.unroutedCount, 0);
+  assert.equal(runDrc(legal.project, [library]).filter(v => v.code === 'DRC-COPPER-DIMENSION').length, 0);
 });

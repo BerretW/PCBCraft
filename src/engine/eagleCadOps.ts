@@ -15,7 +15,7 @@ import type {
 } from '../types/eagle';
 import { runSmartAutorouterSync } from './smartAutorouter';
 import { resolveDeviceVariant } from './deviceVariants';
-import { COPPER_SCALE, boardOutline, clipCopper, copperIslands, collectCopperContacts, computeCopperPours, intersectCopper, offsetCopper, type CopperPour } from './copperPour';
+import { COPPER_SCALE, boardOutline, clipCopper, copperIslands, collectCopperContacts, computeCopperPours, intersectCopper, offsetCopper, subtractCopper, type CopperPour } from './copperPour';
 import { findViaRoutingRegion, regionalMinWidth } from './routingRegions';
 import {
   computeClassCalculatedImpedanceOhm,
@@ -398,8 +398,16 @@ export function computeAirwires(board: EagleBoard, libraries: EagleLibrary[], po
       return index;
     };
     const bounds = nodes.map(node => {
-      const points = node.paths.flat();
-      return { minX: Math.min(...points.map(p => p.X)), maxX: Math.max(...points.map(p => p.X)), minY: Math.min(...points.map(p => p.Y)), maxY: Math.max(...points.map(p => p.Y)) };
+      let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+      for (const path of node.paths) {
+        for (const point of path) {
+          minX = Math.min(minX, point.X);
+          maxX = Math.max(maxX, point.X);
+          minY = Math.min(minY, point.Y);
+          maxY = Math.max(maxY, point.Y);
+        }
+      }
+      return { minX, maxX, minY, maxY };
     });
     for (let i = 0; i < nodes.length; i++) {
       for (let j = i + 1; j < nodes.length; j++) {
@@ -537,6 +545,10 @@ export function runErc(project: EagleProject, libraries: EagleLibrary[]): RuleVi
 }
 
 export function runDrc(project: EagleProject, libraries: EagleLibrary[]): RuleViolation[] {
+  return analyzeDrc(project, libraries).violations;
+}
+
+export function analyzeDrc(project: EagleProject, libraries: EagleLibrary[]): { violations: RuleViolation[]; airwires: EagleAirwire[] } {
   const violations: RuleViolation[] = [];
   const { board } = project;
   const copper = computeCopperPours(board, libraries, project);
@@ -619,6 +631,26 @@ export function runDrc(project: EagleProject, libraries: EagleLibrary[]): RuleVi
         x: el.x,
         y: el.y,
         targetName: el.name,
+      });
+    }
+  }
+
+  if (dimensionOutline.length) {
+    const clearance = Math.max(0, board.drc.boardEdgeClearanceMm);
+    const allowedCopper = offsetCopper(dimensionOutline, -clearance);
+    for (const contact of collectCopperContacts(board, libraries)) {
+      if (!contact.sourceId && !contact.padKey) continue;
+      const outside = subtractCopper(contact.paths, allowedCopper);
+      if (!outside.length) continue;
+      const point = outside[0][0];
+      violations.push({
+        id: `drc_copper_dimension_${contact.sourceId || contact.padKey}`,
+        severity: 'error',
+        code: 'DRC-COPPER-DIMENSION',
+        message: `Měď ${contact.padKey || `'${contact.signal}' (${contact.sourceId})`} nedodržuje odstup ${clearance} mm od obrysu desky.`,
+        x: point.X / COPPER_SCALE,
+        y: point.Y / COPPER_SCALE,
+        targetName: contact.signal || contact.padKey,
       });
     }
   }
@@ -1779,7 +1811,7 @@ export function runDrc(project: EagleProject, libraries: EagleLibrary[]): RuleVi
     }
   }
 
-  return violations;
+  return { violations, airwires };
 }
 
 export interface BoardRestrictZone {

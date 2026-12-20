@@ -1,10 +1,11 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   Archive,
   CheckCircle2,
   Download,
   Factory,
   FileCode2,
+  FolderOpen,
   Layers,
   Table2,
   X,
@@ -32,6 +33,7 @@ import {
   type FabCamVendor,
 } from '../engine/eagleCadOps';
 import { createZipBlob } from '../engine/zipBuilder';
+import { MAX_EAGLE_CAM_BYTES, validateEagleCamFile } from '../engine/eagleCam';
 
 interface CamExportModalProps {
   open: boolean;
@@ -67,6 +69,18 @@ export const CamExportModal: React.FC<CamExportModalProps> = ({
   const [selectedStackup, setSelectedStackup] = useState<'auto' | string>('auto');
   const [lastExportMsg, setLastExportMsg] = useState<string | null>(null);
   const [exportError, setExportError] = useState<string | null>(null);
+  const [camFile, setCamFile] = useState<{ name: string; content: string } | null>(null);
+  const camInputRef = useRef<HTMLInputElement | null>(null);
+
+  const camValidationError = useMemo(() => {
+    if (!camFile) return null;
+    try {
+      validateEagleCamFile(camFile.content);
+      return null;
+    } catch (error) {
+      return error instanceof Error ? error.message : 'CAM soubor není platný.';
+    }
+  }, [camFile]);
 
   const exportCopperLayers = useMemo(() => {
     if (selectedStackup === 'auto') return detectedCopperLayers;
@@ -77,6 +91,23 @@ export const CamExportModal: React.FC<CamExportModalProps> = ({
   if (!open) return null;
 
   const slug = project.name.replace(/[^a-zA-Z0-9._\-]/g, '_') || 'eagle_project';
+  const handleLoadCamFile = async (file: File | undefined) => {
+    if (!file) return;
+    setExportError(null);
+    setLastExportMsg(null);
+    try {
+      if (file.size > MAX_EAGLE_CAM_BYTES) {
+        throw new Error('CAM soubor je příliš velký (maximum je 1 MiB).');
+      }
+      const content = await file.text();
+      validateEagleCamFile(content);
+      setCamFile({ name: file.name, content });
+      setLastExportMsg(`Načten CAM soubor ${file.name}.`);
+    } catch (error) {
+      console.error('CAM import failed:', error);
+      setExportError(error instanceof Error ? error.message : 'Načtení CAM souboru selhalo.');
+    }
+  };
   const exportSafely = (action: () => void) => {
     setExportError(null);
     try { action(); } catch (error) {
@@ -146,6 +177,67 @@ export const CamExportModal: React.FC<CamExportModalProps> = ({
               <span>{lastExportMsg}</span>
             </div>
           )}
+
+          <section className="bg-[#16191F] border border-[#2E3440] rounded p-3 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="font-semibold text-white">CAM úloha EAGLE (.cam)</h3>
+                <p className="text-[11px] text-[#9AA5B4]">
+                  Načtení, úprava všech parametrů a uložení JSON formátu EAGLE 9.
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <input
+                  ref={camInputRef}
+                  type="file"
+                  accept=".cam,application/json"
+                  className="hidden"
+                  onChange={(event) => {
+                    void handleLoadCamFile(event.target.files?.[0]);
+                    event.target.value = '';
+                  }}
+                />
+                <button
+                  type="button"
+                  onClick={() => camInputRef.current?.click()}
+                  className="px-3 py-1.5 bg-[#2E7DDF] hover:bg-[#3A8BEE] text-white rounded flex items-center gap-1.5"
+                >
+                  <FolderOpen className="w-3.5 h-3.5" /> Načíst .cam
+                </button>
+                <button
+                  type="button"
+                  disabled={!camFile || Boolean(camValidationError)}
+                  onClick={() => {
+                    if (!camFile) return;
+                    downloadText(camFile.name, camFile.content, 'application/json;charset=utf-8');
+                    setLastExportMsg(`Staženo ${camFile.name}.`);
+                  }}
+                  className="px-3 py-1.5 bg-[#232A36] hover:bg-[#2E3746] border border-[#364052] text-[#D5DCE6] rounded flex items-center gap-1.5 disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  <Download className="w-3.5 h-3.5" /> Uložit .cam
+                </button>
+              </div>
+            </div>
+            <p className="text-amber-300 text-[11px]">
+              Načtená úloha se zatím nepoužívá pro výrobní export níže. Změny nejsou součástí projektu; uložte je do .cam.
+              Kontroluje se pouze JSON a základní struktura úlohy, nikoli správnost všech nastavení.
+            </p>
+            {camFile && (
+              <>
+                <label htmlFor="eagle-cam-content" className="block text-[#D5DCE6]">
+                  Parametry souboru {camFile.name}
+                </label>
+                <textarea
+                  id="eagle-cam-content"
+                  spellCheck={false}
+                  value={camFile.content}
+                  onChange={(event) => setCamFile({ ...camFile, content: event.target.value })}
+                  className="w-full min-h-56 p-2 rounded bg-[#0F1218] border border-[#343E50] text-[#E6E9EF] font-mono-cad text-[11px]"
+                />
+                {camValidationError && <p role="alert" className="text-red-300">{camValidationError}</p>}
+              </>
+            )}
+          </section>
 
           {/* Stackup selector for CAM output */}
           <div className="bg-[#16191F] border border-[#2E3440] rounded p-3 flex flex-wrap items-center justify-between gap-2.5">

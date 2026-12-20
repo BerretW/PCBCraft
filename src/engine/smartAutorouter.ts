@@ -15,6 +15,7 @@ import type {
   UnroutedRootCause,
 } from '../types/eagle';
 import {
+  analyzeDrc,
   collectBoardRestrictZones,
   computeAirwires,
   computeEagleArcPoints,
@@ -485,8 +486,6 @@ export function solveSingleVariant(
   const topDir = normalizeDir(spec.topDirection);
   const botDir = normalizeDir(spec.bottomDirection);
 
-  // Synchronize effective DRC & NetClass 0 with explicit AutoRouter Setup settings (e.g. USB-C 0.10mm or 6mil)
-  // AND recover legacy saved projects that have stale default board.drc (0.20mm, no druName) while NetClass 0 is tighter (e.g. 0.1524mm).
   const rawDrc = rawBaseProject.board.drc || {
     minClearanceMm: 0.2,
     minTraceWidthMm: 0.15,
@@ -494,81 +493,7 @@ export function solveSingleVariant(
     boardEdgeClearanceMm: 0.5,
   };
   const rawDrcMinClr = Number.isFinite(rawDrc.minClearanceMm) ? rawDrc.minClearanceMm : 0.2;
-  const defNetCls = rawBaseProject.netClasses?.find((c) => c.id === 0);
-  const hasExplicitDru = Boolean(rawDrc.druName && rawDrc.druName.trim().length > 0);
-  let effectiveCfgClr = Number.isFinite(rawCfg.clearanceMm) ? rawCfg.clearanceMm : rawDrcMinClr;
-  if (
-    !hasExplicitDru &&
-    defNetCls &&
-    Number.isFinite(defNetCls.clearanceMm) &&
-    defNetCls.clearanceMm > 0 &&
-    defNetCls.clearanceMm < rawDrcMinClr - 1e-4 &&
-    Math.abs(effectiveCfgClr - rawDrcMinClr) < 0.002
-  ) {
-    effectiveCfgClr = defNetCls.clearanceMm;
-  }
-  effectiveCfgClr = Math.max(0.06, effectiveCfgClr);
-
-  const effectiveDrcMinClr = Math.min(rawDrcMinClr, effectiveCfgClr);
-  const clrDelta = Math.max(0, rawDrcMinClr - effectiveDrcMinClr);
-  const nextDrcMatrix = rawDrc.clearanceMatrix ? { ...rawDrc.clearanceMatrix } : undefined;
-  if (nextDrcMatrix && clrDelta > 1e-4) {
-    const scalePair = (v: number | undefined): number | undefined =>
-      typeof v === 'number' && Number.isFinite(v)
-        ? Math.max(effectiveDrcMinClr, Number((v - clrDelta).toFixed(4)))
-        : v;
-    nextDrcMatrix.wireWireMm = scalePair(nextDrcMatrix.wireWireMm);
-    nextDrcMatrix.wirePadMm = scalePair(nextDrcMatrix.wirePadMm);
-    nextDrcMatrix.wireViaMm = scalePair(nextDrcMatrix.wireViaMm);
-    nextDrcMatrix.padPadMm = scalePair(nextDrcMatrix.padPadMm);
-    nextDrcMatrix.padViaMm = scalePair(nextDrcMatrix.padViaMm);
-    nextDrcMatrix.viaViaMm = scalePair(nextDrcMatrix.viaViaMm);
-    nextDrcMatrix.smdWireMm = scalePair(nextDrcMatrix.smdWireMm);
-    nextDrcMatrix.smdPadMm = scalePair(nextDrcMatrix.smdPadMm);
-    nextDrcMatrix.smdViaMm = scalePair(nextDrcMatrix.smdViaMm);
-    nextDrcMatrix.smdSmdMm = scalePair(nextDrcMatrix.smdSmdMm);
-    nextDrcMatrix.drillClearanceMm = scalePair(nextDrcMatrix.drillClearanceMm);
-    nextDrcMatrix.sameSignalViaViaMm = scalePair(nextDrcMatrix.sameSignalViaViaMm);
-  }
-  const effectiveMinTraceW = Math.min(
-    Number.isFinite(rawDrc.minTraceWidthMm) ? rawDrc.minTraceWidthMm : 0.15,
-    Math.max(0.08, rawCfg.traceWidthMm || 0.254)
-  );
-  const effectiveMinDrill = Math.min(
-    Number.isFinite(rawDrc.minDrillMm) ? rawDrc.minDrillMm : 0.3,
-    Math.max(0.15, rawCfg.viaDrillMm || 0.4)
-  );
-  const cfgAnnular =
-    rawCfg.viaDiameterMm > rawCfg.viaDrillMm
-      ? Math.max(0.08, (rawCfg.viaDiameterMm - rawCfg.viaDrillMm) / 2)
-      : undefined;
-  const effectiveAnnular =
-    cfgAnnular !== undefined && rawDrc.annularRingMm !== undefined
-      ? Math.min(rawDrc.annularRingMm, cfgAnnular)
-      : rawDrc.annularRingMm;
-
-  const effectiveBoardDrc = {
-    ...rawDrc,
-    minClearanceMm: effectiveDrcMinClr,
-    minTraceWidthMm: effectiveMinTraceW,
-    minDrillMm: effectiveMinDrill,
-    ...(effectiveAnnular !== undefined ? { annularRingMm: effectiveAnnular } : {}),
-    ...(nextDrcMatrix ? { clearanceMatrix: nextDrcMatrix } : {}),
-  };
-
-  const effectiveNetClasses = rawBaseProject.netClasses
-    ? rawBaseProject.netClasses.map((c) =>
-        c.id === 0 && effectiveCfgClr < c.clearanceMm - 1e-4
-          ? { ...c, clearanceMm: effectiveCfgClr }
-          : c
-      )
-    : undefined;
-  const effectiveClassMatrix =
-    rawBaseProject.classClearanceMatrix &&
-    rawBaseProject.classClearanceMatrix['0:0'] !== undefined &&
-    effectiveCfgClr < rawBaseProject.classClearanceMatrix['0:0'] - 1e-4
-      ? { ...rawBaseProject.classClearanceMatrix, '0:0': effectiveCfgClr }
-      : rawBaseProject.classClearanceMatrix;
+  const effectiveCfgClr = Math.max(0.06, rawDrcMinClr, Number.isFinite(rawCfg.clearanceMm) ? rawCfg.clearanceMm : rawDrcMinClr);
 
   const cfg: EagleRouteConfig = {
     ...rawCfg,
@@ -578,10 +503,8 @@ export function solveSingleVariant(
     ...rawBaseProject,
     board: {
       ...rawBaseProject.board,
-      drc: effectiveBoardDrc,
+      drc: rawDrc,
     },
-    ...(effectiveNetClasses ? { netClasses: effectiveNetClasses } : {}),
-    ...(effectiveClassMatrix ? { classClearanceMatrix: effectiveClassMatrix } : {}),
   };
 
   // Prepare working signal list (either preserving existing wires or ripping up first)
@@ -629,16 +552,17 @@ export function solveSingleVariant(
     }
   }
 
-  const initialAirwiresAll = computeAirwires(workingBoard, libraries, undefined, baseProject);
+  const initialAirwiresAll = computeAirwires(workingBoard, libraries, [], baseProject);
   const initialAirwires = initialAirwiresAll.filter((aw) => !skippedPolygonSignals.has(aw.signal));
-  const totalAirwires = initialAirwires.length;
+  const totalAirwires = initialAirwiresAll.length;
 
-  if (totalAirwires === 0 || (topDir === 'off' && botDir === 'off')) {
-    const emptyPreFlight = runDrc(preExistingProject, libraries).filter((v) => v.code !== 'DRC-AIRWIRE');
+  const finishWithoutRouting = (reason: string) => {
+    const analysis = analyzeDrc(preExistingProject, libraries);
+    const emptyPreFlight = analysis.violations.filter((v) => v.code !== 'DRC-AIRWIRE');
     return {
       project: { ...baseProject, board: workingBoard },
-      routedCount: 0,
-      unroutedCount: totalAirwires,
+      routedCount: Math.max(0, totalAirwires - analysis.airwires.length),
+      unroutedCount: analysis.airwires.length,
       totalAirwires,
       viaCount: 0,
       totalLengthMm: 0,
@@ -652,10 +576,22 @@ export function solveSingleVariant(
         drcNeckdownCount: 0,
         unroutedDiagnostics: [],
         recommendations: [],
-        summaryText: 'Žádné airwires k routování.',
+        summaryText: `${reason} Po rozlití mědi zbývá ${analysis.airwires.length} airwires.`,
       },
     };
+  };
+  if (initialAirwires.length === 0 || (topDir === 'off' && botDir === 'off')) {
+    return finishWithoutRouting('Žádné dostupné spoje k routování.');
   }
+
+  // Intermediate routing checks use the same copper objects and rules, but defer polygon pours until final analysis.
+  const runRoutingDrc = (project: EagleProject) => runDrc({
+    ...project,
+    board: {
+      ...project.board,
+      signals: project.board.signals.map(signal => ({ ...signal, polygons: [] })),
+    },
+  }, libraries);
 
   // Build active copper layer stackup (1..16): union of configured layers, per-signal assigned layers, and existing wires
   const activeLayerSet = new Set<number>();
@@ -685,27 +621,7 @@ export function solveSingleVariant(
   }
   const activeLayers = Array.from(activeLayerSet).sort((a, b) => a - b);
   if (activeLayers.length === 0) {
-    const emptyPreFlight = runDrc(preExistingProject, libraries).filter((v) => v.code !== 'DRC-AIRWIRE');
-    return {
-      project: { ...baseProject, board: workingBoard },
-      routedCount: 0,
-      unroutedCount: totalAirwires,
-      totalAirwires,
-      viaCount: 0,
-      totalLengthMm: 0,
-      ripupIterations: 0,
-      drcCopperViolations: emptyPreFlight.length,
-      report: {
-        generatedAt: new Date().toISOString(),
-        preFlightConflicts: emptyPreFlight,
-        postRouteCopperViolations: emptyPreFlight,
-        drcSanitizedCount: 0,
-        drcNeckdownCount: 0,
-        unroutedDiagnostics: [],
-        recommendations: [],
-        summaryText: 'Žádná aktivní vrstva mědi.',
-      },
-    };
+    return finishWithoutRouting('Žádná aktivní vrstva mědi.');
   }
 
   const numLayers = activeLayers.length;
@@ -1005,7 +921,8 @@ export function solveSingleVariant(
 
   // Build out-of-board penalty mask, including cutouts.
   const boardMask = new Uint8Array(layerSize); // 0 = inside board, 1 = edge margin, 2 = outside board
-  const edgeClearance = Math.max(0.25, workingBoard.drc?.boardEdgeClearanceMm || 0.4);
+  const boardEdgeDistances = new Float32Array(layerSize);
+  const edgeClearance = Math.max(0, workingBoard.drc?.boardEdgeClearanceMm ?? 0.4);
   if (mainOutline) {
     for (let gy = 0; gy < rows; gy++) {
       const wy = toWorldY(gy);
@@ -1014,8 +931,10 @@ export function solveSingleVariant(
         const wx = toWorldX(gx);
         if (!pointInPolygon(wx, wy, mainOutline)) {
           boardMask[rowOff + gx] = 2;
-        } else if (distToPolygonEdges(wx, wy, mainOutline) < edgeClearance) {
-          boardMask[rowOff + gx] = 1;
+        } else {
+          const distance = distToPolygonEdges(wx, wy, mainOutline);
+          boardEdgeDistances[rowOff + gx] = distance;
+          if (distance < edgeClearance) boardMask[rowOff + gx] = 1;
         }
       }
     }
@@ -1943,8 +1862,7 @@ export function solveSingleVariant(
       let extraCost = pinCrowdPenalty[idx] + escapeSurfacePenalty;
       if (mainOutline && task.bothInsideBoard) {
         const bm = boardMask[flat2d];
-        if (bm === 2) return -1;
-        if (bm === 1) extraCost += 6.0;
+        if (bm !== 0 || boardEdgeDistances[flat2d] < edgeClearance + traceWidth / 2) return -1;
       }
 
       const fCoreCount = countForeignDynCore(idx, sigId);
@@ -2045,6 +1963,8 @@ export function solveSingleVariant(
       if (gx < 0 || gx >= cols || gy < 0 || gy >= rows) return -1;
       const flatCenter = gy * cols + gx;
       if (viaRestrictMask[flatCenter] !== 0) return -1;
+      if (mainOutline && task.bothInsideBoard &&
+          (boardMask[flatCenter] === 2 || boardEdgeDistances[flatCenter] < edgeClearance + taskViaDiameter / 2)) return -1;
       if (findViaRoutingRegion(workingBoard, { x: toWorldX(gx), y: toWorldY(gy), diameter: taskViaDiameter })) return -1;
       // Verify center cell is drill-legal on ALL active layers (through-hole via spans 1-16)
       for (let lIdx = 0; lIdx < numLayers; lIdx++) {
@@ -3215,7 +3135,7 @@ export function solveSingleVariant(
       if (!startInside || !endInside) return false;
       for (const ring of mainOutline) {
         for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
-          if (segmentToSegmentDist(x1, y1, x2, y2, ring[j].x, ring[j].y, ring[i].x, ring[i].y) < r) return false;
+          if (segmentToSegmentDist(x1, y1, x2, y2, ring[j].x, ring[j].y, ring[i].x, ring[i].y) < r + edgeClearance) return false;
         }
       }
     }
@@ -3533,6 +3453,15 @@ export function solveSingleVariant(
         }
       }
     }
+    if (geometricallySafe && mainOutline) {
+      for (const via of rec.vias) {
+        if (!pointInPolygon(via.x, via.y, mainOutline) ||
+            distToPolygonEdges(via.x, via.y, mainOutline) < via.diameter / 2 + edgeClearance) {
+          geometricallySafe = false;
+          break;
+        }
+      }
+    }
     if (!geometricallySafe) continue;
 
     const wires = effectiveWidth === rec.width ? rec.wires : rec.wires.map((w) => ({ ...w, width: effectiveWidth }));
@@ -3773,7 +3702,7 @@ export function solveSingleVariant(
 
   // Post-commit recovery pass: if any airwires remain (e.g. a Steiner branch shifted or a track was rejected by geometric guard),
   // attempt strict conflict-free routing (including DRC-legal neckdown) directly against the committed board!
-  const midAirwires = computeAirwires(workingBoard, libraries, undefined, baseProject).filter(
+  const midAirwires = computeAirwires(workingBoard, libraries, [], baseProject).filter(
     (aw) => !skippedPolygonSignals.has(aw.signal)
   );
   if (midAirwires.length > 0) {
@@ -4185,7 +4114,7 @@ export function solveSingleVariant(
     const r = viaDia / 2;
     if (mainOutline) {
       if (!pointInPolygon(vx, vy, mainOutline)) return false;
-      if (distToPolygonEdges(vx, vy, mainOutline) < r + 0.3) return false;
+      if (distToPolygonEdges(vx, vy, mainOutline) < r + edgeClearance) return false;
     }
     const gx = toGx(vx);
     const gy = toGy(vy);
@@ -4336,11 +4265,10 @@ export function solveSingleVariant(
     const isGuardSegSafe = (gx1: number, gy1: number, gx2: number, gy2: number, layer: number): boolean => {
       if (mainOutline) {
         if (!pointInPolygon(gx1, gy1, mainOutline) || !pointInPolygon(gx2, gy2, mainOutline)) return false;
-        if (
-          distToPolygonEdges(gx1, gy1, mainOutline) < guardW / 2 + 0.25 ||
-          distToPolygonEdges(gx2, gy2, mainOutline) < guardW / 2 + 0.25
-        ) {
-          return false;
+        for (const ring of mainOutline) {
+          for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+            if (segmentToSegmentDist(gx1, gy1, gx2, gy2, ring[j].x, ring[j].y, ring[i].x, ring[i].y) < guardW / 2 + edgeClearance) return false;
+          }
         }
       }
       // Check foreign wires on same layer (allow guardGap to the protected analog net, standard clearance to others)
@@ -4625,7 +4553,7 @@ export function solveSingleVariant(
   // ============================================================================
   // PHASE 6: 100% DRC Verification, Width/Via Sanitizer & Zero-Conflict Enforcer
   // ============================================================================
-  const preFlightViolations = runDrc(preExistingProject, libraries).filter(
+  const preFlightViolations = runRoutingDrc(preExistingProject).filter(
     (v) => v.code !== 'DRC-AIRWIRE'
   );
   const preFlightViolationIds = new Set(preFlightViolations.map((v) => v.id));
@@ -5176,7 +5104,7 @@ export function solveSingleVariant(
   // 6E. Final Exact runDrc Verification Loop: strip any remaining newly-routed wire or via that still triggers a DRC error
   let strippedBranchIn6E = false;
   for (let sanitizePass = 0; sanitizePass < 6; sanitizePass++) {
-    const currentDrc = runDrc(finalProject, libraries).filter(
+    const currentDrc = runRoutingDrc(finalProject).filter(
       (v) =>
         v.code !== 'DRC-AIRWIRE' &&
         !preFlightViolationIds.has(v.id) &&
@@ -5283,7 +5211,7 @@ export function solveSingleVariant(
 
   // 6F. Fast Post-Sanitize Recovery: if 6E stripped any branches, try strict DRC-verified re-routing of the opened airwires!
   if (strippedBranchIn6E) {
-    const post6eAirwires = computeAirwires(finalProject.board, libraries, undefined, finalProject).filter(
+    const post6eAirwires = computeAirwires(finalProject.board, libraries, [], finalProject).filter(
       (aw) => !skippedPolygonSignals.has(aw.signal)
     );
     if (post6eAirwires.length > 0 && post6eAirwires.length <= 64) {
@@ -5397,6 +5325,11 @@ export function solveSingleVariant(
         if (clean && rec.vias.length > 0) {
           for (const v of rec.vias) {
             const vr = (v.diameter || cfg.viaDiameterMm) / 2;
+            if (mainOutline && (!pointInPolygon(v.x, v.y, mainOutline) ||
+                distToPolygonEdges(v.x, v.y, mainOutline) < vr + edgeClearance)) {
+              clean = false;
+              break;
+            }
             const qRad = vr + Math.max(drcClr.padViaMm, drcClr.viaViaMm, drcClr.wireViaMm, sigClr, 1.0);
             const bx0 = Math.floor((v.x - qRad) / SH_CELL);
             const bx1 = Math.floor((v.x + qRad) / SH_CELL);
@@ -5488,7 +5421,8 @@ export function solveSingleVariant(
           }
         }
       }
-      if (mainOutline && !pointInPolygon(vx, vy, mainOutline)) return false;
+      if (mainOutline && (!pointInPolygon(vx, vy, mainOutline) ||
+          distToPolygonEdges(vx, vy, mainOutline) < vr + edgeClearance)) return false;
       const qRad = vr + Math.max(drcClr.padViaMm, drcClr.viaViaMm, drcClr.wireViaMm, drcClr.drillClearanceMm, 1.0);
       const bx0 = Math.floor((vx - qRad) / SH_CELL);
       const bx1 = Math.floor((vx + qRad) / SH_CELL);
@@ -5540,7 +5474,7 @@ export function solveSingleVariant(
       return true;
     };
 
-    let patchAirwires = computeAirwires(finalProject.board, libraries, undefined, finalProject).filter(
+    let patchAirwires = computeAirwires(finalProject.board, libraries, [], finalProject).filter(
       (aw) => !skippedPolygonSignals.has(aw.signal)
     );
 
@@ -5743,6 +5677,12 @@ export function solveSingleVariant(
                     if (!pointInPolygon(wx, wy, mainOutline)) {
                       locViaBlk[rowOff + gx] = 1;
                       for (let lIdx = 0; lIdx < numLayers; lIdx++) locObs[lIdx * locLayerSize + rowOff + gx] = 1;
+                    } else {
+                      const distance = distToPolygonEdges(wx, wy, mainOutline);
+                      if (distance < edgeClearance + vr) locViaBlk[rowOff + gx] = 1;
+                      if (distance < edgeClearance + hw) {
+                        for (let lIdx = 0; lIdx < numLayers; lIdx++) locObs[lIdx * locLayerSize + rowOff + gx] = 1;
+                      }
                     }
                   }
                 }
@@ -6250,6 +6190,7 @@ export function solveSingleVariant(
             let allClean = true;
             for (const w of newWires) {
               if (!isRegionalTraceDirectionAllowed(directionalRoutingRegions, w.x1, w.y1, w.x2, w.y2) ||
+                !isSegmentClean(w.x1, w.y1, w.x2, w.y2, w.layer, w.width, sigId, Math.max(clearance, sigRules.clearanceMm)) ||
                 computeWireDrcDeficit(w, sig.name, w.width, undefined) > 0) {
                 allClean = false;
                 break;
@@ -6280,14 +6221,14 @@ export function solveSingleVariant(
         }
 
         if (roundCommitted === 0) break;
-        patchAirwires = computeAirwires(finalProject.board, libraries, undefined, finalProject).filter(
+        patchAirwires = computeAirwires(finalProject.board, libraries, [], finalProject).filter(
           (aw) => !skippedPolygonSignals.has(aw.signal)
         );
       }
 
       // Final exact runDrc guarantee after 6G: strip only any offending 6G branch if a corner case triggered DRC
       if (anyCommittedIn6G) {
-        const check6gDrc = runDrc(finalProject, libraries).filter(
+        const check6gDrc = runRoutingDrc(finalProject).filter(
           (v) =>
             v.code !== 'DRC-AIRWIRE' &&
             !preFlightViolationIds.has(v.id) &&
@@ -6364,15 +6305,25 @@ export function solveSingleVariant(
     }
   }
 
-  const remainingAirwires = computeAirwires(finalProject.board, libraries, undefined, finalProject).filter(
-    (aw) => !skippedPolygonSignals.has(aw.signal)
-  );
+  onProgress?.({
+    phaseLabel: 'Rozlití mědi a závěrečná DRC',
+    routedCount,
+    unroutedCount: Math.max(0, totalAirwires - routedCount),
+    totalAirwires,
+    viaCount,
+    totalLengthMm: Number(totalLengthMm.toFixed(1)),
+    ripupIterations,
+    elapsedMs: Math.max(1, Math.round(performance.now() - variantStartMs)),
+    project: finalProject,
+  });
+  const finalAnalysis = analyzeDrc(finalProject, libraries);
+  const remainingAirwires = finalAnalysis.airwires;
   routedCount = Math.max(0, totalAirwires - remainingAirwires.length);
 
   // ============================================================================
   // PHASE 7: AutoRouter Diagnostics & Actionable Recommendations Report
   // ============================================================================
-  const postRouteCopperViolations = runDrc(finalProject, libraries).filter(
+  const postRouteCopperViolations = finalAnalysis.violations.filter(
     (v) => v.code !== 'DRC-AIRWIRE'
   );
 
@@ -6646,12 +6597,7 @@ export function solveSingleVariant(
     drcNeckdownCount,
     unroutedDiagnostics,
     recommendations,
-    summaryText:
-      remainingAirwires.length === 0
-        ? `100% spojů úspěšně naroutováno (${routedCount}/${totalAirwires}) s plným 100% dodržením DRC pravidel.`
-        : `Naroutováno ${routedCount}/${totalAirwires} spojů (${
-            totalAirwires > 0 ? Math.round((routedCount / totalAirwires) * 1000) / 10 : 100
-          } %). Zbývá ${remainingAirwires.length} airwires — všechny položené trasy 100% respektují DRC (${postRouteCopperViolations.length} kolizí mědi).`,
+    summaryText: `Naroutováno ${routedCount}/${totalAirwires} spojů. Zbývá ${remainingAirwires.length} airwires; DRC hlásí ${postRouteCopperViolations.length} nálezů. Kontrola zatím nepokrývá všechna pravidla EAGLE.`,
   };
 
   return {
@@ -6895,7 +6841,12 @@ export async function runSmartAutorouterAsync(
             if (result && !error) {
               applyVariantResult(index, result, elapsedMs);
             } else {
-              completed[index] = { ...completed[index], status: 'stopped', elapsedMs };
+              completed[index] = {
+                ...completed[index],
+                status: 'stopped',
+                elapsedMs,
+                error: error || 'Worker nevrátil výsledek routování.',
+              };
               callbacks?.onVariantUpdate?.(completed[index]);
             }
             if (finishedCount >= specs.length) {
@@ -6905,16 +6856,21 @@ export async function runSmartAutorouterAsync(
             }
           };
 
-          worker.onerror = () => {
+          worker.onerror = (event) => {
             // If worker fails to spawn/load before any variant finishes, cleanly fall back to main thread
             if (finishedCount === 0 && activeTaskByWorker.size <= workerCount) {
+              console.warn('Autorouter worker failed, falling back to the main thread:', event.message);
               finish(false);
               return;
             }
             const failedIdx = activeTaskByWorker.get(worker);
             if (failedIdx !== undefined && completed[failedIdx]?.status === 'running') {
               finishedCount++;
-              completed[failedIdx] = { ...completed[failedIdx], status: 'stopped' };
+              completed[failedIdx] = {
+                ...completed[failedIdx],
+                status: 'stopped',
+                error: event.message || 'Worker autorouteru selhal.',
+              };
               callbacks?.onVariantUpdate?.(completed[failedIdx]);
             }
             runningWorkers = Math.max(0, runningWorkers - 1);
@@ -6930,8 +6886,8 @@ export async function runSmartAutorouterAsync(
       if (workerResult) {
         return sortCompleted();
       }
-    } catch {
-      // Fall through cleanly to sequential main-thread execution below
+    } catch (error) {
+      console.warn('Autorouter worker setup failed, falling back to the main thread:', error);
     }
   }
 

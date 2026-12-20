@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import Clipper from 'clipper-lib';
 import { createSampleProject } from '../src/data/sampleProject.ts';
-import { computeAirwires, generateGerberLayer, runDrc, syncSchematicToBoard } from '../src/engine/eagleCadOps.ts';
+import { analyzeDrc, computeAirwires, generateGerberLayer, runDrc, syncSchematicToBoard } from '../src/engine/eagleCadOps.ts';
 import { computeCopperPours, copperPath, intersectCopper, offsetCopper, collectCopperContacts, validateVia } from '../src/engine/copperPour.ts';
 import { applyRegionalWidths, findViaRoutingRegion, regionalMinWidth } from '../src/engine/routingRegions.ts';
 import { runSmartAutorouterSync } from '../src/engine/smartAutorouter.ts';
@@ -44,6 +44,32 @@ test('a ground plane joins real copper islands; a hidden restrict barrier splits
   assert.equal(computeAirwires(project.board, libraries).length, 1);
 });
 
+test('combined DRC analysis preserves both airwires and pour diagnostics', () => {
+  const { project, libraries, polygon } = fixture();
+  project.board.signals[0].polygons = [polygon];
+  project.board.signals.push({
+    name: 'UNCONNECTED', contactrefs: [], wires: [], vias: [],
+    polygons: [{ ...polygon, id: 'unconnected', vertices: box(2, 2, 4, 4) }],
+  });
+  project.board.plainRects = [{ id: 'barrier', layer: 41, x1: 19, y1: -1, x2: 21, y2: 31 }];
+  const analysis = analyzeDrc(project, libraries);
+  assert.deepEqual(analysis.airwires, computeAirwires(project.board, libraries, undefined, project));
+  assert.deepEqual(analysis.violations, runDrc(project, libraries));
+  assert.equal(analysis.airwires.length, 1);
+  assert.equal(analysis.violations.filter(v => v.code === 'DRC-AIRWIRE').length, 1);
+  assert.ok(analysis.violations.some(v => v.code === 'DRC-POUR'));
+});
+
+test('Ratsnest handles copper islands with more vertices than the JavaScript argument limit', () => {
+  const { project, libraries } = fixture();
+  const ring = Array.from({ length: 200000 }, (_, i) => ({
+    X: 10000000 + i,
+    Y: 10000000 + (i % 2),
+  }));
+  const pours = [{ signal: 'GND', layer: 1, islands: [[ring]] }];
+  assert.equal(computeAirwires(project.board, libraries, pours).length, 1);
+});
+
 test('Ratsnest respects SMD sides and the edited extent of blind/buried vias', () => {
   const { project, libraries, polygon } = fixture();
   project.board.elements[1].mirrored = true;
@@ -83,6 +109,33 @@ test('DRC uses a placed footprint Dimension outline instead of the default board
     runDrc(project, libraries).filter(violation => violation.code === 'DRC-DIMENSION').map(violation => violation.targetName),
     ['R2'],
   );
+});
+
+test('DRC checks trace and via copper against the configured board-edge clearance', () => {
+  const { project, libraries } = fixture();
+  project.board.drc.boardEdgeClearanceMm = 2;
+  project.board.signals[0].wires = [
+    { id: 'too-close', x1: 5, y1: 1.9, x2: 10, y2: 1.9, layer: 1, width: 0.4 },
+    { id: 'clear', x1: 5, y1: 3, x2: 10, y2: 3, layer: 1, width: 0.4 },
+  ];
+  project.board.signals[0].vias = [
+    { id: 'via-close', x: 20, y: 2.2, drill: 0.4, diameter: 0.6, extent: '1-16' },
+    { id: 'via-clear', x: 25, y: 3, drill: 0.4, diameter: 0.6, extent: '1-16' },
+  ];
+  const errors = runDrc(project, libraries).filter(v => v.code === 'DRC-COPPER-DIMENSION');
+  assert.deepEqual(errors.map(v => v.id).sort(), ['drc_copper_dimension_too-close', 'drc_copper_dimension_via-close']);
+});
+
+test('DRC checks pads and traces against board cutouts as well as the outer edge', () => {
+  const { project, libraries } = fixture();
+  project.board.drc.boardEdgeClearanceMm = 2;
+  project.board.elements[0].x = 1.5;
+  project.board.plainCircles = [{ id: 'cutout', layer: 20, x: 20, y: 15, radius: 2, width: 0 }];
+  project.board.signals[0].wires = [
+    { id: 'cross-cutout', x1: 15, y1: 15, x2: 25, y2: 15, layer: 1, width: 0.2 },
+  ];
+  const errors = runDrc(project, libraries).filter(v => v.code === 'DRC-COPPER-DIMENSION');
+  assert.deepEqual(errors.map(v => v.id).sort(), ['drc_copper_dimension_U0:1', 'drc_copper_dimension_cross-cutout']);
 });
 
 test('partially routed airwires start at the connected trace endpoint instead of the original pad', () => {

@@ -169,6 +169,7 @@ export function parseEagleDruFile(content: string, fileName = 'custom.dru'): Par
     layerSetup,
     druName: druBaseName,
     druDescription: cleanedDesc.slice(0, 220),
+    eagleParams: rawParams,
     clearanceMatrix: {
       wireWireMm: mdWireWire,
       wirePadMm: mdWirePad,
@@ -237,7 +238,7 @@ export function serializeEagleDruFile(
       ? `(${routeConfig.activeCopperLayers.join('*')})`
       : '(1*16)');
 
-  return [
+  const generated = [
     `description[cs] = <b>${drc.druName || title}</b>\\n<p>${drc.druDescription || 'Exportováno z EAGLE Cloud EDA.'}</p>`,
     `description[en] = <b>${drc.druName || title}</b>\\n<p>${drc.druDescription || 'Exported from EAGLE Cloud EDA.'}</p>`,
     `layerSetup = ${layerSetup}`,
@@ -309,6 +310,29 @@ export function serializeEagleDruFile(
     `maxErrors = 50`,
     '',
   ].join('\n');
+  if (!drc.eagleParams) return generated;
+
+  const params: Record<string, string> = {};
+  for (const line of generated.split('\n')) {
+    const separator = line.indexOf('=');
+    if (separator > 0) params[line.slice(0, separator).trim()] = line.slice(separator + 1).trim();
+  }
+  Object.assign(params, drc.eagleParams);
+
+  const lengths: Record<string, number> = {
+    mdWireWire: ww, mdWirePad: wp, mdWireVia: wv, mdPadPad: pp,
+    mdPadVia: pv, mdViaVia: vv, mdSmdPad: sp, mdSmdVia: sv,
+    mdSmdSmd: ss, mdViaViaSameLayer: vvs, mdCopperDimension: edgeMm,
+    mdDrill: dr, msWidth: widthMm, msDrill: drillMm, rlMinViaOuter: ringMm,
+  };
+  for (const [key, value] of Object.entries(lengths)) {
+    const original = drc.eagleParams[key];
+    if (original === undefined || parseDruLengthToMm(original, NaN) !== value) {
+      params[key] = `${value}mm`;
+    }
+  }
+  if (drc.layerSetup && drc.layerSetup !== drc.eagleParams.layerSetup) params.layerSetup = drc.layerSetup;
+  return Object.entries(params).map(([key, value]) => `${key} = ${value}`).join('\n') + '\n';
 }
 
 export const EAGLE_DRU_PRESETS: EagleDruPreset[] = [
