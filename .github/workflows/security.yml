@@ -81,7 +81,7 @@ jobs:
           docker run --rm --network none -v "$PWD/project:/src:ro" -v "$PWD/rules:/rules:ro" \
             --workdir /src --entrypoint semgrep \
             semgrep/semgrep@sha256:7addb2e70ff1a67e571b3b5ace219c6148b3cb0ba533008a6e1cf5d6ef164402 \
-            scan --metrics=off --disable-version-check --strict --error --severity ERROR \
+            scan --metrics=off --disable-version-check --strict --error --timeout 30 --severity ERROR \
             --config /rules/javascript/lang/security --config /rules/javascript/express/security \
             --config /rules/typescript/lang/security --config /rules/typescript/react/security \
             --json . > semgrep.json
