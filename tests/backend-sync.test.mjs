@@ -29,6 +29,7 @@ test('large catalogs and projects synchronize incrementally without parsing unch
   let catalogVersion = 1, projectVersion = 1, detailRequests = 0, metadataRequests = 0, aborted = 0, holdDetails = false;
   let projectOffline = false;
   const canceledPolls = [];
+  let pendingBodyRead = false;
   const failures = [], updates = [], projectUpdates = [], stops = [];
   t.after(() => {
     stops.forEach(stop => stop());
@@ -48,14 +49,27 @@ test('large catalogs and projects synchronize incrementally without parsing unch
         init.signal.addEventListener('abort', () => { aborted++; reject(init.signal.reason); }, { once: true });
       });
       data = { library: libraries.find(library => url.endsWith(`/${library.id}`)) };
-    } else if (url === '/api/projects' || url === '/api/me/git') {
+    } else if (url === '/api/projects') {
       return new Promise(resolve => {
         init.signal?.addEventListener('abort', () => {
           canceledPolls.push(url);
-          // Simulate a response that has already arrived when the old session is canceled.
+          // Cancel before the headers arrive.
           resolve(new Response(JSON.stringify({ error: 'Old session' }), { status: 401 }));
         }, { once: true });
       });
+    } else if (url === '/api/me/git') {
+      // Headers arrive first, then cancellation occurs while the error body is being read.
+      const response = new Response(null, { status: 401 });
+      response.json = () => {
+        pendingBodyRead = true;
+        return new Promise(resolve => {
+          init.signal?.addEventListener('abort', () => {
+            canceledPolls.push(url);
+            resolve({ error: 'Old session' });
+          }, { once: true });
+        });
+      };
+      return response;
     } else if (url === '/api/projects/board') {
       if (projectOffline) throw new TypeError('Test connection interrupted');
       data = project;
@@ -139,6 +153,7 @@ test('large catalogs and projects synchronize incrementally without parsing unch
   const stopProjects = subscribeUserProjects('old-account', () => canceledUpdates++, error => failures.push(error));
   stops.push(stopGitConfig, stopProjects);
   await drain();
+  assert.equal(pendingBodyRead, true, '401 body must be pending before unsubscribe');
   stopGitConfig();
   stopProjects();
   await drain();
