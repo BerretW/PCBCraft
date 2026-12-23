@@ -9,3 +9,6 @@ coverage/
 !.env.example
 certs/*
 !certs/.gitkeep
+.vscode/sftp.json
+test-results/
+playwright-report/

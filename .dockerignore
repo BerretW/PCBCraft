@@ -7,3 +7,6 @@ coverage
 !.env.example
 certs
 *.log
+.vscode
+test-results
+playwright-report

@@ -1,0 +1,27 @@
+{
+  "limits": {
+    "importBig": 235,
+    "retainedHeap": 16,
+    "libraries": 95,
+    "pour": 6500,
+    "drc": 7800,
+    "route": 50,
+    "save": 125,
+    "sync": 310,
+    "redrawSchematic": 12,
+    "redrawBoard": 80,
+    "pointer": 75
+  },
+  "results": {
+    "pour": [
+      { "signal": "GND", "layer": 1, "islands": 26, "areaMm2": 6204.39 },
+      { "signal": "GND", "layer": 16, "islands": 13, "areaMm2": 6126.52 }
+    ],
+    "drc": {
+      "violations": 25,
+      "airwires": 0,
+      "byCode": { "error:DRC-CLR-WS": 2, "error:DRC-COPPER-DIMENSION": 4, "warning:DRC-DRILL": 19 }
+    },
+    "route": { "routed": 1, "wires": 2, "vias": 1 }
+  }
+}

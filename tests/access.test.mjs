@@ -3,43 +3,7 @@ import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer } from 'node:net';
 import { mock, test } from 'node:test';
-import { PGlite } from '@electric-sql/pglite';
-
-// Use PostgreSQL's actual SQL engine without requiring a local database service.
-class MemoryPool {
-  static instance;
-  database = new PGlite();
-  queue = Promise.resolve();
-
-  constructor() {
-    MemoryPool.instance = this;
-  }
-
-  async connect() {
-    const previous = this.queue;
-    let unlock;
-    this.queue = new Promise((resolve) => { unlock = resolve; });
-    await previous;
-    return { query: this.execute.bind(this), release: unlock };
-  }
-
-  async execute(sql, params) {
-    // PGlite has one connection; the queue above models the pool's exclusive transactions.
-    if (/^SELECT pg_advisory_(?:xact_)?(?:un)?lock/.test(sql)) return { rows: [], rowCount: 1 };
-    const result = params?.length
-      ? await this.database.query(sql, params)
-      : (await this.database.exec(sql)).at(-1);
-    return { rows: result.rows, rowCount: result.rows.length || result.affectedRows || 0 };
-  }
-
-  async query(sql, params) {
-    const client = await this.connect();
-    try { return await client.query(sql, params); }
-    finally { client.release(); }
-  }
-
-  async end() { await this.database.close(); }
-}
+import { MemoryPool } from './support/memory-pool.mjs';
 
 test('first-admin setup, mandatory login and distinct view/edit links', async (t) => {
   const reservation = createServer();
@@ -50,11 +14,13 @@ test('first-admin setup, mandatory login and distinct view/edit links', async (t
 
   process.env.PORT = String(port);
   process.env.NODE_ENV = 'production';
+  process.env.DOTENV_CONFIG_PATH = process.platform === 'win32' ? 'NUL' : '/dev/null';
+  for (const key of ['DATABASE_URL', 'DB_PASSWORD_FILE', 'APP_SESSION_SECRET_FILE']) delete process.env[key];
   process.env.DB_PASSWORD = randomBytes(32).toString('hex');
   process.env.APP_SESSION_SECRET = randomBytes(32).toString('hex');
   mock.module('pg', { namedExports: { Pool: MemoryPool } });
   const { startServer } = await import('../server.ts');
-  let server = await startServer();
+  let server = await startServer('127.0.0.1');
   if (!server.listening) await once(server, 'listening');
   t.after(async () => {
     await new Promise((resolve) => server.close(resolve));
@@ -177,6 +143,50 @@ test('first-admin setup, mandatory login and distinct view/edit links', async (t
 
   let viewToken;
   let editToken;
+  await t.test('concurrent writes never mix a board from one revision with another schematic', async () => {
+    const url = '/api/projects/parallel';
+    const bodies = ['left', 'right'].map(label => ({
+      ...project, name: label, hasSchematic: true, schematicXml: `<schematic name="${label}"/>`, boardXml: `<board name="${label}"/>`,
+    }));
+    const writes = await Promise.all(bodies.map(body => request(url, { method: 'PUT', session: owner, body })));
+    assert.ok(writes.some(result => result.status === 200));
+    assert.ok(writes.every(result => [200, 409, 412].includes(result.status)));
+    const saved = (await request(url, { session: owner })).data;
+    const expected = bodies.find(body => body.name === saved.project.name);
+    assert.equal(saved.schematicXml, expected.schematicXml);
+    assert.equal(saved.boardXml, expected.boardXml);
+    await request(url, { method: 'DELETE', session: owner });
+  });
+  await t.test('an incomplete save leaves the last complete project readable and deletable', async () => {
+    const url = '/api/projects/save-check';
+    assert.equal((await request(url, { method: 'PUT', session: owner, body: project })).status, 200);
+    assert.equal((await request(url, { method: 'PUT', session: owner, body: { ...project, revision: 2, boardXml: null } })).status, 422);
+    const restored = await request(url, { session: owner });
+    assert.equal(restored.data.project.revision, 1);
+    assert.equal(restored.data.boardXml, project.boardXml);
+    assert.equal((await request(url, { method: 'DELETE', session: owner })).status, 200);
+    assert.equal((await request(url, { session: owner })).status, 404);
+  });
+
+  await t.test('Git pull imports only the selected CAD directory; provider downtime is not an empty success', async (gitTest) => {
+    const localFetch = globalThis.fetch;
+    let offline = false;
+    gitTest.mock.method(globalThis, 'fetch', (url, options) => {
+      if (url.startsWith(`${base}/`)) return localFetch(url, options);
+      const api = 'https://api.github.com/repos/test/design/';
+      if (url === `${api}git/trees/main?recursive=1`) return offline ? new Response(null, { status: 503 }) :
+        Response.json({ sha: 'tree', tree: ['pcb/main.brd', 'other/test.sch', 'pcb/info.txt'].map(path => ({ path, sha: path, type: 'blob' })) });
+      if (url === `${api}git/blobs/pcb/main.brd`) return Response.json({ content: Buffer.from(project.boardXml).toString('base64'), encoding: 'base64' });
+      if (url === `${api}commits/main`) return Response.json({ sha: 'commit' });
+      throw new Error('Unexpected provider request');
+    });
+    const options = { method: 'POST', session: owner, body: { owner: 'test', repo: 'design', branch: 'main', basePath: 'pcb' } };
+    const pulled = await request('/api/git/pull', options);
+    assert.equal(pulled.status, 200);
+    assert.deepEqual(pulled.data, { headSha: 'commit', files: [{ name: 'main.brd', path: 'pcb/main.brd', ext: 'brd', content: project.boardXml }] });
+    offline = true;
+    assert.equal((await request('/api/git/pull', options)).status, 503);
+  });
   await t.test('only the owner can issue links; a view link exposes only its project', async () => {
     assert.equal((await request('/api/projects/p1/share-links', { method: 'POST', body: { mode: 'view' }, session: other })).status, 404);
     const view = await request('/api/projects/p1/share-links', { method: 'POST', body: { mode: 'view' }, session: owner });
@@ -230,7 +240,7 @@ test('first-admin setup, mandatory login and distinct view/edit links', async (t
 
   await t.test('restarting preserves setup completion and does not reapply migrations', async () => {
     await new Promise((resolve) => server.close(resolve));
-    server = await startServer();
+    server = await startServer('127.0.0.1');
     if (!server.listening) await once(server, 'listening');
     assert.equal((await request('/api/auth/setup')).data.setupRequired, false);
     const versions = await MemoryPool.instance.query('SELECT count(*)::int AS n FROM schema_migrations');
@@ -238,5 +248,6 @@ test('first-admin setup, mandatory login and distinct view/edit links', async (t
     const loggedIn = await request('/api/auth/login', { method: 'POST', body: account('owner') });
     assert.equal(loggedIn.status, 200);
     assert.equal(loggedIn.data.user.isAdmin, true);
+    assert.equal((await request('/api/projects/p1', { session: loggedIn })).data.boardXml, project.boardXml);
   });
 });

@@ -12,6 +12,13 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
+    "test": "node scripts/tests.mjs all",
+    "test:unit": "node scripts/tests.mjs unit",
+    "test:integration": "node scripts/tests.mjs integration",
+    "test:e2e": "playwright test",
+    "test:coverage": "node scripts/tests.mjs coverage",
+    "bench": "node benchmarks/run.mjs",
+    "check": "npm run lint && npm test && npm run build && npm run build:server",
     "test:access": "node --experimental-test-module-mocks --import tsx --test tests/access.test.mjs",
     "test:library": "node --import tsx --test tests/library-variants.test.mjs",
     "test:routing": "node --import tsx --test tests/routing-restrict.test.mjs tests/copper-pour.test.mjs tests/board-analysis.test.mjs tests/board-interaction.test.mjs",
@@ -34,6 +41,7 @@
     "vite": "^8.3.0"
   },
   "devDependencies": {
+    "@playwright/test": "1.66.1",
     "@types/clipper-lib": "6.4.0",
     "@electric-sql/pglite": "^0.6.3",
     "@types/pg": "^8.15.5",

@@ -1,0 +1,145 @@
+name: Security
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_call:
+    inputs:
+      keep_image:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  dependencies:
+    name: Dependency advisories and licenses
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+          check-latest: true
+      - run: npm install --global --ignore-scripts npm@11.19.0 && npm ci --ignore-scripts
+      - id: ready
+        run: mkdir -p reports
+      - name: Check license metadata of all locked packages (including optional dependencies)
+        run: |
+          node --input-type=module <<'JS' | tee reports/licenses.tsv
+          import fs from 'node:fs';
+          const { packages } = JSON.parse(fs.readFileSync('package-lock.json', 'utf8'));
+          const reviewed = new Set(['0BSD', 'Apache-2.0', 'BSD-2-Clause', 'BSD-3-Clause',
+            'BlueOak-1.0.0', 'CC-BY-4.0', 'ISC', 'MIT', 'MPL-2.0']);
+          for (const [path, pkg] of Object.entries(packages)) {
+            if (!path) continue;
+            // This exact upstream release spells Boost Software License 1.0 "BSL".
+            const clipper = path === 'node_modules/clipper-lib' && pkg.version === '6.4.2'
+              && pkg.license === 'BSL' && /Boost Software License Ver 1\./.test(fs.readFileSync(`${path}/clipper.js`, 'utf8'));
+            console.log(`${path}\t${pkg.version}\t${pkg.license || 'UNKNOWN'}`);
+            if (!reviewed.has(pkg.license) && !clipper) process.exitCode = 1;
+          }
+          JS
+      - name: Audit locked dependencies (including development tools)
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        run: npm audit --package-lock-only --audit-level=high --json > reports/npm-audit.json
+      - name: Save dependency reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: dependency-reports
+          path: reports/
+          if-no-files-found: ignore
+          retention-days: 14
+
+  static:
+    name: Static security analysis
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          path: project
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: semgrep/semgrep-rules
+          ref: bcee624f7732fd29d7fea9a3256a4aa9d3a9bbe3
+          path: rules
+          persist-credentials: false
+      - name: Scan TypeScript and JavaScript locally (Semgrep CE 1.190.0)
+        run: |
+          docker run --rm --network none -v "$PWD/project:/src:ro" -v "$PWD/rules:/rules:ro" \
+            --workdir /src --entrypoint semgrep \
+            semgrep/semgrep@sha256:7addb2e70ff1a67e571b3b5ace219c6148b3cb0ba533008a6e1cf5d6ef164402 \
+            scan --metrics=off --disable-version-check --strict --error --severity ERROR \
+            --config /rules/javascript/lang/security --config /rules/javascript/express/security \
+            --config /rules/typescript/lang/security --config /rules/typescript/react/security \
+            --json . > semgrep.json
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: static-analysis
+          path: semgrep.json
+          retention-days: 14
+
+  secrets:
+    name: Secret scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Reject local deployment credentials in the current tree
+        run: |
+          if git ls-files --error-unmatch -- .vscode/sftp.json >/dev/null 2>&1; then
+            echo '::error::Local SFTP profiles must not be tracked.'
+            exit 1
+          fi
+      - name: Scan full Git history with redacted output (Gitleaks CLI 8.30.1)
+        run: |
+          docker run --rm --network none -v "$PWD:/repo:ro" \
+            -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/repo \
+            zricethezav/gitleaks@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f \
+            git --redact=100 --log-opts=--all /repo
+
+  image:
+    name: Container vulnerability scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - run: docker build --pull --tag pcbcraft:validated . && docker save -o image.tar pcbcraft:validated
+      - name: Scan the built image for HIGH/CRITICAL advisories (Trivy 0.77.0)
+        run: |
+          docker run --rm -v "$PWD/image.tar:/scan/image.tar:ro" \
+            aquasec/trivy@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36 \
+            image --input /scan/image.tar --scanners vuln --severity HIGH,CRITICAL \
+            --no-progress --exit-code 1 --format json > trivy.json
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: image-scan
+          path: trivy.json
+          retention-days: 14
+      - name: Retain exactly the scanned image for authorized publication
+        if: inputs.keep_image
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: validated-image
+          path: image.tar
+          if-no-files-found: error
+          retention-days: 7
