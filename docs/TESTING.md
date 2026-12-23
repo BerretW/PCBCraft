@@ -16,3 +16,5 @@ Na Windows i Linuxu používejte npm skripty, nikoli seznam několika ručně vy
 Výchozí lokální V8 měření: řádky 70,60 %, větve 73,80 %, funkce 66,75 %. Počáteční brány 65/65/60 % ponechávají rezervu pro odlišné verze Node; zvyšovat podle výsledků stabilní CI, nikoli vynecháváním souborů. K opravě datové ztráty přidat nejmenší fixture, která před opravou selhává. Nenahrazovat významové porovnání kontrolou velikosti souboru. U UI opravy ověřit uložení a znovuotevření, nejen vzhled plátna.
 
 Docker job v CI navíc sestaví skutečný runtime, spustí na jednorázovém GitHub runneru oddělený Compose projekt s PostgreSQL 17, uloží kontrolní projekt a po zastavení a spuštění obou služeb jej načte pod přihlášeným účtem. Skript je určen výhradně pro testovací kontejner, nikoli pro provozní smoke test.
+
+Produkční image neobsahuje npm, npx, Corepack ani Yarn; instalace závislostí probíhá ve fázi build. Ověření runtime nad PostgreSQL a sken Trivy proto musí projít i po odstranění těchto nástrojů.

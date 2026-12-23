@@ -9,6 +9,13 @@ RUN npm run build && npm run build:server && npm prune --omit=dev --ignore-scrip
 
 FROM node:22-alpine AS runtime
 
+# Apply available Alpine security fixes; package managers are build-time only.
+# The production container executes server.js directly using Node.
+RUN apk upgrade --no-cache \
+    && rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack \
+       /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack \
+       /usr/local/bin/yarn /usr/local/bin/yarnpkg /opt/yarn-*
+
 ENV NODE_ENV=production
 ENV PORT=3004
 WORKDIR /app

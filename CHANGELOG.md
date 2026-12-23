@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Produkční Docker image aktualizuje systémové balíčky Alpine a neobsahuje nepotřebné npm, Corepack ani Yarn; build stage zůstává beze změny.
 - Ukončení odběrů projektů a Git konfigurace ruší probíhající HTTP požadavky; zrušená odpověď již neukončí novou relaci.
 - Security CI vypisuje identifikátory a verze balíčků zjištěných Trivy přímo do logu, bez oslabení skenu.
 
