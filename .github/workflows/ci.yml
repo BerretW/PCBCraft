@@ -1,0 +1,72 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_call:
+    inputs:
+      release_bundle:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  check:
+    name: TypeScript, tests and production builds
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+          check-latest: true
+      - run: npm install --global --ignore-scripts npm@11.19.0 && npm ci --ignore-scripts
+      - run: npx --no-install playwright install --with-deps chromium
+      - id: ready
+        run: mkdir -p reports
+      - run: npm run lint
+      - run: npm run test:unit 2>&1 | tee reports/unit.log
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+      - run: npm run test:integration 2>&1 | tee reports/integration.log
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+      - run: npm run build && npm run build:server
+      - name: Archive production files
+        if: inputs.release_bundle
+        run: tar -czf pcbcraft-app.tar.gz dist server.js migrations package.json package-lock.json
+      - name: Save production bundle
+        if: inputs.release_bundle
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-bundle
+          path: pcbcraft-app.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+      - name: Save test output
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ci-test-reports
+          path: reports/*.log
+          if-no-files-found: ignore
+          retention-days: 14
+
+  docker:
+    name: Docker build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - run: docker compose config --quiet
+      - run: docker build --pull --tag pcbcraft:ci .

@@ -1,0 +1,124 @@
+name: Release
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stable-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  version:
+    name: Validate stable tag and reviewed commit
+    if: github.event.created && !github.event.deleted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require stable package version, matching lockfile and main ancestry
+        shell: bash
+        run: |
+          git merge-base --is-ancestor HEAD refs/remotes/origin/main
+          node --input-type=module <<'JS'
+          import fs from 'node:fs';
+          const version = JSON.parse(fs.readFileSync('package.json', 'utf8')).version;
+          const lock = JSON.parse(fs.readFileSync('package-lock.json', 'utf8'));
+          if (!/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(version) ||
+              process.env.GITHUB_REF_NAME !== `v${version}` ||
+              lock.version !== version || lock.packages[''].version !== version)
+            throw new Error('Tag, stable package.json version and lockfile version must match');
+          JS
+
+  ci:
+    needs: version
+    uses: ./.github/workflows/ci.yml
+    with:
+      release_bundle: true
+  e2e:
+    needs: version
+    uses: ./.github/workflows/e2e.yml
+  security:
+    needs: version
+    uses: ./.github/workflows/security.yml
+    with:
+      keep_image: ${{ vars.PUBLISH_GHCR == 'true' }}
+
+  approval:
+    name: Require release environment approval
+    needs: [ci, e2e, security]
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      actions: read
+    timeout-minutes: 5
+    steps:
+      - name: Fail closed if the environment did not receive an approval for this run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/approvals" \
+            --jq '.[] | select(.state == "approved") | .environments[] | select(.name == "release") | .id' \
+            | grep -Eq '^[0-9]+$'
+
+  image:
+    name: Publish versioned GHCR image
+    needs: approval
+    if: vars.PUBLISH_GHCR == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      packages: write
+    timeout-minutes: 15
+    outputs:
+      digest_ref: ${{ steps.publish.outputs.digest_ref }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: validated-image
+      - run: docker load --input image.tar
+      - id: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker tag pcbcraft:validated "$image:$GITHUB_REF_NAME"
+          docker push "$image:$GITHUB_REF_NAME"
+          digest_ref=$(docker inspect --format '{{index .RepoDigests 0}}' "$image:$GITHUB_REF_NAME")
+          [[ "$digest_ref" == "$image@"sha256:* ]]
+          echo "digest_ref=$digest_ref" >> "$GITHUB_OUTPUT"
+
+  publish:
+    name: Publish GitHub Release
+    needs: [approval, image]
+    if: ${{ !cancelled() && needs.approval.result == 'success' && (needs.image.result == 'success' || needs.image.result == 'skipped') }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-bundle
+      - name: Prepare versioned assets and checksums
+        env:
+          DIGEST_REF: ${{ needs.image.outputs.digest_ref }}
+        run: |
+          mkdir assets
+          mv pcbcraft-app.tar.gz "assets/pcbcraft-$GITHUB_REF_NAME.tar.gz"
+          cd assets
+          if [[ -n "$DIGEST_REF" ]]; then printf '%s\n' "$DIGEST_REF" > image-reference.txt; fi
+          sha256sum -- * > SHA256SUMS
+          sha256sum --check SHA256SUMS
+      - name: Publish with generated release notes (never deploy)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" assets/* --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --generate-notes --title "PCBCraft $GITHUB_REF_NAME"
