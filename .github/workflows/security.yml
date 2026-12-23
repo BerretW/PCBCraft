@@ -101,6 +101,12 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Reject local deployment credentials in the current tree
+        run: |
+          if git ls-files --error-unmatch -- .vscode/sftp.json >/dev/null 2>&1; then
+            echo '::error::Local SFTP profiles must not be tracked.'
+            exit 1
+          fi
       - name: Scan full Git history with redacted output (Gitleaks CLI 8.30.1)
         run: |
           docker run --rm --network none -v "$PWD:/repo:ro" \
