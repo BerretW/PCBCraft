@@ -26,21 +26,26 @@ Pokud `cloudflared` běží v kontejneru, `localhost` označuje tento kontejner,
 
 ## Aktualizace
 
-Nahrajte novou verzi souborů repozitáře do stejného adresáře a spusťte:
+Aktualizace je ruční změna schválená provozovatelem. Nejdřív ověřte tag, výsledky kontrol, kontrolní součty, release notes a kompatibilitu migrací. Zaznamenejte stávající tag, ID/digest obrazu, Compose project name, konfiguraci a názvy skutečných volumes. **Před aktualizací** dohodněte servisní okno, zastavte nové zápisy (`docker compose stop app`, nikoli databázi) a pořiďte konzistentní zálohu mimo adresář buildu, s omezenými právy a šifrovaným úložištěm. Příklad pro POSIX shell, s předem připraveným neveřejným `$BACKUP_DIR`:
 
 ```sh
-docker compose up -d --build
+set -eu
+umask 077
+: "${BACKUP_DIR:?Nastavte samostatny chraneny adresar pro tuto zalohu}"
+docker compose exec -T db sh -ec 'pg_dump -Fc -U "$POSTGRES_USER" "$POSTGRES_DB"' > "$BACKUP_DIR/db.dump"
+docker compose run --rm --no-deps -T --entrypoint tar initialize-secrets \
+  -C / -cf - db_secrets app_secrets > "$BACKUP_DIR/secrets.tar"
 ```
 
-Server před přijetím požadavků automaticky aplikuje dosud nepoužité migrace z `migrations/`. Již aplikované SQL migrace neupravujte; databázové změny přidávejte pod novým vzestupným číslem. Aplikace se při neúspěšné migraci nespustí a databáze zůstane zachována.
+Samostatně zajistěte `.env`, konfiguraci tunelu a předchozí Compose soubory. Archivy, hesla ani klíče neukládejte do Gitu nebo Actions artifacts. Ověřte seznam archivu (`pg_restore --list`) a hlavně **skutečnou obnovu** do prázdné izolované PostgreSQL 17 bez produkčních připojení. Obnovte SQL s `pg_restore --exit-on-error --no-owner` do této DB, zkontrolujte projekty, knihovny, oprávnění, migrace a otevření známého SCH/BRD. Ověřte obnovitelnost obou tajemství bez výpisu hodnot. Pokud zkouška selže, nepokračujte.
 
-Před významnou aktualizací vytvořte zálohu:
+Na ověřeném tagu sestavte `docker compose build app` nebo použijte schválený verzovaný obraz připnutý na digest v lokálním Compose override. Uchovejte starý obraz pod samostatným tagem. Spusťte `docker compose up -d --no-build` ve **stejném Compose projektu**. Server před nasloucháním aplikuje každou dosud nepoužitou migraci samostatně transakčně; při selhání se nespustí, dříve dokončené migrace ale již mohou být zapsané. Aplikované SQL neupravujte, přidávejte nové číslované soubory.
 
-```sh
-docker compose exec -T db pg_dump -U pcbcraft pcbcraft > pcbcraft-backup.sql
-```
+Ověřte `docker compose ps`, `curl --fail http://127.0.0.1:3004/api/health`, veřejné HTTPS přes tunel, login a otevření kontrolního projektu. Na vyhrazeném smoke projektu ověřte zápis, znovunačtení, oprávnění a export. Až poté povolte běžné zápisy a zaznamenejte výsledek, čas, digest a použitou zálohu.
 
-Pokud jste změnili `DB_USER` nebo `DB_NAME` v `.env`, použijte jejich hodnoty také v příkazu `pg_dump`.
+### Rollback
+
+Zastavte příjem zápisů a uschovejte stav po incidentu. Pokud je stará aplikace **prokazatelně kompatibilní s aktuálním schématem**, spusťte předchozí ověřený image s původní konfigurací a opakujte health a smoke test. Jinak obnovte předaktualizační dump a obě tajemství do **nových oddělených volumes** v izolované instalaci se starou verzí aplikace. Neobnovujte přes jedinou živou kopii. Ověřte projekty a přihlášení, dohodněte s vlastníkem zachování nebo řízené přehrání změn od zálohy a teprve po schválení přepněte provoz na obnovenou instanci. Původní volumes nemažte; prosté spuštění starého obrazu nevrátí SQL migrace.
 
 Při přechodu ze starší Compose verze s Caddy použijte `docker compose up -d --build --remove-orphans`. Databázové volumes zůstanou zachované.
 
