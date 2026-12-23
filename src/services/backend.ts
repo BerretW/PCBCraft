@@ -69,11 +69,13 @@ async function api<T>(url: string, init: RequestInit = {}, cache?: ApiCache<T>):
     ...init, headers, credentials: 'include',
     cache: cache?.etag ? 'no-cache' : init.cache,
   });
+  init.signal?.throwIfAborted();
   if (response.status === 304) {
     if (cache?.value !== undefined) return cache.value;
     throw new Error('Server vrátil nezměněná data bez předchozího načtení.');
   }
   const payload = (await response.json().catch(() => ({}))) as { error?: string; csrfToken?: string };
+  init.signal?.throwIfAborted();
   if (!response.ok) {
     if (response.status === 401 && !['/api/auth/login', '/api/auth/setup', '/api/auth/register'].includes(url)) {
       window.dispatchEvent(new Event('pcbcraft-session-ended'));
@@ -213,7 +215,7 @@ export function subscribeUserGitConfig(
   onError?: (err: Error) => void
 ): Unsubscribe {
   return subscribe(
-    () => api<{ config: GitRepoConfig | null }>('/api/me/git').then((r) => r.config),
+    (signal) => api<{ config: GitRepoConfig | null }>('/api/me/git', { signal }).then((r) => r.config),
     onData,
     onError
   );
@@ -253,7 +255,7 @@ export function subscribeUserProjects(
   onError?: (err: Error) => void
 ): Unsubscribe {
   return subscribe(
-    () => api<{ projects: CloudProjectMeta[] }>('/api/projects').then((r) => r.projects),
+    (signal) => api<{ projects: CloudProjectMeta[] }>('/api/projects', { signal }).then((r) => r.projects),
     onData,
     onError
   );

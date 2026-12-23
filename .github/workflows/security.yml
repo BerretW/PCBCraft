@@ -129,6 +129,14 @@ jobs:
             aquasec/trivy@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36 \
             image --input /scan/image.tar --scanners vuln --severity HIGH,CRITICAL \
             --no-progress --exit-code 1 --format json > trivy.json
+      - name: Summarize container advisories in the job log
+        if: ${{ !cancelled() }}
+        run: |
+          if [[ -s trivy.json ]]; then
+            jq -r '.Results[]? | .Target as $target | .Vulnerabilities[]? |
+              ["Trivy finding", $target, .VulnerabilityID, .PkgName, .InstalledVersion,
+               (.FixedVersion // ""), .Severity] | @tsv' trivy.json
+          fi
       - if: ${{ !cancelled() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

@@ -5,9 +5,11 @@ import { setImmediate } from 'node:timers/promises';
 test('large catalogs and projects synchronize incrementally without parsing unchanged XML', async (t) => {
   const timers = new Set();
   const previousWindow = globalThis.window;
+  let sessionEndedEvents = 0;
   globalThis.window = {
     setInterval(callback) { timers.add(callback); return callback; },
     clearInterval(callback) { timers.delete(callback); },
+    dispatchEvent(event) { if (event.type === 'pcbcraft-session-ended') sessionEndedEvents++; },
   };
   let libraryParses = 0, boardParses = 0;
   mock.module('../src/engine/eagleXml.ts', { namedExports: {
@@ -18,7 +20,7 @@ test('large catalogs and projects synchronize incrementally without parsing unch
     parseSchematicXml: () => { throw new Error('Unexpected schematic parsing'); },
     serializeLibraryToXml: () => '', serializeSchematicToXml: () => '', serializeBoardToXml: () => '',
   } });
-  const { subscribeUserLibraries, subscribeProjectFiles } = await import('../src/services/backend.ts');
+  const { subscribeUserLibraries, subscribeProjectFiles, subscribeUserGitConfig, subscribeUserProjects } = await import('../src/services/backend.ts');
   let libraries = Array.from({ length: 212 }, (_, i) => ({
     id: `lib-${i}`, name: `Library ${i}`, description: '', enabled: true,
     updatedAt: '2026-12-13T20:00:00.000Z', version: '1', lbrXml: `<library index="${i}"/>`,
@@ -26,6 +28,7 @@ test('large catalogs and projects synchronize incrementally without parsing unch
   const project = { project: { id: 'board', revision: 1, lastEditedByDevice: 'peer' }, boardXml: '<board/>' };
   let catalogVersion = 1, projectVersion = 1, detailRequests = 0, metadataRequests = 0, aborted = 0, holdDetails = false;
   let projectOffline = false;
+  const canceledPolls = [];
   const failures = [], updates = [], projectUpdates = [], stops = [];
   t.after(() => {
     stops.forEach(stop => stop());
@@ -45,6 +48,14 @@ test('large catalogs and projects synchronize incrementally without parsing unch
         init.signal.addEventListener('abort', () => { aborted++; reject(init.signal.reason); }, { once: true });
       });
       data = { library: libraries.find(library => url.endsWith(`/${library.id}`)) };
+    } else if (url === '/api/projects' || url === '/api/me/git') {
+      return new Promise(resolve => {
+        init.signal?.addEventListener('abort', () => {
+          canceledPolls.push(url);
+          // Simulate a response that has already arrived when the old session is canceled.
+          resolve(new Response(JSON.stringify({ error: 'Old session' }), { status: 401 }));
+        }, { once: true });
+      });
     } else if (url === '/api/projects/board') {
       if (projectOffline) throw new TypeError('Test connection interrupted');
       data = project;
@@ -123,6 +134,16 @@ test('large catalogs and projects synchronize incrementally without parsing unch
   stopCanceled();
   await drain();
   assert.equal(aborted, 4, 'unsubscribe aborts all bounded in-flight downloads');
+  assert.equal(canceledUpdates, 0);
+  const stopGitConfig = subscribeUserGitConfig('old-account', () => canceledUpdates++, error => failures.push(error));
+  const stopProjects = subscribeUserProjects('old-account', () => canceledUpdates++, error => failures.push(error));
+  stops.push(stopGitConfig, stopProjects);
+  await drain();
+  stopGitConfig();
+  stopProjects();
+  await drain();
+  assert.deepEqual(canceledPolls.sort(), ['/api/me/git', '/api/projects']);
+  assert.equal(sessionEndedEvents, 0, 'canceled requests cannot end a newer session');
   assert.equal(canceledUpdates, 0);
   assert.deepEqual(failures, []);
 });
