@@ -1,0 +1,3 @@
+# 2026-12-23: Owner confirmed rotation of the retired Firebase API key.
+# Only this historical commit/file/rule/line is exempted; all new findings fail CI.
+bbad119cf0f1ebf1d3f5c9efea14873392c6fb95:firebase-applet-config.json:gcp-api-key:4

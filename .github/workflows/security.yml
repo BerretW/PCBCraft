@@ -122,7 +122,7 @@ jobs:
           docker run --rm --network none -v "$PWD:/repo:ro" -v "$report_dir:/report" \
             -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/repo \
             zricethezav/gitleaks@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f \
-            git --redact=100 --log-opts=--all --report-format json --report-path /report/gitleaks.json /repo || status=$?
+            git --redact=100 --log-opts=--all --gitleaks-ignore-path /repo/.gitleaksignore --report-format json --report-path /report/gitleaks.json /repo || status=$?
           if [[ -s "$report_dir/gitleaks.json" ]]; then
             jq -r '.[] | ["Gitleaks finding", .RuleID, .File, .Commit, .Fingerprint] | @tsv' "$report_dir/gitleaks.json"
           fi
