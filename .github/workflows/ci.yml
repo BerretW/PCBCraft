@@ -64,9 +64,20 @@ jobs:
     name: Docker build
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    env:
+      COMPOSE_PROJECT_NAME: pcbcraft-ci
+      APP_DOMAIN: pcbcraft-ci.invalid
+      DB_NAME: pcbcraft_ci
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - run: docker compose config --quiet
-      - run: docker build --pull --tag pcbcraft:ci .
+      - run: docker compose build --pull app
+      - name: Smoke test with a fresh PostgreSQL 17 service
+        run: |
+          docker compose up -d --no-build --wait --wait-timeout 180
+          docker compose exec -T app node --input-type=module - setup < scripts/ci-postgres-smoke.mjs
+          docker compose stop app db
+          docker compose up -d --no-build --wait --wait-timeout 180
+          docker compose exec -T app node --input-type=module - recover < scripts/ci-postgres-smoke.mjs
