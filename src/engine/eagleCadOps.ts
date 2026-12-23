@@ -5,6 +5,7 @@ import type {
   EagleElement,
   EagleElementAttribute,
   EagleLibrary,
+  EaglePad,
   EaglePackage,
   EagleProject,
   EagleRouteConfig,
@@ -17,6 +18,7 @@ import { runSmartAutorouterSync } from './smartAutorouter';
 import { resolveDeviceVariant } from './deviceVariants';
 import { COPPER_SCALE, boardOutline, clipCopper, copperIslands, collectCopperContacts, computeCopperPours, intersectCopper, offsetCopper, subtractCopper, type CopperPour } from './copperPour';
 import { findViaRoutingRegion, regionalMinWidth } from './routingRegions';
+import { pointToPadShapeDistance, resolvePadGeometry, resolveSmdGeometry, segmentToPadShapeDistance } from './routingGeometry';
 import {
   computeClassCalculatedImpedanceOhm,
   computeCpwgWidthMm,
@@ -1160,48 +1162,44 @@ export function analyzeDrc(project: EagleProject, libraries: EagleLibrary[]): { 
     rx: number;
     ry: number;
     isRound: boolean;
+    shape: EaglePad['shape'];
+    rotationDeg: number;
     layer: number; // 0 = through-hole (all copper layers)
     sigName: string; // '' = unconnected / mounting hole
     label: string;
   }
   const drcPads: DrcPadObj[] = [];
-  const drcMinAnnular = board.drc?.annularRingMm || 0.24;
   for (const el of board.elements) {
     const pkg = findPackage(libraries, el.library, el.packageName);
     if (!pkg) continue;
     for (const smd of pkg.smds) {
-      const pt = transformPoint(smd.x, smd.y, el.x, el.y, el.rot, el.mirrored);
-      const totalRot = (((el.rot + (smd.rot || 0)) % 180) + 180) % 180;
-      const swapped = Math.abs(totalRot - 90) < 45;
-      const rx = (swapped ? smd.dy : smd.dx) / 2;
-      const ry = (swapped ? smd.dx : smd.dy) / 2;
-      const effLayer = el.mirrored ? (smd.layer === 1 ? 16 : smd.layer === 16 ? 1 : smd.layer) : smd.layer;
+      const resolved = resolveSmdGeometry(smd, el);
       drcPads.push({
         kind: 'smd',
-        x: pt.x,
-        y: pt.y,
-        rx,
-        ry,
-        isRound: (smd.roundness ?? 0) >= 85 && Math.abs(rx - ry) < 0.05,
-        layer: effLayer,
+        x: resolved.x,
+        y: resolved.y,
+        rx: resolved.rx,
+        ry: resolved.ry,
+        isRound: resolved.isRound,
+        shape: 'square',
+        rotationDeg: el.rot + (smd.rot ?? 0),
+        layer: resolved.layer,
         sigName: padOwnerMap.get(`${el.name}::${smd.name}`) || '',
         label: `${el.name}.${smd.name}`,
       });
     }
     for (const pad of pkg.pads) {
-      const pt = transformPoint(pad.x, pad.y, el.x, el.y, el.rot, el.mirrored);
-      const restringAnnular = Math.min(0.45, Math.max(drcMinAnnular, pad.drill * 0.25));
-      const restringDia = pad.drill + 2 * restringAnnular;
-      const isLegacyAuto = Math.abs(pad.diameter - pad.drill * 1.8) < 0.03 || pad.diameter > pad.drill + 0.62;
-      const effDia = isLegacyAuto ? restringDia : pad.diameter;
-      const r = Math.max(effDia, pad.drill) / 2;
+      const resolved = resolvePadGeometry(pad, el, board.drc);
+      const r = Math.max(resolved.rx, resolved.ry);
       drcPads.push({
         kind: 'pad',
-        x: pt.x,
-        y: pt.y,
+        x: resolved.x,
+        y: resolved.y,
         rx: r,
         ry: r,
-        isRound: pad.shape !== 'square',
+        isRound: resolved.isRound,
+        shape: resolved.shape,
+        rotationDeg: resolved.rotationDeg,
         layer: 0,
         sigName: padOwnerMap.get(`${el.name}::${pad.name}`) || '',
         label: `${el.name}.${pad.name}`,
@@ -1216,6 +1214,8 @@ export function analyzeDrc(project: EagleProject, libraries: EagleLibrary[]): { 
         rx: h.drill / 2,
         ry: h.drill / 2,
         isRound: true,
+        shape: 'round',
+        rotationDeg: 0,
         layer: 0,
         sigName: '',
         label: `${el.name} Hole`,
@@ -1230,6 +1230,8 @@ export function analyzeDrc(project: EagleProject, libraries: EagleLibrary[]): { 
       rx: h.drill / 2,
       ry: h.drill / 2,
       isRound: true,
+      shape: 'round',
+      rotationDeg: 0,
       layer: 0,
       sigName: '',
       label: `Hole Ø${h.drill.toFixed(1)}`,

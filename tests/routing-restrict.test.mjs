@@ -82,10 +82,10 @@ test('polygon errors are checked after routing and the final pour is reported as
   assert.equal(result.project.board.signals[0].polygons[0].vertices.length, 2);
 });
 
-test('autorouter prefers fully connected results over fewer vias', () => {
+test('autorouter prefers legal results before connectivity and via count', () => {
   assert.ok(compareAutorouterQuality(
-    { unroutedCount: 0, drcCopperViolations: 2, viaCount: 120, totalLengthMm: 1800 },
     { unroutedCount: 1, drcCopperViolations: 0, viaCount: 2, totalLengthMm: 20 },
+    { unroutedCount: 0, drcCopperViolations: 2, viaCount: 120, totalLengthMm: 1800 },
   ) < 0);
   const completionVariant = buildAutorouterVariants({
     topDirection: '-', bottomDirection: '|', effort: 'medium',

@@ -8,6 +8,7 @@ node benchmarks/run.mjs --strict
 ```
 
 `npm run --silent bench` je ekvivalent prvního příkazu. Na čistém Linuxu použijte `npx playwright install --with-deps chromium`. Výstup na **stdout** je JSON se všemi vzorky, mediány, identifikací CPU/OS/Node/Chromia a otisky vstupních XML (SHA-256 po normalizaci konců řádků). Průběh a upozornění jdou na **stderr**. Není třeba server, databáze, účet ani vystavování projektu na síť.
+Po běhu se přehledný výsledek route také zapíše do [`report.md`](report.md); obsahuje aktuální route metriku a mediany benchmarku.
 
 ## Metodika
 

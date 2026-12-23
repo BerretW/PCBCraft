@@ -18,10 +18,18 @@
       { "signal": "GND", "layer": 16, "islands": 13, "areaMm2": 6126.52 }
     ],
     "drc": {
-      "violations": 25,
+      "violations": 47,
       "airwires": 0,
-      "byCode": { "error:DRC-CLR-WS": 2, "error:DRC-COPPER-DIMENSION": 4, "warning:DRC-DRILL": 19 }
+      "byCode": { "error:DRC-CLR-WP": 22, "error:DRC-CLR-WS": 2, "error:DRC-COPPER-DIMENSION": 4, "warning:DRC-DRILL": 19 }
     },
-    "route": { "routed": 1, "wires": 2, "vias": 1 }
+    "route": {
+      "routed": 1,
+      "airwires": 0,
+      "wires": 2,
+      "vias": 1,
+      "totalLengthMm": 5.73,
+      "ripupIterations": 0,
+      "drcViolations": 0
+    }
   }
 }

@@ -5,6 +5,7 @@ import type {
   AutorouterUnroutedDiagnostic,
   AutorouterVariantResult,
   EagleLibrary,
+  EaglePad,
   EagleProject,
   EagleRouteConfig,
   EagleSignal,
@@ -32,11 +33,13 @@ import {
   getMaxClassClearanceForClass,
   getProjectDiffPairs,
   resolveDrcClearanceMatrix,
+  resolveLegalAutorouterConfig,
   resolveSignalRules,
 } from './netRules';
 import { applyHandDrawnStyleToBoard } from './handDrawnTraces';
 import { applyRegionalWidths, findViaRoutingRegion, getRoutingRegions, isRegionalTraceDirectionAllowed, regionalTraceStyle } from './routingRegions';
 import { boardOutline, collectCopperContacts, COPPER_SCALE, intersectCopper, offsetCopper, wireCopper } from './copperPour';
+import { buildAdaptiveRoutingPlan, compareBusSignalNames, pointToPadShapeDistance, resolvePadGeometry, resolveSmdGeometry, resolveViaGeometry, segmentToPadShapeDistance } from './routingGeometry';
 
 // ============================================================================
 // Intelligent Multi-Variant PathFinder Rip-Up & Reroute PCB AutoRouter
@@ -60,6 +63,8 @@ interface PadObstacle {
   sigId: number; // -1 = unconnected/hole keepout
   kind: 'smd' | 'pad' | 'hole';
   isRound?: boolean;
+  shape?: EaglePad['shape'];
+  rotationDeg?: number;
   element?: string;
   padName?: string;
 }
@@ -94,8 +99,8 @@ type RouteQuality = Pick<AutorouterVariantResult, 'unroutedCount' | 'drcCopperVi
 
 export function compareAutorouterQuality(a: RouteQuality, b: RouteQuality): number {
   return (
-    a.unroutedCount - b.unroutedCount ||
     (a.drcCopperViolations ?? 0) - (b.drcCopperViolations ?? 0) ||
+    a.unroutedCount - b.unroutedCount ||
     a.viaCount - b.viaCount ||
     a.totalLengthMm - b.totalLengthMm
   );
@@ -492,13 +497,6 @@ export function solveSingleVariant(
     minDrillMm: 0.3,
     boardEdgeClearanceMm: 0.5,
   };
-  const rawDrcMinClr = Number.isFinite(rawDrc.minClearanceMm) ? rawDrc.minClearanceMm : 0.2;
-  const effectiveCfgClr = Math.max(0.06, rawDrcMinClr, Number.isFinite(rawCfg.clearanceMm) ? rawCfg.clearanceMm : rawDrcMinClr);
-
-  const cfg: EagleRouteConfig = {
-    ...rawCfg,
-    clearanceMm: effectiveCfgClr,
-  };
   const baseProject: EagleProject = {
     ...rawBaseProject,
     board: {
@@ -506,6 +504,7 @@ export function solveSingleVariant(
       drc: rawDrc,
     },
   };
+  const cfg = resolveLegalAutorouterConfig(baseProject, rawCfg);
 
   // Prepare working signal list (either preserving existing wires or ripping up first)
   const preExistingWireIds = new Set<string>();
@@ -692,9 +691,6 @@ export function solveSingleVariant(
   // Track minimum pitch AND per-component dominant pitch for smart adaptive grid sizing
   let minPadPitch = 2.54;
   const componentPitches: number[] = [];
-  const restringPct = 0.25;
-  const minAnnular = workingBoard.drc?.annularRingMm || 0.24;
-
   for (const el of workingBoard.elements) {
     expandBounds(el.x, el.y, 3);
     const pkg = findPackage(libraries, el.library, el.packageName);
@@ -703,54 +699,49 @@ export function solveSingleVariant(
     const elPadPts: { x: number; y: number }[] = [];
 
     for (const smd of pkg.smds) {
-      const pt = transformPoint(smd.x, smd.y, el.x, el.y, el.rot, el.mirrored);
-      const totalRot = (((el.rot + (smd.rot || 0)) % 180) + 180) % 180;
-      const swapped = Math.abs(totalRot - 90) < 45;
-      const rx = (swapped ? smd.dy : smd.dx) / 2;
-      const ry = (swapped ? smd.dx : smd.dy) / 2;
-      const effLayer = el.mirrored ? (smd.layer === 1 ? 16 : smd.layer === 16 ? 1 : smd.layer) : smd.layer;
+      const resolved = resolveSmdGeometry(smd, el);
+      const { x: px, y: py, rx, ry, layer: effLayer, isRound } = resolved;
       const smdLIdx = layerNumToIdx.get(effLayer);
       const layerMask = smdLIdx !== undefined ? 1 << smdLIdx : allLayersMask;
       const sigId = padSignalMap.get(`${el.name}::${smd.name}`) ?? -1;
       padObstacles.push({
-        x: pt.x,
-        y: pt.y,
+        x: px,
+        y: py,
         rx,
         ry,
         layerMask,
         sigId,
         kind: 'smd',
-        isRound: (smd.roundness ?? 0) >= 85 && Math.abs(rx - ry) < 0.05,
+        isRound,
+        shape: isRound ? 'round' : 'square',
+        rotationDeg: el.rot + (smd.rot ?? 0),
         element: el.name,
         padName: smd.name,
       });
-      elPadPts.push(pt);
-      expandBounds(pt.x, pt.y, Math.max(rx, ry) + 2);
+      elPadPts.push({ x: px, y: py });
+      expandBounds(px, py, Math.max(rx, ry) + 2);
     }
 
     for (const pad of pkg.pads) {
-      const pt = transformPoint(pad.x, pad.y, el.x, el.y, el.rot, el.mirrored);
-      // Normalize legacy inflated auto-diameter (drill * 1.8) to true Autodesk EAGLE Restring diameter
-      const restringAnnular = Math.min(0.45, Math.max(minAnnular, pad.drill * restringPct));
-      const restringDia = pad.drill + 2 * restringAnnular;
-      const isLegacyAuto = Math.abs(pad.diameter - pad.drill * 1.8) < 0.03 || pad.diameter > pad.drill + 0.62;
-      const effDia = isLegacyAuto ? restringDia : pad.diameter;
-      const r = Math.max(effDia, pad.drill) / 2;
+      const resolved = resolvePadGeometry(pad, el, workingBoard.drc);
+      const r = Math.max(resolved.rx, resolved.ry);
       const sigId = padSignalMap.get(`${el.name}::${pad.name}`) ?? -1;
       padObstacles.push({
-        x: pt.x,
-        y: pt.y,
+        x: resolved.x,
+        y: resolved.y,
         rx: r,
         ry: r,
         layerMask: allLayersMask,
         sigId,
         kind: 'pad',
-        isRound: pad.shape !== 'square',
+        isRound: resolved.isRound,
+        shape: resolved.shape,
+        rotationDeg: resolved.rotationDeg,
         element: el.name,
         padName: pad.name,
       });
-      elPadPts.push(pt);
-      expandBounds(pt.x, pt.y, r + 2);
+      elPadPts.push({ x: resolved.x, y: resolved.y });
+      expandBounds(resolved.x, resolved.y, r + 2);
     }
 
     // Estimate local pitch inside component
@@ -844,13 +835,14 @@ export function solveSingleVariant(
   // on large mixed boards (> 100cm2) dominated by 2.54mm/1.27mm components, pick a 1.27mm lattice divisor
   // that maximizes trace-to-trace packing density (avoiding quantization dead-zones like 0.3175mm for 0.42mm pitch!).
   const effectivePitchForAuto = boardAreaMm2 > 10000 && dominantPadPitch >= 1.1 ? dominantPadPitch : minPadPitch;
-  const pitchStep =
-    effectivePitchForAuto <= 0.68
-      ? Math.max(0.05, effectivePitchForAuto / 5.0)
-      : effectivePitchForAuto < 0.95
-      ? Math.max(0.1, effectivePitchForAuto / 3.5)
-      : Math.min(0.254, Math.max(0.127, effectivePitchForAuto / 10.0));
-  const desiredPitchStep = Math.min(userGridMm, pitchStep);
+  const adaptivePlan = buildAdaptiveRoutingPlan(
+    effectivePitchForAuto,
+    userGridMm,
+    cfg.traceWidthMm,
+    cfg.clearanceMm,
+    boardAreaMm2
+  );
+  const desiredPitchStep = adaptivePlan.globalStepMm;
   const rawStep = Math.max(0.05, desiredPitchStep, minStepForBudget);
 
   // Lock step to a 1.27mm lattice divisor that achieves the TIGHTEST quantized trace-to-trace pitch!
@@ -1623,12 +1615,12 @@ export function solveSingleVariant(
       return b.length - a.length;
     }
     // bus-grouped: group nets with similar prefix/parallel vector (e.g. D0..D7, A0..A15) and route adjacent signals in clean parallel order
-    const prefA = a.sigName.replace(/\d+$/, '');
-    const prefB = b.sigName.replace(/\d+$/, '');
-    if (prefA !== prefB) return a.length - b.length;
-    const numA = parseInt(a.sigName.replace(/^\D+/, ''), 10) || 0;
-    const numB = parseInt(b.sigName.replace(/^\D+/, ''), 10) || 0;
-    return numA - numB;
+    return compareBusSignalNames(
+      a.sigName,
+      b.sigName,
+      a.rules.lengthGroup,
+      b.rules.lengthGroup
+    );
   });
 
   const activeRecords = new Map<string, RoutedTrackRecord>();
@@ -4551,7 +4543,7 @@ export function solveSingleVariant(
   }
 
   // ============================================================================
-  // PHASE 6: 100% DRC Verification, Width/Via Sanitizer & Zero-Conflict Enforcer
+  // PHASE 6: DRC Verification, Width/Via Sanitizer & Conflict Enforcer
   // ============================================================================
   const preFlightViolations = runRoutingDrc(preExistingProject).filter(
     (v) => v.code !== 'DRC-AIRWIRE'
@@ -4577,7 +4569,8 @@ export function solveSingleVariant(
   };
   const getMinLegalViaDia = (sigName: string): number => {
     const d = getMinLegalDrill(sigName);
-    return Math.max(0.45, Number((d + 2 * minDrcAnnular).toFixed(4)));
+    const resolved = resolveViaGeometry({ drill: d, diameter: d + 2 * minDrcAnnular }, finalProject.board.drc);
+    return Math.max(0.45, resolved.minDiameterMm);
   };
 
   let drcSanitizedCount = 0;
@@ -4599,8 +4592,9 @@ export function solveSingleVariant(
       if (v.drill < sigMinDrill) {
         v.drill = sigMinDrill;
       }
-      if (v.diameter < v.drill + 2 * minDrcAnnular) {
-        v.diameter = Number((v.drill + 2 * minDrcAnnular).toFixed(4));
+      const resolved = resolveViaGeometry(v, finalProject.board.drc);
+      if (v.diameter < resolved.minDiameterMm) {
+        v.diameter = Number(resolved.minDiameterMm.toFixed(4));
       }
     }
   }
@@ -5552,7 +5546,14 @@ export function solveSingleVariant(
               : numLayers <= 2
               ? 135000
               : 88000;
-          const baseLocStep = awLen <= 16 ? 0.095 : awLen <= 55 ? 0.127 : 0.165;
+          const baseLocStep =
+            adaptivePlan.fanoutMode === 'fine-pitch'
+              ? Math.min(0.127, adaptivePlan.fineStepMm)
+              : awLen <= 16
+                ? 0.095
+                : awLen <= 55
+                  ? 0.127
+                  : 0.165;
           const locStep = Math.min(0.28, Math.max(baseLocStep, Math.sqrt((boxW * boxH) / maxLocCells)));
 
           // Phase-align local grid directly to aw.x1, aw.y1 so fine-pitch SMD pads have 0.000mm snap error!
@@ -6573,17 +6574,22 @@ export function solveSingleVariant(
       });
     }
 
-    if (activeLayers.length <= 2) {
+    const layerSetup = workingBoard.drc?.layerSetup || '';
+    const availableInnerLayers = [2, 3, 4, 12, 13, 14, 15].filter(
+      (layer) => layerSetup.includes(String(layer))
+    );
+    if (activeLayers.length <= 2 && availableInnerLayers.length >= 2) {
+      const physicalInnerRoutingLayers = availableInnerLayers.slice(0, 2);
       recommendations.push({
         id: 'rec_4layer_stackup',
         priority: 'medium',
-        title: 'Aktivovat 4vrstvý stackup (1 Top · 2 Route2 · 15 Route15 · 16 Bottom)',
+        title: `Aktivovat dostupné vnitřní routingové vrstvy (${[1, ...physicalInnerRoutingLayers, 16].join(' · ')})`,
         description:
           'U velmi hustých 8bit/16bit sběrnic s konektory a paměťmi přidání 2 vnitřních vrstev okamžitě uvolní horizontální a vertikální koridory.',
         impactLabel: 'Typicky 98–100 % vyroutování na první průchod',
         action: 'add_inner_layers',
         actionPayload: {
-          activeCopperLayers: [1, 2, 15, 16],
+          activeCopperLayers: [1, ...physicalInnerRoutingLayers, 16],
         },
       });
     }
@@ -6597,7 +6603,7 @@ export function solveSingleVariant(
     drcNeckdownCount,
     unroutedDiagnostics,
     recommendations,
-    summaryText: `Naroutováno ${routedCount}/${totalAirwires} spojů. Zbývá ${remainingAirwires.length} airwires; DRC hlásí ${postRouteCopperViolations.length} nálezů. Kontrola zatím nepokrývá všechna pravidla EAGLE.`,
+    summaryText: `Naroutováno ${routedCount}/${totalAirwires} spojů. Zbývá ${remainingAirwires.length} airwires; nových DRC nálezů: ${postRouteCopperViolations.length}. Výsledek se vyhodnocoval proti dostupným pravidlům EAGLE.`,
   };
 
   return {
@@ -6646,10 +6652,12 @@ export async function runSmartAutorouterAsync(
     ripupIterations: 0,
     elapsedMs: 0,
     status: 'queued',
+    passLabels: [],
   }));
 
   callbacks?.onVariantsInit?.(initialResults);
   const completed: AutorouterVariantResult[] = [...initialResults];
+  const passLabelsByVariant: string[][] = specs.map(() => []);
 
   const sortCompleted = () =>
     [...completed].sort((a, b) => {
@@ -6684,6 +6692,7 @@ export async function runSmartAutorouterAsync(
       ripupIterations: res.ripupIterations,
       elapsedMs,
       status: 'done',
+      passLabels: passLabelsByVariant[idx],
       project: res.project,
       drcCopperViolations: res.drcCopperViolations,
       report: res.report,
@@ -6815,10 +6824,14 @@ export async function runSmartAutorouterAsync(
                           10
                       )
                     );
+              if (!passLabelsByVariant[index].includes(progress.phaseLabel)) {
+                passLabelsByVariant[index].push(progress.phaseLabel);
+              }
               completed[index] = {
                 ...completed[index],
                 status: 'running',
                 phaseLabel: progress.phaseLabel,
+                passLabels: passLabelsByVariant[index],
                 routedCount: progress.routedCount,
                 unroutedCount: progress.unroutedCount,
                 totalAirwires: progress.totalAirwires,
@@ -6941,7 +6954,7 @@ export function runSmartAutorouterSync(
   ripupIterations: number;
   winningVariant: string;
 } {
-  const cfg: EagleRouteConfig =
+  const baseCfg: EagleRouteConfig =
     typeof configOrWidth === 'number'
       ? {
           traceWidthMm: configOrWidth,
@@ -6979,6 +6992,7 @@ export function runSmartAutorouterSync(
           activeCopperLayers: configOrWidth.activeCopperLayers,
           layerDirections: configOrWidth.layerDirections,
         };
+  const cfg = resolveLegalAutorouterConfig(project, baseCfg);
 
   // Run top 2-3 variants synchronously and pick the mathematically best winner
   const specs = buildAutorouterVariants({ ...cfg, effort: cfg.effort === 'high' ? 'medium' : cfg.effort });
@@ -6995,7 +7009,11 @@ export function runSmartAutorouterSync(
       bestLabel = spec.label;
     }
     // Early exit if 100% routed with very few vias
-    if (res.unroutedCount === 0 && res.viaCount <= Math.ceil(res.totalAirwires * 0.4)) {
+    if (
+      res.unroutedCount === 0 &&
+      (res.drcCopperViolations ?? 0) === 0 &&
+      res.viaCount <= Math.ceil(res.totalAirwires * 0.4)
+    ) {
       break;
     }
   }

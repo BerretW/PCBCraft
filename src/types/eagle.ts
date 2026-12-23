@@ -507,6 +507,7 @@ export interface AutorouterVariantResult {
   status: 'queued' | 'running' | 'done' | 'stopped';
   error?: string;
   phaseLabel?: string;
+  passLabels?: string[];
   project?: EagleProject;
   drcCopperViolations?: number;
   report?: AutorouterDiagnosticReport;

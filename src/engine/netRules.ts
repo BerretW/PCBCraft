@@ -7,6 +7,7 @@ import type {
   NetClassType,
   ResolvedSignalRules,
 } from '../types/eagle';
+import { resolveEagleDruConstraints } from './eagleDru';
 
 // ============================================================================
 // RF & Analog Physics Calculators (Hammerstad-Jensen Microstrip, Wadell CPWG, IPC-2221)
@@ -546,6 +547,62 @@ export function getMaxClassClearanceForClass(project: EagleProject, classId: num
 }
 
 /**
+ * Resolves AutoRouter settings against the board DRU so no UI or class preference
+ * can reduce a manufacturing minimum. This is the shared P0 floor for routing and DRC.
+ */
+export function resolveLegalAutorouterConfig(
+  project: EagleProject,
+  routeConfig: Partial<EagleRouteConfig>
+): EagleRouteConfig {
+  const drc = project.board.drc;
+  const matrix = resolveDrcClearanceMatrix(drc);
+  const dru = resolveEagleDruConstraints(drc);
+  const minWidth = dru.minTraceWidthMm;
+  const minDrill = dru.minDrillMm;
+  const minClearance = Math.max(drc?.minClearanceMm ?? 0.2, matrix.wireWireMm);
+  const minAnnularRing = dru.rlMinViaOuterMm;
+
+  const traceWidthMm = Math.max(minWidth, routeConfig.traceWidthMm ?? minWidth);
+  const clearanceMm = Math.max(minClearance, routeConfig.clearanceMm ?? minClearance);
+  const viaDrillMm = Math.max(minDrill, routeConfig.viaDrillMm ?? minDrill);
+  const viaDiameterMm = Math.max(
+    viaDrillMm + 2 * minAnnularRing,
+    routeConfig.viaDiameterMm ?? viaDrillMm + 2 * minAnnularRing
+  );
+
+  const physicalLayers = dru.activeCopperLayers;
+  const requestedLayers = routeConfig.activeCopperLayers?.length
+    ? routeConfig.activeCopperLayers
+    : physicalLayers;
+  const activeCopperLayers = Array.from(new Set(requestedLayers
+    .filter((layer) => physicalLayers.includes(layer))
+    .map((layer) => Math.round(layer))));
+
+  return {
+    traceWidthMm,
+    powerTraceWidthMm: Math.max(traceWidthMm, routeConfig.powerTraceWidthMm ?? traceWidthMm),
+    clearanceMm,
+    viaDrillMm,
+    viaDiameterMm,
+    viaShape: routeConfig.viaShape ?? 'round',
+    routingGridMm: routeConfig.routingGridMm ?? 0.35,
+    topDirection: routeConfig.topDirection ?? '-',
+    bottomDirection: routeConfig.bottomDirection ?? '|',
+    activeCopperLayers: activeCopperLayers.length > 0 ? activeCopperLayers : physicalLayers,
+    layerDirections: routeConfig.layerDirections,
+    viaCost: routeConfig.viaCost ?? 14,
+    effort: routeConfig.effort,
+    maxThreads: routeConfig.maxThreads,
+    ripupExisting: routeConfig.ripupExisting,
+    skipPolygonNets: routeConfig.skipPolygonNets,
+    respectBoardOutline: routeConfig.respectBoardOutline,
+    optimizeTraces: routeConfig.optimizeTraces,
+    traceStyle: routeConfig.traceStyle,
+    handDrawnCurvature: routeConfig.handDrawnCurvature,
+  };
+}
+
+/**
  * Resolves the effective routing constraints for a given signal name by merging:
  * 1. Global RouteConfig defaults
  * 2. Assigned EAGLE Net Class (from netRuleOverrides or schematic net.netClass)
@@ -593,11 +650,24 @@ export function resolveSignalRules(
       ? routeConfig?.viaDiameterMm ?? cls.viaDiameterMm
       : cls.viaDiameterMm;
 
-  const widthMm = override?.widthMm ?? diffPair?.widthMm ?? defaultWidth;
-  const clearanceMm = override?.clearanceMm ?? defaultClearance;
-  const viaDrillMm = override?.viaDrillMm ?? diffPair?.viaDrillMm ?? defaultViaDrill;
+  const drc = project.board.drc;
+  const drcMatrix = resolveDrcClearanceMatrix(drc);
+  const dru = resolveEagleDruConstraints(drc);
+  const drcMinWidth = dru.minTraceWidthMm;
+  const drcMinDrill = dru.minDrillMm;
+  const drcMinClearance = Math.max(drc?.minClearanceMm ?? 0.2, drcMatrix.wireWireMm);
+  const drcMinAnnularRing = dru.rlMinViaOuterMm;
+  const physicalLayers = dru.activeCopperLayers;
+
+  const widthMm = Math.max(drcMinWidth, override?.widthMm ?? diffPair?.widthMm ?? defaultWidth);
+  const clearanceMm = Math.max(
+    drcMinClearance,
+    diffPair?.gapMm ?? 0,
+    override?.clearanceMm ?? defaultClearance
+  );
+  const viaDrillMm = Math.max(drcMinDrill, override?.viaDrillMm ?? diffPair?.viaDrillMm ?? defaultViaDrill);
   const viaDiameterMm = Math.max(
-    viaDrillMm + 0.25,
+    viaDrillMm + 2 * drcMinAnnularRing,
     override?.viaDiameterMm ?? diffPair?.viaDiameterMm ?? defaultViaDia
   );
   const allowedLayers = override?.allowedLayers ?? diffPair?.allowedLayers ?? cls.allowedLayers ?? 'both';
@@ -610,7 +680,7 @@ export function resolveSignalRules(
       ? cls.routingLayers
       : undefined;
   const routingLayers = explicitRoutingLayersRaw
-    ? Array.from(new Set(explicitRoutingLayersRaw.filter((l) => l >= 1 && l <= 16))).sort((a, b) => a - b)
+    ? Array.from(new Set(explicitRoutingLayersRaw.filter((l) => physicalLayers.includes(l)))).sort((a, b) => a - b)
     : allowedLayers === 'top'
     ? [1]
     : allowedLayers === 'bottom'
