@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { LockKeyhole, X } from 'lucide-react';
+import { version } from '../../package.json';
 import { registerWithPassword, setupAdmin, signInWithPassword, type AuthUser } from '../services/backend';
 
 interface AuthDialogProps {
@@ -121,6 +122,7 @@ export const AuthDialog: React.FC<AuthDialogProps> = ({ open, onClose, onAuthent
         >
           {mode === 'register' ? 'Už účet máte? Přihlaste se' : 'Nemáte účet? Vytvořte si ho'}
         </button>}
+        <p className="mt-4 text-center text-xs text-[#9AA5B4]">PCBCraft v{version}</p>
       </section>
     </div>
   );

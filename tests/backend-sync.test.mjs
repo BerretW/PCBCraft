@@ -25,6 +25,7 @@ test('large catalogs and projects synchronize incrementally without parsing unch
   }));
   const project = { project: { id: 'board', revision: 1, lastEditedByDevice: 'peer' }, boardXml: '<board/>' };
   let catalogVersion = 1, projectVersion = 1, detailRequests = 0, metadataRequests = 0, aborted = 0, holdDetails = false;
+  let projectOffline = false;
   const failures = [], updates = [], projectUpdates = [], stops = [];
   t.after(() => {
     stops.forEach(stop => stop());
@@ -45,6 +46,7 @@ test('large catalogs and projects synchronize incrementally without parsing unch
       });
       data = { library: libraries.find(library => url.endsWith(`/${library.id}`)) };
     } else if (url === '/api/projects/board') {
+      if (projectOffline) throw new TypeError('Test connection interrupted');
       data = project;
       etag = `"project-${projectVersion}"`;
     } else {
@@ -95,6 +97,11 @@ test('large catalogs and projects synchronize incrementally without parsing unch
   await poll();
   assert.equal(boardParses, 1);
   assert.equal(projectUpdates.length, 1);
+  projectOffline = true;
+  await poll();
+  assert.equal(projectUpdates.length, 1, 'failed poll must not replace the last good snapshot');
+  assert.equal(failures.shift()?.message, 'Test connection interrupted');
+  projectOffline = false;
   project.boardXml = '<board edited="yes"/>';
   project.project.lastEditedByDevice = 'another-peer';
   projectVersion++;

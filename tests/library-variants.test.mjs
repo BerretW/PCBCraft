@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { getDeviceVariants, resolveDeviceVariant, updateDeviceVariant } from '../src/engine/deviceVariants.ts';
-import { findDeviceSet, findPackage, mergePlacementLibraries, syncSchematicToBoard } from '../src/engine/eagleCadOps.ts';
+import { findDeviceSet, findPackage, mergePlacementLibraries, runErc, syncSchematicToBoard } from '../src/engine/eagleCadOps.ts';
 import { serializeLibraryToXml, serializeSchematicToXml } from '../src/engine/eagleXml.ts';
 import { createSampleProject } from '../src/data/sampleProject.ts';
 import { createCustomFootprintLibrary, validateCustomFootprint } from '../src/engine/customFootprints.ts';
@@ -38,6 +38,14 @@ function fixture(device = '/90') {
   project.board.signals = [];
   return { ds, library, project };
 }
+
+test('ERC reports disconnected power separately from single-pin nets', () => {
+  const { library, project } = fixture();
+  library.symbols.HEADER.pins[0].direction = 'pwr';
+  assert.deepEqual(runErc(project, [library]).map(v => v.code), ['ERC-W01', 'ERC-W01']);
+  project.schematic.nets = [];
+  assert.deepEqual(runErc(project, [library]).map(v => [v.code, v.targetName]), [['ERC-E02', 'J1']]);
+});
 
 test('catalog indexes preserve library precedence, case-insensitive lookup and immutable footprint edits', () => {
   const { library } = fixture();

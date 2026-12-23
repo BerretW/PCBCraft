@@ -9,7 +9,7 @@ import dotenv from 'dotenv';
 import { createServer as createViteServer } from 'vite';
 import { Pool, type PoolClient } from 'pg';
 
-dotenv.config();
+dotenv.config({ path: process.env.DOTENV_CONFIG_PATH });
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -540,7 +540,7 @@ async function fetchProviderUser(
   };
 }
 
-export async function startServer() {
+export async function startServer(host = '0.0.0.0') {
   if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535) throw new Error('PORT must be a valid TCP port.');
   const parsedDomain = new URL(`https://${APP_DOMAIN}`);
   if (parsedDomain.hostname !== APP_DOMAIN || parsedDomain.port || parsedDomain.pathname !== '/') {
@@ -2152,7 +2152,7 @@ export async function startServer() {
     });
   }
 
-  const appServer = app.listen(PORT, '0.0.0.0', () => {
+  const appServer = app.listen(PORT, host, () => {
     console.log(`PCBCraft HTTP server listening on port ${PORT}`);
   });
   const shutdown = () => {
