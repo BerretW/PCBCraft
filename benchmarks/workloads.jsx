@@ -68,9 +68,19 @@ export function route() {
   const result = autorouteBoard(routeProject, libs, { effort: 'low', routingGridMm: 0.635,
     activeCopperLayers: [1,16], traceWidthMm: 0.1524, clearanceMm: 0.1524 });
   const net = result.project.board.signals[0];
+  const finalAirwires = computeAirwires(result.project.board, libs, undefined, result.project).length;
+  const drc = analyzeDrc(result.project, libs);
   check(result.unroutedCount === 0 && net.wires.length > 0 &&
-    computeAirwires(result.project.board, libs).length === 0, 'Reroute did not connect N$6');
-  return { routed: result.routedCount, wires: net.wires.length, vias: net.vias.length };
+    finalAirwires === 0, 'Reroute did not connect N$6');
+  return {
+    routed: result.routedCount,
+    airwires: finalAirwires,
+    wires: net.wires.length,
+    vias: result.viaCount,
+    totalLengthMm: result.totalLengthMm,
+    ripupIterations: result.ripupIterations,
+    drcViolations: drc.violations.length,
+  };
 }
 export const save = () => saveProjectToCloud('bench', big.project, big.libraries);
 export async function sync() {

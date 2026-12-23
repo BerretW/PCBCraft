@@ -379,9 +379,10 @@ export const AutorouterModal: React.FC<AutorouterModalProps> = ({
 
   const handleApplySelected = () => {
     if (!selectedVariant?.project) return;
+    const newDrcViolations = selectedVariant.drcCopperViolations ?? 0;
     const summary =
-      selectedVariant.unroutedCount === 0
-        ? `AutoRouter (${selectedVariant.label}): 100% naroutováno (${selectedVariant.routedCount} spojů, ${selectedVariant.viaCount} prokovů, ${selectedVariant.totalLengthMm} mm)`
+      selectedVariant.unroutedCount === 0 && newDrcViolations === 0
+        ? `AutoRouter (${selectedVariant.label}): všechny spoje naroutovány a 0 nových DRC kolizí (${selectedVariant.routedCount} spojů, ${selectedVariant.viaCount} prokovů, ${selectedVariant.totalLengthMm} mm)`
         : `AutoRouter (${selectedVariant.label}): ${selectedVariant.completionPct}% (${selectedVariant.routedCount} spojů, ${selectedVariant.unroutedCount} zbývá, ${selectedVariant.viaCount} prokovů)`;
     onApplyRoutedProject(selectedVariant.project, summary);
     onClose();
@@ -407,7 +408,7 @@ export const AutorouterModal: React.FC<AutorouterModalProps> = ({
                 EAGLE Smart AutoRouter — Multi-Core PathFinder (1–16 vrstev)
               </h2>
               <p className="text-[11px] text-[#8B95A5]">
-                Paralelní výpočet přes Web Workers na všech jádrech CPU · 100% DRC shoda · Diagnostický report &amp; návrhy řešení
+                Paralelní výpočet přes Web Workers na všech jádrech CPU · Ověření DRC · Diagnostický report &amp; návrhy řešení
               </p>
             </div>
           </div>
@@ -470,7 +471,7 @@ export const AutorouterModal: React.FC<AutorouterModalProps> = ({
                   }`}
                 >
                   {selectedVariant.unroutedCount === 0
-                    ? '100% OK'
+                    ? 'Spoje dokončeny'
                     : `${selectedVariant.unroutedCount} příčin`}
                 </span>
               )}
@@ -510,12 +511,12 @@ export const AutorouterModal: React.FC<AutorouterModalProps> = ({
                     <div>
                       <span className="font-semibold">Předběžná DRC kontrola desky: 0 konfliktů před spuštěním</span>
                       <span className="text-[11px] text-emerald-300/80 ml-2">
-                        Rozmístění součástek, obrys Layer 20 i plošky vyhovují DRC. AutoRouter garantuje 100% respektování DRC pravidel.
+                        Rozmístění součástek, obrys Layer 20 i plošky neobsahují výchozí DRC konflikty.
                       </span>
                     </div>
                   </div>
                   <span className="px-2 py-0.5 rounded bg-emerald-900/60 border border-emerald-500/40 text-[10px] font-mono-cad text-emerald-300">
-                    100% DRC ENFORCED
+                    PŘEDBĚŽNÁ DRC KONTROLA
                   </span>
                 </div>
               ) : (
@@ -1469,7 +1470,7 @@ export const AutorouterModal: React.FC<AutorouterModalProps> = ({
                     Diagnostický report AutoRouteru se vygeneruje po dokončení routování
                   </div>
                   <p className="text-xs text-[#8B95A5] max-w-md mx-auto">
-                    Spusťte AutoRouter pro kompletní analýzu výsledku, ověření 100% DRC shody mědi, diagnostiku případných nenaroutovaných spojů a návrhy řešení jedním kliknutím.
+                    Spusťte AutoRouter pro analýzu výsledku, ověření nových DRC kolizí, diagnostiku nenaroutovaných spojů a návrhy řešení.
                   </p>
                   <button
                     type="button"
@@ -1508,11 +1509,23 @@ export const AutorouterModal: React.FC<AutorouterModalProps> = ({
                             <span className="text-xs font-semibold text-white">
                               Report varianty: {selectedVariant.label}
                             </span>
-                            <span className="px-2 py-0.5 rounded bg-emerald-950/70 border border-emerald-500/40 text-emerald-300 font-mono-cad text-[10px]">
-                              100% DRC Respektováno ({newCopperViolations.length} nových kolizí)
+                            <span className={`px-2 py-0.5 rounded font-mono-cad text-[10px] ${newCopperViolations.length === 0 ? 'bg-emerald-950/70 border border-emerald-500/40 text-emerald-300' : 'bg-red-950/70 border border-red-500/40 text-red-300'}`}>
+                              {newCopperViolations.length === 0 ? 'Nových DRC kolizí: 0' : `${newCopperViolations.length} nových DRC kolizí`}
                             </span>
                           </div>
                           <div className="text-[11px] text-[#94A3B8]">{rep.summaryText}</div>
+                          {selectedVariant.passLabels && selectedVariant.passLabels.length > 0 && (
+                            <div className="flex flex-wrap gap-1 mt-1">
+                              {selectedVariant.passLabels.map((label, index) => (
+                                <span
+                                  key={`${label}-${index}`}
+                                  className="px-1.5 py-0.5 rounded border border-sky-700/50 bg-sky-950/40 text-[10px] text-sky-300"
+                                >
+                                  {index + 1}. {label}
+                                </span>
+                              ))}
+                            </div>
+                          )}
                         </div>
 
                         <div className="flex items-center gap-2">
@@ -1567,9 +1580,11 @@ export const AutorouterModal: React.FC<AutorouterModalProps> = ({
                           <div className="text-[10px] uppercase tracking-wider text-[#8B95A5]">
                             Shoda položených tras s DRC
                           </div>
-                          <div className="text-lg font-mono-cad font-bold text-emerald-400 flex items-center gap-1.5">
-                            <CheckCircle2 className="w-4 h-4 shrink-0" />
-                            100% DRC OK
+                          <div className={`text-lg font-mono-cad font-bold flex items-center gap-1.5 ${newCopperViolations.length === 0 ? 'text-emerald-400' : 'text-red-300'}`}>
+                            {newCopperViolations.length === 0
+                              ? <CheckCircle2 className="w-4 h-4 shrink-0" />
+                              : <AlertTriangle className="w-4 h-4 shrink-0" />}
+                            {newCopperViolations.length === 0 ? '0 nových kolizí' : `${newCopperViolations.length} nových kolizí`}
                           </div>
                           <div className="text-[11px] text-[#8B95A5]">
                             {rep.drcNeckdownCount} lokálních zúžení · {rep.drcSanitizedCount} DRC korekcí
@@ -1699,7 +1714,7 @@ export const AutorouterModal: React.FC<AutorouterModalProps> = ({
                         {rep.unroutedDiagnostics.length === 0 ? (
                           <div className="py-6 text-center text-emerald-300 text-xs flex items-center justify-center gap-2">
                             <CheckCircle2 className="w-4 h-4" />
-                            Všechny požadované spoje byly 100% naroutovány bez jediného zbývajícího airwire!
+                            Všechny požadované spoje byly naroutovány bez zbývajícího airwire. Případné DRC nálezy jsou uvedeny níže.
                           </div>
                         ) : (
                           <div className="max-h-72 overflow-y-auto border border-[#252B36] rounded">
@@ -1771,11 +1786,11 @@ export const AutorouterModal: React.FC<AutorouterModalProps> = ({
                             <div className="font-semibold text-white flex items-center justify-between">
                               <span>Nové DRC konflikty vytvořené AutoRouterem</span>
                               <span className="px-2 py-0.5 rounded bg-emerald-950/80 border border-emerald-500/40 text-emerald-300 font-mono-cad text-[10px]">
-                                0 chyb (100% DRC shoda)
+                                {newCopperViolations.length === 0 ? '0 nových chyb' : `${newCopperViolations.length} nových chyb`}
                               </span>
                             </div>
                             <p className="text-[11px] text-[#9AA5B4]">
-                              Všechny nově položené měděné trasy a prokovy prošly 100% kontrolou matice rozestupů (Wire–Wire, Wire–Pad, Wire–Via, Via–Via, Via–Pad, mdViaViaSameLayer, CLASS × CLASS) a zakázaných zón.
+                              Nové měděné trasy a prokovy jsou ověřeny proti dostupným DRC pravidlům a zakázaným zónám; uvedený počet jsou pouze nové konflikty.
                             </p>
                           </div>
 
@@ -1820,7 +1835,7 @@ export const AutorouterModal: React.FC<AutorouterModalProps> = ({
         {/* Footer */}
         <div className="px-5 py-3 bg-[#14171D] border-t border-[#2A303C] flex items-center justify-between gap-3">
           <div className="text-[11px] text-[#8B95A5]">
-            Multi-core Web Workers (0 zamrznutí UI) · 100% respektování DRC · Diagnostický report &amp; Undo (Ctrl+Z)
+            Multi-core Web Workers · Nové DRC konflikty jsou přehledně označené · Diagnostický report &amp; Undo (Ctrl+Z)
           </div>
           <div className="flex items-center gap-2">
             <button

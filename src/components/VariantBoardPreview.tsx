@@ -912,10 +912,10 @@ export const VariantBoardPreview: React.FC<VariantBoardPreviewProps> = ({
             return copperViolations.length === 0 ? (
               <span
                 className="inline-flex items-center gap-1 text-emerald-400"
-                title="100% shoda s DRC pravidly rozestupů, šířek, vrtání a zakázaných zón"
+                title="Výsledná měď a prokovy neobsahují nově nalezené DRC konflikty"
               >
                 <CheckCircle2 className="w-3.5 h-3.5" />
-                DRC mědi: 0 kolizí (100% OK)
+                DRC mědi: 0 nových kolizí
               </span>
             ) : (
               <span

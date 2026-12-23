@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Autorouter V2: konfigurace routování je tvrdě omezena pravidly DRU a fyzickým stackupem; výběr variant nejprve odmítá nové DRC konflikty a UI již neuvádí neověřenou 100% DRC shodu.
+- Jednotná resolution net-class, per-net a differential-pair pravidel nyní respektuje minimální šířku, vrtání, annular ring, clearance a dostupné měděné vrstvy.
+- Doporučení na další routingové vrstvy je omezeno na vrstvy existující v aktuálním DRU stackupu.
+- P1 geometrie sdílí Restring, rotované/zrcadlené pady a SMD rozměry mezi routingem a DRC; adaptivní krok pokrývá jemné i běžné rozteče; bus-aware pořadí respektuje length groups.
+- Variantní report nyní zaznamenává skutečné routingové průchody a zobrazuje je jako strojově čitelný i uživatelský seznam.
+- Benchmark route výstup nyní ukládá propojenost, airwires, prokovy, délku, Rip-Up iterace a DRC nálezy do JSON i Markdown reportu.
+- P0 DRU resolver nyní sjednocuje Restring, RL/RV limity, blind-via poměr, via-in-SMD počet vrstev a fyzické layerSetup pro routing i net rules.
+- P1A geometrické helpery rozlišují round/square/octagon/long pady a přidávají rotaci/mirror do spatialních kolizních objektů.
 - Produkční Docker image aktualizuje systémové balíčky Alpine a neobsahuje nepotřebné npm, Corepack ani Yarn; build stage zůstává beze změny.
 - Ukončení odběrů projektů a Git konfigurace ruší probíhající HTTP požadavky; zrušená odpověď již neukončí novou relaci.
 - Security CI vypisuje identifikátory a verze balíčků zjištěných Trivy přímo do logu, bez oslabení skenu.

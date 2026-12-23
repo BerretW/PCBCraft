@@ -1,6 +1,6 @@
 import { cpus, platform, arch } from 'node:os';
 import { createHash } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 import { openHarness, fixtureNames, readPair } from '../tests/support/roundtrip-browser.mjs';
 
 const baseline = JSON.parse(await readFile(new URL('./baseline.json', import.meta.url)));
@@ -64,6 +64,35 @@ try {
   }
   await measure('pointer');
   console.log(JSON.stringify(report, null, 2));
+  const route = report.metrics.route?.result;
+  const markdown = [
+    '# Autorouter V2 benchmark',
+    '',
+    `- Node: ${report.node}`,
+    `- Chromium: ${report.chromium}`,
+    `- Platform: ${report.platform}`,
+    `- CPU: ${report.cpu ?? 'unknown'}`,
+    '',
+    '| Metric | Median | Unit |',
+    '|---|---:|---|',
+    ...Object.entries(report.metrics).map(([name, metric]) =>
+      `| ${name} | ${metric.median} | ${metric.unit} |`
+    ),
+    '',
+    route ? [
+      '## Autorouter route result',
+      '',
+      `- Routed: ${route.routed}`,
+      `- Airwires: ${route.airwires}`,
+      `- Wires: ${route.wires}`,
+      `- Vias: ${route.vias}`,
+      `- Total length: ${route.totalLengthMm} mm`,
+      `- Rip-up iterations: ${route.ripupIterations}`,
+      `- DRC violations: ${route.drcViolations}`,
+    ].join('\n') : '## Autorouter route result\n\nNo route result.',
+    '',
+  ].join('\n');
+  await writeFile(new URL('./report.md', import.meta.url), markdown, 'utf8');
   for (const warning of report.warnings) console.error(
     `${process.env.GITHUB_ACTIONS ? '::warning title=CAD performance regression::' : 'Performance warning: '}${warning}`);
   if (process.argv.includes('--strict') && report.warnings.length) process.exitCode = 1;

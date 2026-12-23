@@ -10,6 +10,34 @@ export interface ParsedEagleDruResult {
   rawParams: Record<string, string>;
 }
 
+export interface ResolvedEagleDruConstraints {
+  activeCopperLayers: number[];
+  minTraceWidthMm: number;
+  minDrillMm: number;
+  boardEdgeClearanceMm: number;
+  minAnnularRingMm: number;
+  maxAnnularRingMm: number;
+  rvPadTop: number;
+  rvPadInner: number;
+  rvPadBottom: number;
+  rvViaOuter: number;
+  rvViaInner: number;
+  rlMinPadTopMm: number;
+  rlMinPadInnerMm: number;
+  rlMinPadBottomMm: number;
+  rlMinViaOuterMm: number;
+  rlMinViaInnerMm: number;
+  rlMaxPadTopMm: number;
+  rlMaxPadInnerMm: number;
+  rlMaxPadBottomMm: number;
+  rlMaxViaOuterMm: number;
+  rlMaxViaInnerMm: number;
+  mnLayersViaInSmd: number;
+  msBlindViaRatio: number;
+  mdDrillClearanceMm: number;
+  mdViaViaSameLayerMm: number;
+}
+
 export interface EagleDruPreset {
   id: string;
   name: string;
@@ -65,6 +93,52 @@ export function parseLayerSetupLayers(layerSetup: string | undefined): number[] 
   if (!set.has(1)) set.add(1);
   if (!set.has(16)) set.add(16);
   return Array.from(set).sort((a, b) => a - b);
+}
+
+export function resolveEagleDruConstraints(drc: EagleDrcSettings | undefined): ResolvedEagleDruConstraints {
+  const params = drc?.eagleParams || {};
+  const baseClearance = drc?.minClearanceMm ?? 0.15;
+  const matrix = drc?.clearanceMatrix || {};
+  const ratio = (key: string, fallback: number) => {
+    const parsed = parseFloat(params[key] || '');
+    return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
+  };
+  const integer = (key: string, fallback: number) => {
+    const parsed = parseInt(params[key] || '', 10);
+    return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
+  };
+  const length = (key: string, fallback: number) =>
+    parseDruLengthToMm(params[key], fallback);
+
+  const minAnnularRingMm = length('rlMinViaOuter', drc?.annularRingMm ?? 0.15);
+  const maxAnnularRingMm = length('rlMaxViaOuter', 0.508);
+  return {
+    activeCopperLayers: parseLayerSetupLayers(drc?.layerSetup),
+    minTraceWidthMm: drc?.minTraceWidthMm ?? length('msWidth', 0.15),
+    minDrillMm: drc?.minDrillMm ?? length('msDrill', 0.3),
+    boardEdgeClearanceMm: drc?.boardEdgeClearanceMm ?? length('mdCopperDimension', 0.3),
+    minAnnularRingMm,
+    maxAnnularRingMm,
+    rvPadTop: ratio('rvPadTop', 0.25),
+    rvPadInner: ratio('rvPadInner', 0.25),
+    rvPadBottom: ratio('rvPadBottom', 0.25),
+    rvViaOuter: ratio('rvViaOuter', 0.25),
+    rvViaInner: ratio('rvViaInner', 0.25),
+    rlMinPadTopMm: length('rlMinPadTop', drc?.annularRingMm ?? 0.15),
+    rlMinPadInnerMm: length('rlMinPadInner', drc?.annularRingMm ?? 0.15),
+    rlMinPadBottomMm: length('rlMinPadBottom', drc?.annularRingMm ?? 0.15),
+    rlMinViaOuterMm: minAnnularRingMm,
+    rlMinViaInnerMm: length('rlMinViaInner', drc?.annularRingMm ?? 0.15),
+    rlMaxPadTopMm: length('rlMaxPadTop', 0.508),
+    rlMaxPadInnerMm: length('rlMaxPadInner', 0.508),
+    rlMaxPadBottomMm: length('rlMaxPadBottom', 0.508),
+    rlMaxViaOuterMm: maxAnnularRingMm,
+    rlMaxViaInnerMm: length('rlMaxViaInner', 0.508),
+    mnLayersViaInSmd: integer('mnLayersViaInSmd', 2),
+    msBlindViaRatio: ratio('msBlindViaRatio', 0.5),
+    mdDrillClearanceMm: matrix.drillClearanceMm ?? length('mdDrill', Math.max(0.25, baseClearance)),
+    mdViaViaSameLayerMm: matrix.sameSignalViaViaMm ?? length('mdViaViaSameLayer', Math.max(0.2, baseClearance)),
+  };
 }
 
 /**
@@ -387,7 +461,7 @@ export const EAGLE_DRU_PRESETS: EagleDruPreset[] = [
       powerTraceWidthMm: 0.35,
       viaDrillMm: 0.2,
       viaDiameterMm: 0.45,
-      activeCopperLayers: [1, 2, 3, 16],
+      activeCopperLayers: [1, 2, 15, 16],
     },
   },
   {

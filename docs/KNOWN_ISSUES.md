@@ -7,3 +7,5 @@
 | Úspěšný import neznamená úplnou podporu formátu ani všech verzí EAGLE. | Udržet originály, [ověřit význam dat](DATA_COMPATIBILITY.md), zkontrolovat výrobní výstupy nezávislým viewerem. |
 | Test API nenahrazuje test reálného storage nebo více DB spojení. | Nacvičit upgrade i obnovu na odděleném PostgreSQL. |
 | Velký vstupní JS bundle; Git polling může mít až desítky sekund zpoždění. | Profily měřit odděleně od velikosti sítě a latence providera. |
+| Autorouter V2 má sdílené DRU/pad/Restring/adaptive pravidla, ale některé proprietární EAGLE aliasy nebo pokročilé 3D/HDI typy via nemusí mít implementovanou plnou výrobní geometrii. | Neznámé parametry zachovat při importu/exportu, ale zobrazit jejich nepodporovanost; výsledky ověřit reálným DRC a Eagle importem. |
+| Benchmark route momentálně pokrývá omezenou skutečnou fixture; neprokazuje celodeskovou shodu všech P2 kombinací. | Přidat validní Project65/PicoVGA/JLC stackup kombinace a uložit před/po JSON + Markdown report. |
