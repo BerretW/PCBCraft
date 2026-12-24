@@ -37,3 +37,15 @@ grep -Fq 'Předchozí image je znovu v provozu.' "$shim/report"
 test "$(docker inspect -f '{{.Image}}' "$(docker compose ps -q app)")" = "$original"
 ./update.sh rollback
 docker compose exec -T app node --input-type=module - recover < scripts/ci-postgres-smoke.mjs
+
+# Start a different project with clean volumes and no .env. Keep the code out of logs.
+docker compose stop app db
+docker tag "$original" ghcr.io/berretw/pcbcraft:dev
+export COMPOSE_PROJECT_NAME=pcbcraft-fresh
+./install.sh dev > "$shim/bootstrap"
+[[ $(tail -1 "$shim/bootstrap") =~ ^[0-9a-f]{32}$ ]]
+if ./install.sh dev > /dev/null 2>&1; then
+  echo 'Installer unexpectedly accepted an existing project' >&2
+  exit 1
+fi
+docker compose -f compose.production.yaml exec -T app node --input-type=module - setup < scripts/ci-postgres-smoke.mjs

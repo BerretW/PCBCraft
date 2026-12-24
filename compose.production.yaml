@@ -44,15 +44,14 @@ services:
     environment:
       NODE_ENV: production
       PORT: 3004
-      APP_DOMAIN: ${APP_DOMAIN:-elektron.tirorin.cz}
-      APP_URL: https://${APP_DOMAIN:-elektron.tirorin.cz}
+      APP_DOMAIN: ${APP_DOMAIN:-}
+      APP_URL: ${APP_URL:-}
       APP_SESSION_SECRET_FILE: /run/app-secrets/app_session_secret
       DB_HOST: db
       DB_PORT: 5432
       DB_NAME: ${DB_NAME:-pcbcraft}
       DB_USER: ${DB_USER:-pcbcraft}
       DB_PASSWORD_FILE: /run/db-secrets/db_password
-      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       GITHUB_CLIENT_ID: ${GITHUB_CLIENT_ID:-}
       GITHUB_CLIENT_SECRET: ${GITHUB_CLIENT_SECRET:-}
     volumes:
