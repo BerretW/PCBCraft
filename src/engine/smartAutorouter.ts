@@ -95,6 +95,25 @@ export interface VariantSpec {
   strategyLabel: string;
 }
 
+// Clearance and pour IDs can be positional. Match the actual finding and
+// consume each occurrence once so a second identical violation remains visible.
+export function newRoutingViolations(before: readonly RuleViolation[], after: readonly RuleViolation[]): RuleViolation[] {
+  const key = (v: RuleViolation) => JSON.stringify([v.code, v.severity, v.targetName, v.x, v.y, v.message]);
+  const counts = new Map<string, number>();
+  for (const v of before) {
+    const k = key(v);
+    counts.set(k, (counts.get(k) ?? 0) + 1);
+  }
+  return after.filter(v => {
+    if (v.code === 'DRC-AIRWIRE') return false;
+    const k = key(v);
+    const count = counts.get(k) ?? 0;
+    if (!count) return true;
+    counts.set(k, count - 1);
+    return false;
+  });
+}
+
 type RouteQuality = Pick<AutorouterVariantResult, 'unroutedCount' | 'drcCopperViolations' | 'viaCount' | 'totalLengthMm'>;
 
 export function compareAutorouterQuality(a: RouteQuality, b: RouteQuality): number {
@@ -566,7 +585,7 @@ export function solveSingleVariant(
       viaCount: 0,
       totalLengthMm: 0,
       ripupIterations: 0,
-      drcCopperViolations: emptyPreFlight.length,
+      drcCopperViolations: 0,
       report: {
         generatedAt: new Date().toISOString(),
         preFlightConflicts: emptyPreFlight,
@@ -4548,8 +4567,6 @@ export function solveSingleVariant(
   const preFlightViolations = runRoutingDrc(preExistingProject).filter(
     (v) => v.code !== 'DRC-AIRWIRE'
   );
-  const preFlightViolationIds = new Set(preFlightViolations.map((v) => v.id));
-  const preFlightViolationMessages = new Set(preFlightViolations.map((v) => v.message));
 
   const minDrcWidth = Math.max(0.1, finalProject.board.drc?.minTraceWidthMm || 0.15);
   const minDrcDrill = Math.max(0.15, finalProject.board.drc?.minDrillMm || 0.25);
@@ -5098,12 +5115,7 @@ export function solveSingleVariant(
   // 6E. Final Exact runDrc Verification Loop: strip any remaining newly-routed wire or via that still triggers a DRC error
   let strippedBranchIn6E = false;
   for (let sanitizePass = 0; sanitizePass < 6; sanitizePass++) {
-    const currentDrc = runRoutingDrc(finalProject).filter(
-      (v) =>
-        v.code !== 'DRC-AIRWIRE' &&
-        !preFlightViolationIds.has(v.id) &&
-        !preFlightViolationMessages.has(v.message)
-    );
+    const currentDrc = newRoutingViolations(preFlightViolations, runRoutingDrc(finalProject));
     if (currentDrc.length === 0) break;
 
     let removedAny = false;
@@ -6229,12 +6241,7 @@ export function solveSingleVariant(
 
       // Final exact runDrc guarantee after 6G: strip only any offending 6G branch if a corner case triggered DRC
       if (anyCommittedIn6G) {
-        const check6gDrc = runRoutingDrc(finalProject).filter(
-          (v) =>
-            v.code !== 'DRC-AIRWIRE' &&
-            !preFlightViolationIds.has(v.id) &&
-            !preFlightViolationMessages.has(v.message)
-        );
+        const check6gDrc = newRoutingViolations(preFlightViolations, runRoutingDrc(finalProject));
         if (check6gDrc.length > 0) {
           for (const viol of check6gDrc) {
             const vx = viol.x ?? 0;
@@ -6327,6 +6334,12 @@ export function solveSingleVariant(
   const postRouteCopperViolations = finalAnalysis.violations.filter(
     (v) => v.code !== 'DRC-AIRWIRE'
   );
+
+  // Compare like with like only at the end. Intermediate passes skip pours.
+  const baselineConflicts = preExistingProject.board.signals.some(signal => signal.polygons.length > 0)
+    ? analyzeDrc(preExistingProject, libraries).violations.filter(v => v.code !== 'DRC-AIRWIRE')
+    : preFlightViolations;
+  const newConflictCount = newRoutingViolations(baselineConflicts, postRouteCopperViolations).length;
 
   const findNearestPinLabel = (x: number, y: number, sigName: string): string => {
     let bestLabel = `(${x.toFixed(1)}, ${y.toFixed(1)})`;
@@ -6480,11 +6493,11 @@ export function solveSingleVariant(
   // Build prioritized actionable recommendations
   const recommendations: AutorouterRecommendation[] = [];
 
-  if (preFlightViolations.length > 0) {
+  if (baselineConflicts.length > 0) {
     recommendations.push({
       id: 'rec_preflight_drc',
       priority: 'high',
-      title: `Opravit ${preFlightViolations.length} pre-existujících DRC konfliktů na desce`,
+      title: `Opravit ${baselineConflicts.length} pre-existujících DRC konfliktů na desce`,
       description:
         'Deska obsahovala konflikty (překryv plošek součástek, součástky mimo obrys Layer 20 nebo ruční trasy porušující DRC) ještě před spuštěním AutoRouteru.',
       impactLabel: 'Otevřete DRC panel na desce a upravte rozmístění kolidujících součástek',
@@ -6597,13 +6610,13 @@ export function solveSingleVariant(
 
   const report: AutorouterDiagnosticReport = {
     generatedAt: new Date().toISOString(),
-    preFlightConflicts: preFlightViolations,
+    preFlightConflicts: baselineConflicts,
     postRouteCopperViolations,
     drcSanitizedCount,
     drcNeckdownCount,
     unroutedDiagnostics,
     recommendations,
-    summaryText: `Naroutováno ${routedCount}/${totalAirwires} spojů. Zbývá ${remainingAirwires.length} airwires; nových DRC nálezů: ${postRouteCopperViolations.length}. Výsledek se vyhodnocoval proti dostupným pravidlům EAGLE.`,
+    summaryText: `Naroutováno ${routedCount}/${totalAirwires} spojů. Zbývá ${remainingAirwires.length} airwires; nových DRC nálezů: ${newConflictCount}. Výsledek se vyhodnocoval proti dostupným pravidlům EAGLE.`,
   };
 
   return {
@@ -6614,7 +6627,7 @@ export function solveSingleVariant(
     viaCount,
     totalLengthMm: Number(totalLengthMm.toFixed(2)),
     ripupIterations,
-    drcCopperViolations: postRouteCopperViolations.length,
+    drcCopperViolations: newConflictCount,
     report,
   };
 }

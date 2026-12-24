@@ -1485,9 +1485,7 @@ export const AutorouterModal: React.FC<AutorouterModalProps> = ({
               ) : (
                 (() => {
                   const rep = selectedVariant.report;
-                  const newCopperViolations = rep.postRouteCopperViolations.filter(
-                    (v) => !rep.preFlightConflicts.some((p) => p.id === v.id || p.message === v.message)
-                  );
+                  const newConflictCount = selectedVariant.drcCopperViolations ?? 0;
                   const filteredDiagnostics = rep.unroutedDiagnostics.filter((d) => {
                     if (!reportFilter.trim()) return true;
                     const q = reportFilter.trim().toLowerCase();
@@ -1509,8 +1507,8 @@ export const AutorouterModal: React.FC<AutorouterModalProps> = ({
                             <span className="text-xs font-semibold text-white">
                               Report varianty: {selectedVariant.label}
                             </span>
-                            <span className={`px-2 py-0.5 rounded font-mono-cad text-[10px] ${newCopperViolations.length === 0 ? 'bg-emerald-950/70 border border-emerald-500/40 text-emerald-300' : 'bg-red-950/70 border border-red-500/40 text-red-300'}`}>
-                              {newCopperViolations.length === 0 ? 'Nových DRC kolizí: 0' : `${newCopperViolations.length} nových DRC kolizí`}
+                            <span className={`px-2 py-0.5 rounded font-mono-cad text-[10px] ${newConflictCount === 0 ? 'bg-emerald-950/70 border border-emerald-500/40 text-emerald-300' : 'bg-red-950/70 border border-red-500/40 text-red-300'}`}>
+                              {newConflictCount === 0 ? 'Nových DRC kolizí: 0' : `${newConflictCount} nových DRC kolizí`}
                             </span>
                           </div>
                           <div className="text-[11px] text-[#94A3B8]">{rep.summaryText}</div>
@@ -1580,11 +1578,11 @@ export const AutorouterModal: React.FC<AutorouterModalProps> = ({
                           <div className="text-[10px] uppercase tracking-wider text-[#8B95A5]">
                             Shoda položených tras s DRC
                           </div>
-                          <div className={`text-lg font-mono-cad font-bold flex items-center gap-1.5 ${newCopperViolations.length === 0 ? 'text-emerald-400' : 'text-red-300'}`}>
-                            {newCopperViolations.length === 0
+                          <div className={`text-lg font-mono-cad font-bold flex items-center gap-1.5 ${newConflictCount === 0 ? 'text-emerald-400' : 'text-red-300'}`}>
+                            {newConflictCount === 0
                               ? <CheckCircle2 className="w-4 h-4 shrink-0" />
                               : <AlertTriangle className="w-4 h-4 shrink-0" />}
-                            {newCopperViolations.length === 0 ? '0 nových kolizí' : `${newCopperViolations.length} nových kolizí`}
+                            {newConflictCount === 0 ? '0 nových kolizí' : `${newConflictCount} nových kolizí`}
                           </div>
                           <div className="text-[11px] text-[#8B95A5]">
                             {rep.drcNeckdownCount} lokálních zúžení · {rep.drcSanitizedCount} DRC korekcí
@@ -1786,7 +1784,7 @@ export const AutorouterModal: React.FC<AutorouterModalProps> = ({
                             <div className="font-semibold text-white flex items-center justify-between">
                               <span>Nové DRC konflikty vytvořené AutoRouterem</span>
                               <span className="px-2 py-0.5 rounded bg-emerald-950/80 border border-emerald-500/40 text-emerald-300 font-mono-cad text-[10px]">
-                                {newCopperViolations.length === 0 ? '0 nových chyb' : `${newCopperViolations.length} nových chyb`}
+                                {newConflictCount === 0 ? '0 nových chyb' : `${newConflictCount} nových chyb`}
                               </span>
                             </div>
                             <p className="text-[11px] text-[#9AA5B4]">

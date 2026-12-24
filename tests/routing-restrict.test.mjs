@@ -3,7 +3,7 @@ import test from 'node:test';
 import { createSampleProject } from '../src/data/sampleProject.ts';
 import { collectBoardRestrictZones, computeAirwires, findTraceRestrictZone, findViaRestrictZone, runDrc, computeEagleArcPoints, transformPoint } from '../src/engine/eagleCadOps.ts';
 import { boardOutline, subtractCopper, wireCopper } from '../src/engine/copperPour.ts';
-import { buildAutorouterVariants, compareAutorouterQuality, runSmartAutorouterAsync, runSmartAutorouterSync, simplifyOctilinearPath, solveSingleVariant } from '../src/engine/smartAutorouter.ts';
+import { newRoutingViolations, buildAutorouterVariants, compareAutorouterQuality, runSmartAutorouterAsync, runSmartAutorouterSync, simplifyOctilinearPath, solveSingleVariant } from '../src/engine/smartAutorouter.ts';
 import { serializeBoardToXml } from '../src/engine/eagleXml.ts';
 import { getRoutingRegions, isRegionalTraceDirectionAllowed, parseRoutingRegionRules } from '../src/engine/routingRegions.ts';
 
@@ -65,7 +65,7 @@ test('skipping polygon nets still reports connections left open after the final 
   assert.equal(result.project.board.signals[0].wires.length, 0);
 });
 
-test('polygon errors are checked after routing and the final pour is reported as a separate phase', () => {
+test('final pour reports existing polygon errors without charging them to the route', () => {
   const { project, library } = polygonRoutingFixture();
   project.board.signals[0].polygons[0].vertices.length = 2;
   const config = {
@@ -77,7 +77,12 @@ test('polygon errors are checked after routing and the final pour is reported as
   const phases = [];
   const result = solveSingleVariant(project, [library], config, buildAutorouterVariants(config)[0], progress => phases.push(progress.phaseLabel));
   assert.ok(phases.includes('Rozlití mědi a závěrečná DRC'));
-  assert.equal(result.report.preFlightConflicts.some(v => v.code === 'DRC-POUR'), false);
+  assert.equal(result.report.preFlightConflicts.some(v => v.code === 'DRC-POUR'), true);
+  assert.equal(result.drcCopperViolations, newRoutingViolations(result.report.preFlightConflicts, result.report.postRouteCopperViolations).length);
+  assert.match(result.report.summaryText, new RegExp('nových DRC nálezů: ' + result.drcCopperViolations + '\\.'));
+  const idle = solveSingleVariant(project, [library], config, { ...buildAutorouterVariants(config)[0], topDirection: 'off', bottomDirection: 'off' });
+  assert.ok(idle.report.preFlightConflicts.length > 0);
+  assert.equal(idle.drcCopperViolations, 0);
   assert.ok(result.report.postRouteCopperViolations.some(v => v.code === 'DRC-POUR' && v.severity === 'error'));
   assert.equal(result.project.board.signals[0].polygons[0].vertices.length, 2);
 });
@@ -369,4 +374,14 @@ test('autorouter does not commit traces inside the configured board-edge clearan
   const legal = runSmartAutorouterSync(project, [library], config);
   assert.equal(legal.unroutedCount, 0);
   assert.equal(runDrc(legal.project, [library]).filter(v => v.code === 'DRC-COPPER-DIMENSION').length, 0);
+});
+
+test('DRC delta matches location and multiplicity, independent of positional IDs', () => {
+  const old = { id: 'drc_clr_ww_0', code: 'DRC-CLR-WW', severity: 'error', x: 2, y: 3, message: 'clearance' };
+  const moved = { ...old, x: 8 };
+  const reordered = { ...old, id: 'drc_clr_ww_1' };
+  const extra = { ...old, id: 'drc_clr_ww_2' };
+  assert.deepEqual(newRoutingViolations([old], [moved, reordered, extra, { ...old, code: 'DRC-AIRWIRE' }]), [moved, extra]);
+  assert.deepEqual(newRoutingViolations([old], [reordered]), []);
+  assert.equal(newRoutingViolations([old], [{ ...old, severity: 'warning' }]).length, 1);
 });
