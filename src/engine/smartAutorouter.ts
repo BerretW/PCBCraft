@@ -7,6 +7,7 @@ import type {
   EagleLibrary,
   EaglePad,
   EagleProject,
+  EagleRoutingAnchor,
   EagleRouteConfig,
   EagleSignal,
   EagleVia,
@@ -123,6 +124,11 @@ export function compareAutorouterQuality(a: RouteQuality, b: RouteQuality): numb
     a.viaCount - b.viaCount ||
     a.totalLengthMm - b.totalLengthMm
   );
+}
+
+// Running/stopped previews have not passed the final DRC and must never be applied.
+export function isAutorouterVariantApplicable(variant: AutorouterVariantResult | null | undefined): boolean {
+  return variant?.status === 'done' && Boolean(variant.project && variant.report) && variant.drcCopperViolations === 0;
 }
 
 export function simplifyOctilinearPath(
@@ -871,7 +877,10 @@ export function solveSingleVariant(
   let step = rawStep;
   if (dominantPadPitch >= 1.1 && userGridMm >= 0.15) {
     const pitchDivisors = [1.27 / 8, 1.27 / 6, 1.27 / 5, 1.27 / 4, 1.27 / 3, 1.27 / 2]; // 0.1588, 0.2117, 0.254, 0.3175, 0.4233, 0.635 mm
-    const feasible = pitchDivisors.filter((cand) => cand + 0.015 >= rawStep);
+    // A lattice adjustment may improve packing, but must not silently make the
+    // selected grid coarser. Only the memory budget can require a larger step.
+    const maxStep = Math.max(userGridMm, rawStep);
+    const feasible = pitchDivisors.filter((cand) => cand + 0.015 >= rawStep && cand <= maxStep + 1e-9);
     if (feasible.length > 0) {
       let bestCand = feasible[0];
       let bestQuantPitch = Math.ceil(estMinTracePitch / bestCand) * bestCand;
@@ -886,8 +895,6 @@ export function solveSingleVariant(
         }
       }
       step = bestCand;
-    } else {
-      step = pitchDivisors[pitchDivisors.length - 1];
     }
   }
 
@@ -5480,7 +5487,7 @@ export function solveSingleVariant(
       return true;
     };
 
-    let patchAirwires = computeAirwires(finalProject.board, libraries, [], finalProject).filter(
+    let patchAirwires = computeAirwires(finalProject.board, libraries, [], finalProject, true).filter(
       (aw) => !skippedPolygonSignals.has(aw.signal)
     );
 
@@ -5498,10 +5505,9 @@ export function solveSingleVariant(
       }
 
       let patchIdCounter = 0;
-      let anyCommittedIn6G = false;
+      let patchDrc = runRoutingDrc(finalProject);
 
       for (let pRound = 0; pRound < 2 && patchAirwires.length > 0; pRound++) {
-        let roundCommitted = 0;
         patchAirwires.sort(
           (a, b) => Math.hypot(a.x2 - a.x1, a.y2 - a.y1) - Math.hypot(b.x2 - b.x1, b.y2 - b.y1)
         );
@@ -5621,54 +5627,25 @@ export function solveSingleVariant(
             }
           }
 
-          // Discover connected Steiner copper islands of `sig` inside the local box
+          // Use the same electrical components as the airwire engine. Walking
+          // wires by XY distance alone incorrectly merges crossing top/bottom
+          // traces even when there is no via connecting them.
           const bMaxX = bMinX + (locCols - 1) * locStep;
           const bMaxY = bMinY + (locRows - 1) * locStep;
-          const sigBoxWires = sig.wires.filter(
-            (w) =>
-              w.layer >= 1 &&
-              w.layer <= 16 &&
-              Math.max(w.x1, w.x2) >= bMinX - 0.5 &&
-              Math.min(w.x1, w.x2) <= bMaxX + 0.5 &&
-              Math.max(w.y1, w.y2) >= bMinY - 0.5 &&
-              Math.min(w.y1, w.y2) <= bMaxY + 0.5
-          );
-          const collectConnectedNodes = (seedX: number, seedY: number): Array<{ x: number; y: number; mask: number }> => {
-            const out: Array<{ x: number; y: number; mask: number }> = [
-              { x: seedX, y: seedY, mask: getEndpointLayerMask(seedX, seedY, sigId) || allLayersMask },
-            ];
-            const visitedW = new Uint8Array(sigBoxWires.length);
-            const q: Array<{ x: number; y: number }> = [{ x: seedX, y: seedY }];
-            let qi = 0;
-            while (qi < q.length && out.length < 240) {
-              const cur = q[qi++];
-              for (let wi = 0; wi < sigBoxWires.length; wi++) {
-                if (visitedW[wi]) continue;
-                const w = sigBoxWires[wi];
-                if (pointToSegmentDist(cur.x, cur.y, w.x1, w.y1, w.x2, w.y2) <= 0.12) {
-                  visitedW[wi] = 1;
-                  const li = layerNumToIdx.get(w.layer);
-                  if (li === undefined) continue;
-                  const m = 1 << li;
-                  q.push({ x: w.x1, y: w.y1 }, { x: w.x2, y: w.y2 });
-                  const segL = Math.hypot(w.x2 - w.x1, w.y2 - w.y1);
-                  const steps = Math.max(1, Math.min(24, Math.ceil(segL / Math.max(locStep * 2, 0.35))));
-                  for (let s = 0; s <= steps; s++) {
-                    const t = s / steps;
-                    const px = w.x1 + (w.x2 - w.x1) * t;
-                    const py = w.y1 + (w.y2 - w.y1) * t;
-                    if (px >= bMinX && px <= bMaxX && py >= bMinY && py <= bMaxY) {
-                      out.push({ x: px, y: py, mask: m });
-                    }
-                  }
-                }
-              }
-            }
-            return out;
+          const localAnchors = (x: number, y: number, anchors: EagleRoutingAnchor[] = []) => {
+            const candidates = anchors
+              .filter(a => a.x >= bMinX && a.x <= bMaxX && a.y >= bMinY && a.y <= bMaxY)
+              .map(a => ({ x: a.x, y: a.y, mask: a.layers.reduce((mask, layer) => {
+                const index = layerNumToIdx.get(layer);
+                return index === undefined ? mask : mask | (1 << index);
+              }, 0) }))
+              .filter(a => a.mask !== 0);
+            if (candidates.length <= 240) return candidates;
+            return candidates.sort((a, b) => Math.hypot(a.x - x, a.y - y) - Math.hypot(b.x - x, b.y - y)).slice(0, 240);
           };
-
-          const startAnchors = collectConnectedNodes(aw.x1, aw.y1);
-          const endAnchors = collectConnectedNodes(aw.x2, aw.y2);
+          const startAnchors = localAnchors(aw.x1, aw.y1, aw.routingAnchors?.start);
+          const endAnchors = localAnchors(aw.x2, aw.y2, aw.routingAnchors?.end);
+          if (!startAnchors.length || !endAnchors.length) continue;
 
           let routedPatch = false;
           for (const tryW of widthCandidates) {
@@ -5972,6 +5949,8 @@ export function solveSingleVariant(
             const endGx0 = lToGx(aw.x2);
             const endGy0 = lToGy(aw.y2);
             const endGridPts: Array<{ gx: number; gy: number }> = [];
+            const startAnchorByCell = new Map<number, { x: number; y: number }>();
+            const endAnchorByCell = new Map<number, { x: number; y: number }>();
             for (const ea of endAnchors) {
               const egx = lToGx(ea.x);
               const egy = lToGy(ea.y);
@@ -5981,6 +5960,7 @@ export function solveSingleVariant(
                 const idx = lIdx * locLayerSize + egy * locCols + egx;
                 locObs[idx] = 0;
                 locGoal[idx] = 1;
+                endAnchorByCell.set(idx, ea);
               }
             }
 
@@ -6006,6 +5986,7 @@ export function solveSingleVariant(
                 if (!(sa.mask & (1 << lIdx))) continue;
                 const idx = lIdx * locLayerSize + sgy * locCols + sgx;
                 locObs[idx] = 0;
+                startAnchorByCell.set(idx, sa);
                 if (locG[idx] > 0) {
                   locG[idx] = 0;
                   lPush(idx, lHeur(sgx, sgy) * 1.28);
@@ -6106,30 +6087,17 @@ export function solveSingleVariant(
               rawNodes.push({ lIdx, x: lToWx(gx), y: lToWy(gy) });
               tn = locParent[tn];
             }
+            const rootCell = rawNodes[rawNodes.length - 1];
+            const startCell = rootCell.lIdx * locLayerSize + lToGy(rootCell.y) * locCols + lToGx(rootCell.x);
             rawNodes.reverse();
-            if (rawNodes.length < 2) continue;
 
-            // Snap endpoints to nearest exact start/end anchor so computeAirwires sees a 0.000mm connection
-            const snapAnchor = (pt: { x: number; y: number }, anchors: Array<{ x: number; y: number }>) => {
-              let best = anchors[0];
-              let bestD = Infinity;
-              for (const anc of anchors) {
-                const d = Math.hypot(anc.x - pt.x, anc.y - pt.y);
-                if (d < bestD) {
-                  bestD = d;
-                  best = anc;
-                }
-              }
-              return bestD <= locStep * 1.6 ? best : pt;
-            };
-            const exactStart = snapAnchor(rawNodes[0], startAnchors);
-            const exactEnd = snapAnchor(rawNodes[rawNodes.length - 1], endAnchors);
-            rawNodes[0] = { lIdx: rawNodes[0].lIdx, x: exactStart.x, y: exactStart.y };
-            rawNodes[rawNodes.length - 1] = {
-              lIdx: rawNodes[rawNodes.length - 1].lIdx,
-              x: exactEnd.x,
-              y: exactEnd.y,
-            };
+            // Keep grid via transitions fixed; append short copper stubs to
+            // the exact selected anchors rather than shifting via coordinates.
+            const exactStart = startAnchorByCell.get(startCell);
+            const exactEnd = endAnchorByCell.get(foundGoal);
+            if (!exactStart || !exactEnd) continue;
+            rawNodes.unshift({ lIdx: rawNodes[0].lIdx, ...exactStart });
+            rawNodes.push({ lIdx: rawNodes[rawNodes.length - 1].lIdx, ...exactEnd });
 
             const routingNodes = simplifyOctilinearPath(rawNodes, (start, end) => {
               const layer = activeLayers[start.lIdx];
@@ -6151,7 +6119,7 @@ export function solveSingleVariant(
             const newWires: EagleWire[] = [];
             const newVias: EagleVia[] = [];
             let segStart = routingNodes[0];
-            let prevNd = routingNodes[1];
+            let prevNd = routingNodes[0];
             let wCnt = 0;
             let vCnt = 0;
             const emitWire = (a: { lIdx: number; x: number; y: number }, b: { lIdx: number; x: number; y: number }) => {
@@ -6166,7 +6134,7 @@ export function solveSingleVariant(
                 layer: activeLayers[a.lIdx],
               });
             };
-            for (let k = 2; k < routingNodes.length; k++) {
+            for (let k = 1; k < routingNodes.length; k++) {
               const cur = routingNodes[k];
               if (cur.lIdx !== prevNd.lIdx) {
                 emitWire(segStart, prevNd);
@@ -6197,7 +6165,7 @@ export function solveSingleVariant(
             }
             if (prevNd.lIdx === segStart.lIdx) emitWire(segStart, prevNd);
 
-            if (newWires.length === 0) continue;
+            if (newWires.length === 0 && newVias.length === 0) continue;
 
             // Exact DRC verification of every wire and via before committing!
             let allClean = true;
@@ -6211,7 +6179,7 @@ export function solveSingleVariant(
             }
             if (allClean) {
               for (const v of newVias) {
-                if (!verifyLocalViaClean(v.x, v.y, v.diameter, sigId, sig.name)) {
+                if (findViaRoutingRegion(finalProject.board, v) || !verifyLocalViaClean(v.x, v.y, v.diameter, sigId, sig.name)) {
                   allClean = false;
                   break;
                 }
@@ -6219,56 +6187,43 @@ export function solveSingleVariant(
             }
             if (!allClean) continue;
 
+            // A stale or coarsely snapped candidate must really join two pad
+            // components; never keep copper from a no-op repair.
+            const signalBoard = { ...finalProject.board, signals: [sig] };
+            const openBefore = computeAirwires(signalBoard, libraries, [], finalProject).length;
+            sig.wires.push(...newWires);
+            sig.vias.push(...newVias);
+            if (computeAirwires(signalBoard, libraries, [], finalProject).length >= openBefore) {
+              sig.wires.length -= newWires.length;
+              sig.vias.length -= newVias.length;
+              continue;
+            }
+            const nextDrc = runRoutingDrc(finalProject);
+            if (newRoutingViolations(patchDrc, nextDrc).length > 0) {
+              sig.wires.length -= newWires.length;
+              sig.vias.length -= newVias.length;
+              continue;
+            }
+            patchDrc = nextDrc;
             for (const w of newWires) {
-              sig.wires.push(w);
               insertWireHash({ sigId, w });
             }
             for (const v of newVias) {
-              sig.vias.push(v);
               insertViaHash({ sigId, v });
             }
             routedPatch = true;
-            roundCommitted++;
-            anyCommittedIn6G = true;
           }
         }
 
-        if (roundCommitted === 0) break;
-        patchAirwires = computeAirwires(finalProject.board, libraries, [], finalProject).filter(
+        // The second round has a wider window and may succeed even after a
+        // first round with no progress.
+        patchAirwires = computeAirwires(finalProject.board, libraries, [], finalProject, true).filter(
           (aw) => !skippedPolygonSignals.has(aw.signal)
         );
       }
 
-      // Final exact runDrc guarantee after 6G: strip only any offending 6G branch if a corner case triggered DRC
-      if (anyCommittedIn6G) {
-        const check6gDrc = newRoutingViolations(preFlightViolations, runRoutingDrc(finalProject));
-        if (check6gDrc.length > 0) {
-          for (const viol of check6gDrc) {
-            const vx = viol.x ?? 0;
-            const vy = viol.y ?? 0;
-            for (const sig of finalProject.board.signals) {
-              const badW = sig.wires.find(
-                (w) => w.id.startsWith('ar_p6g_') && pointToSegmentDist(vx, vy, w.x1, w.y1, w.x2, w.y2) <= 1.5
-              );
-              if (badW) {
-                const pref = badW.id.replace(/_\d+$/, '_');
-                const vPref = pref.replace(/^ar_p6g_/, 'ar_vp6g_');
-                sig.wires = sig.wires.filter((w) => !w.id.startsWith(pref));
-                sig.vias = sig.vias.filter((v) => !v.id.startsWith(vPref));
-              }
-              const badV = sig.vias.find(
-                (v) => v.id.startsWith('ar_vp6g_') && Math.hypot(vx - v.x, vy - v.y) <= 1.5
-              );
-              if (badV) {
-                const vPref = badV.id.replace(/_\d+$/, '_');
-                const wPref = vPref.replace(/^ar_vp6g_/, 'ar_p6g_');
-                sig.wires = sig.wires.filter((w) => !w.id.startsWith(wPref));
-                sig.vias = sig.vias.filter((v) => !v.id.startsWith(vPref));
-              }
-            }
-          }
-        }
-      }
+      // Each accepted patch has already passed exact DRC. Do not remove
+      // unrelated nearby repairs as a proxy for resolving a violation.
     }
   }
 

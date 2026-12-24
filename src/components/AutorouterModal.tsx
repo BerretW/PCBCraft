@@ -39,7 +39,7 @@ import {
 } from '../engine/boardLayerOps';
 import { computeAirwires, runDrc } from '../engine/eagleCadOps';
 import { getProjectDiffPairs, getProjectNetClasses } from '../engine/netRules';
-import { getDetectedCpuCores, runSmartAutorouterAsync } from '../engine/smartAutorouter';
+import { getDetectedCpuCores, isAutorouterVariantApplicable, runSmartAutorouterAsync } from '../engine/smartAutorouter';
 import { EmptyVariantPreview, VariantBoardPreview } from './VariantBoardPreview';
 
 interface AutorouterModalProps {
@@ -304,15 +304,21 @@ export const AutorouterModal: React.FC<AutorouterModalProps> = ({
       );
 
       setVariants(sortedResults);
-      const bestDone = sortedResults.find((v) => v.status === 'done' && v.project);
+      const bestDone = sortedResults.find(isAutorouterVariantApplicable);
       if (bestDone) {
         setSelectedVariantId(bestDone.id);
         setStatusText(
           `Dokončeno! Nejlepší: ${bestDone.label} — ${bestDone.completionPct}% (${bestDone.routedCount} spojů, ${bestDone.viaCount} prokovů, DRC mědi: ${bestDone.drcCopperViolations ?? 0} kolizí)`
         );
       } else {
-        const failure = sortedResults.find((variant) => variant.error);
-        setStatusText(failure ? `Routování selhalo: ${failure.error}` : 'Routování ukončeno.');
+        const rejected = sortedResults.find((v) => v.status === 'done' && v.project);
+        if (rejected) {
+          setSelectedVariantId(rejected.id);
+          setStatusText('Žádná varianta neprošla závěrečnou DRC bez nových nálezů. Deska zůstala beze změny.');
+        } else {
+          const failure = sortedResults.find((variant) => variant.error);
+          setStatusText(failure ? `Routování selhalo: ${failure.error}` : 'Routování ukončeno.');
+        }
       }
     } catch (error) {
       setStatusText(`Routování selhalo: ${error instanceof Error ? error.message : String(error)}`);
@@ -376,9 +382,10 @@ export const AutorouterModal: React.FC<AutorouterModalProps> = ({
 
   const selectedVariant = variants.find((v) => v.id === selectedVariantId && v.project) || null;
   const completedCount = variants.filter((v) => v.status === 'done').length;
+  const bestApplicableId = variants.find(isAutorouterVariantApplicable)?.id;
 
   const handleApplySelected = () => {
-    if (!selectedVariant?.project) return;
+    if (!selectedVariant?.project || !isAutorouterVariantApplicable(selectedVariant)) return;
     const newDrcViolations = selectedVariant.drcCopperViolations ?? 0;
     const summary =
       selectedVariant.unroutedCount === 0 && newDrcViolations === 0
@@ -1324,9 +1331,9 @@ export const AutorouterModal: React.FC<AutorouterModalProps> = ({
                             </td>
                           </tr>
                         ) : (
-                          variants.map((v, idx) => {
+                          variants.map((v) => {
                             const isSelected = selectedVariantId === v.id;
-                            const isBest = idx === 0 && v.status === 'done' && !isRunning;
+                            const isBest = v.id === bestApplicableId && !isRunning;
                             const hasLiveData = Boolean(v.project) || v.status === 'done' || v.routedCount > 0;
                             return (
                               <tr
@@ -1357,6 +1364,9 @@ export const AutorouterModal: React.FC<AutorouterModalProps> = ({
                                     </span>
                                   </div>
                                   {v.error && <div role="alert" className="text-[10px] text-red-300">{v.error}</div>}
+                                  {v.status === 'done' && !isAutorouterVariantApplicable(v) && (
+                                    <div className="text-[10px] text-red-300">Nelze použít: {v.drcCopperViolations ?? 'neověřeno'} nových DRC nálezů</div>
+                                  )}
                                   {v.status === 'running' && v.totalAirwires > 0 && (
                                     <div className="mt-1 w-full h-1 bg-[#11141A] rounded-full overflow-hidden">
                                       <div
@@ -1833,7 +1843,7 @@ export const AutorouterModal: React.FC<AutorouterModalProps> = ({
         {/* Footer */}
         <div className="px-5 py-3 bg-[#14171D] border-t border-[#2A303C] flex items-center justify-between gap-3">
           <div className="text-[11px] text-[#8B95A5]">
-            Multi-core Web Workers · Nové DRC konflikty jsou přehledně označené · Diagnostický report &amp; Undo (Ctrl+Z)
+            Multi-core Web Workers · Použít lze pouze dokončenou variantu bez nových DRC nálezů · Undo (Ctrl+Z)
           </div>
           <div className="flex items-center gap-2">
             <button
@@ -1873,7 +1883,8 @@ export const AutorouterModal: React.FC<AutorouterModalProps> = ({
                 </button>
                 <button
                   onClick={handleApplySelected}
-                  disabled={isRunning || !selectedVariant}
+                  disabled={isRunning || !isAutorouterVariantApplicable(selectedVariant)}
+                  title={!isAutorouterVariantApplicable(selectedVariant) ? 'Použít lze pouze dokončenou variantu s nulou nových DRC nálezů.' : undefined}
                   className="inline-flex items-center gap-1.5 px-4 py-1.5 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white text-xs font-semibold rounded shadow"
                 >
                   <CheckCircle2 className="w-3.5 h-3.5" />
