@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Nová hlášení se třídí pomocí štítků. Postup pro výběr oprav a regresní testy je v [návodu](docs/AI_ISSUES.md).
+
 - Autorouter V2: konfigurace routování je tvrdě omezena pravidly DRU a fyzickým stackupem; výběr variant nejprve odmítá nové DRC konflikty a UI již neuvádí neověřenou 100% DRC shodu.
 - Jednotná resolution net-class, per-net a differential-pair pravidel nyní respektuje minimální šířku, vrtání, annular ring, clearance a dostupné měděné vrstvy.
 - Doporučení na další routingové vrstvy je omezeno na vrstvy existující v aktuálním DRU stackupu.
