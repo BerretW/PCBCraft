@@ -3,7 +3,7 @@ import test from 'node:test';
 import { createSampleProject } from '../src/data/sampleProject.ts';
 import { collectBoardRestrictZones, computeAirwires, findTraceRestrictZone, findViaRestrictZone, runDrc, computeEagleArcPoints, transformPoint } from '../src/engine/eagleCadOps.ts';
 import { boardOutline, subtractCopper, wireCopper } from '../src/engine/copperPour.ts';
-import { newRoutingViolations, buildAutorouterVariants, compareAutorouterQuality, runSmartAutorouterAsync, runSmartAutorouterSync, simplifyOctilinearPath, solveSingleVariant } from '../src/engine/smartAutorouter.ts';
+import { newRoutingViolations, buildAutorouterVariants, compareAutorouterQuality, isAutorouterVariantApplicable, runSmartAutorouterAsync, runSmartAutorouterSync, simplifyOctilinearPath, solveSingleVariant } from '../src/engine/smartAutorouter.ts';
 import { serializeBoardToXml } from '../src/engine/eagleXml.ts';
 import { getRoutingRegions, isRegionalTraceDirectionAllowed, parseRoutingRegionRules } from '../src/engine/routingRegions.ts';
 
@@ -384,4 +384,15 @@ test('DRC delta matches location and multiplicity, independent of positional IDs
   assert.deepEqual(newRoutingViolations([old], [moved, reordered, extra, { ...old, code: 'DRC-AIRWIRE' }]), [moved, extra]);
   assert.deepEqual(newRoutingViolations([old], [reordered]), []);
   assert.equal(newRoutingViolations([old], [{ ...old, severity: 'warning' }]).length, 1);
+});
+
+test('autorouter only permits applying completed variants verified by final DRC', () => {
+  const valid = { status: 'done', project: fixture(), report: {}, drcCopperViolations: 0 };
+  assert.equal(isAutorouterVariantApplicable(valid), true);
+  assert.equal(isAutorouterVariantApplicable({ ...valid, status: 'running' }), false);
+  assert.equal(isAutorouterVariantApplicable({ ...valid, status: 'stopped' }), false);
+  assert.equal(isAutorouterVariantApplicable({ ...valid, drcCopperViolations: 1 }), false);
+  assert.equal(isAutorouterVariantApplicable({ ...valid, drcCopperViolations: undefined }), false);
+  assert.equal(isAutorouterVariantApplicable({ ...valid, report: undefined }), false);
+  assert.equal(isAutorouterVariantApplicable(null), false);
 });

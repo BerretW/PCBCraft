@@ -43,3 +43,9 @@ Lokální Windows x64, AMD Ryzen 5 9600X, Node 26.7.0, Chromium 161.0.8219.4 (Pl
 Samostatná pravidla pro [pokrytí testy](../docs/TESTING.md) a [datovou kompatibilitu](../docs/DATA_COMPATIBILITY.md) nejsou součástí časových limitů.
 
 **Omezení:** render je izolovaný a časuje zadání kreslení na plátno 960 × 600, nikoli fyzickou prezentaci pixelu GPU. Kontrolujeme neprázdný obraz a skutečné překreslení, ne vizuální shodu. Odezva myši zahrnuje rozvržení práce na dva snímky, není to systémová latence vstupu. Cloudové operace používají reálný klient a odpovědi z izolovaného Playwright transportu; nečasují debounce, polling, síť, server ani PostgreSQL. Paměť není RSS, peak, velikost GPU ani důkaz nepřítomnosti úniků. Běží synchronní omezený reroute, ne celodeskový paralelní autorouter; čas DRC nezahrnuje spuštění workeru.
+
+## Celodeskový benchmark EXRAM (#23)
+
+`npm run bench:exram -- low 0 0.35` měří první variantu; další volitelné argumenty jsou effort, index varianty (od nuly) a krok mřížky v mm. Např. `npm run bench:exram -- medium 2 0.35` měří otočenou V/H variantu. Potřebuje Chromium jako ostatní browserové testy; lze použít `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH`. Používaný vstup je příloha desky z #23; routování se před měřením odstraní, pravidla a geometrie zůstanou. Výstup JSON obsahuje referenční desku, airwires před/po, nové DRC nálezy, délku, prokovy a kontrolu po opětovném importu XML. Nejde o měření EAGLE samotného.
+
+Automatický regresní test `tests/exram-routing.test.mjs` ověřuje první Low variantu v Chromium (spouští jej `npm test`). Výsledky před a po jsou v [exram-results.md](exram-results.md).

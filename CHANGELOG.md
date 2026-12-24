@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Autorouter (#23): korekce lattice mřížky již nepřekračuje zvolený krok, pokud to nevyžaduje paměťový rozpočet. Editor odmítne použít nedokončené varianty nebo varianty s novými DRC nálezy. Regresní test EXRAM ověřuje i export/import; úplné doroutování zůstává otevřené.
+
 - Portainer Stack a katalog šablon, volitelný výpis instalačního kódu a publikace zkontrolovaného image na Docker Hub.
 
 - Čistá instalace přes install.sh a průvodce pro adresu, povinné údaje GitHub OAuth a účet správce. Migrace 003 ukládá Client Secret šifrovaně.

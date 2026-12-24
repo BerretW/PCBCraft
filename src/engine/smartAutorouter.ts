@@ -125,6 +125,11 @@ export function compareAutorouterQuality(a: RouteQuality, b: RouteQuality): numb
   );
 }
 
+// Running/stopped previews have not passed the final DRC and must never be applied.
+export function isAutorouterVariantApplicable(variant: AutorouterVariantResult | null | undefined): boolean {
+  return variant?.status === 'done' && Boolean(variant.project && variant.report) && variant.drcCopperViolations === 0;
+}
+
 export function simplifyOctilinearPath(
   nodes: Array<{ lIdx: number; x: number; y: number }>,
   canShortcut: (start: { lIdx: number; x: number; y: number }, end: { lIdx: number; x: number; y: number }) => boolean,
@@ -871,7 +876,10 @@ export function solveSingleVariant(
   let step = rawStep;
   if (dominantPadPitch >= 1.1 && userGridMm >= 0.15) {
     const pitchDivisors = [1.27 / 8, 1.27 / 6, 1.27 / 5, 1.27 / 4, 1.27 / 3, 1.27 / 2]; // 0.1588, 0.2117, 0.254, 0.3175, 0.4233, 0.635 mm
-    const feasible = pitchDivisors.filter((cand) => cand + 0.015 >= rawStep);
+    // A lattice adjustment may improve packing, but must not silently make the
+    // selected grid coarser. Only the memory budget can require a larger step.
+    const maxStep = Math.max(userGridMm, rawStep);
+    const feasible = pitchDivisors.filter((cand) => cand + 0.015 >= rawStep && cand <= maxStep + 1e-9);
     if (feasible.length > 0) {
       let bestCand = feasible[0];
       let bestQuantPitch = Math.ceil(estMinTracePitch / bestCand) * bestCand;
@@ -886,8 +894,6 @@ export function solveSingleVariant(
         }
       }
       step = bestCand;
-    } else {
-      step = pitchDivisors[pitchDivisors.length - 1];
     }
   }
 
