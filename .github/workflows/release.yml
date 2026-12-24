@@ -8,7 +8,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: stable-release-${{ github.ref }}
+  group: stable-release-pcbcraft
   cancel-in-progress: false
 
 jobs:
@@ -48,7 +48,7 @@ jobs:
     needs: version
     uses: ./.github/workflows/security.yml
     with:
-      keep_image: ${{ vars.PUBLISH_GHCR == 'true' }}
+      keep_image: ${{ github.repository == 'BerretW/PCBCraft' && vars.PUBLISH_GHCR != 'false' }}
 
   approval:
     name: Require release environment approval
@@ -70,9 +70,10 @@ jobs:
   image:
     name: Publish versioned GHCR image
     needs: approval
-    if: vars.PUBLISH_GHCR == 'true'
+    if: github.repository == 'BerretW/PCBCraft' && vars.PUBLISH_GHCR != 'false'
     runs-on: ubuntu-24.04
     permissions:
+      contents: read
       packages: write
     timeout-minutes: 15
     outputs:
@@ -88,8 +89,17 @@ jobs:
         run: |
           image="ghcr.io/${GITHUB_REPOSITORY,,}"
           echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          docker tag pcbcraft:validated "$image:$GITHUB_REF_NAME"
-          docker push "$image:$GITHUB_REF_NAME"
+          trap 'docker logout ghcr.io' EXIT
+          version=${GITHUB_REF_NAME#v}
+          id=$(docker image inspect pcbcraft:validated -f '{{.Id}}')
+          highest=$(gh api --paginate "repos/$GITHUB_REPOSITORY/tags?per_page=100" --jq '.[].name' | grep -Ex 'v[0-9]+\.[0-9]+\.[0-9]+' | sort -V | tail -1)
+          for tag in "$GITHUB_REF_NAME" "$version" latest; do
+            if [[ "$tag" == latest && "$highest" != "$GITHUB_REF_NAME" ]]; then break; fi
+            docker tag "$id" "$image:$tag"
+            docker push "$image:$tag"
+            docker pull "$image:$tag"
+            test "$(docker inspect -f '{{.Id}}' "$image:$tag")" = "$id"
+          done
           digest_ref=$(docker inspect --format '{{index .RepoDigests 0}}' "$image:$GITHUB_REF_NAME")
           [[ "$digest_ref" == "$image@"sha256:* ]]
           echo "digest_ref=$digest_ref" >> "$GITHUB_OUTPUT"

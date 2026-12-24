@@ -8,9 +8,13 @@
 - Omezte **vytváření** tagů `v*` na správce vydání a zakažte jejich přepis i odstranění. Workflow pro tag pochází z označeného commitu: samotný YAML proti neoprávněnému autorovi tagu nestačí.
 - Předem založte prostředí GitHub Actions **`release`**, nastavte povinné nezávislé schvalovatele, zakažte vlastní schválení a obcházení pravidel; povolte pouze odpovídající tagy. Nevkládejte produkční tajemství. Job navíc ověří záznam schválení tohoto prostředí v API pro konkrétní běh; pouhé vytvoření prázdného prostředí publikaci nepovolí.
 - Ověřte, že tarif a nastavení **soukromého** repozitáře povinné schvalovatele podporují ([omezení prostředí](https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments)). Pokud ne, stabilní automatické vydání ponechte zablokované. Alternativou je vlastníkem schválený ruční proces s nezávisle zaznamenaným souhlasem, dokončenými kontrolami stejného commitu a ověřením kontrolních součtů — nikoli odstranění kontrol z workflow.
-- Povolte GitHub Release pouze pro tento účel (`contents: write` publikačního jobu). GHCR je ve výchozím stavu vypnuté. Pouze po schválení vlastníkem nastavte **repozitářovou** proměnnou Actions `PUBLISH_GHCR=true` a povolte zápis jobu do příslušného balíčku; zkontrolujte také požadovanou viditelnost balíčku. Ostatní kontroly GHCR zápis ani přihlašovací údaje nepotřebují.
+- V BerretW/PCBCraft je povolena publikace do GHCR. Proměnná `PUBLISH_GHCR=false` vypíná publikaci stabilního image. Viditelnost balíčku spravuje vlastník zvlášť. Zápis do GHCR má jen publikační job. GitHub Release má vlastní oprávnění k zápisu obsahu.
 
 Tyto administrátorské změny workflow samo neprovádí. Před prvním tagem rovněž uzavřete incident popsaný ve [výchozím auditu](SDLC_AUDIT.md); samotné odstranění souboru ani zelený sken nenahrazují rotaci údajů.
+
+## Vývojové image
+
+Workflow `docker.yml` pro push do main kontroluje úspěch CI, Browser E2E a Security pro stejný SHA v původním repozitáři. Ze Security převezme prověřený image (artefakt je dostupný jeden den), nahraje `sha-<prvních 12 znaků>` a pro aktuální main také `dev`. Po opravě přechodné chyby zopakujte nejprve neúspěšnou kontrolu a poté publikaci. Při expiraci artefaktu zopakujte také Security. Tento postup nespouští stabilní vydání ani změny serveru.
 
 ## Číslo verze a příprava změny
 
@@ -25,7 +29,7 @@ Jediný zdroj verze je `package.json` (`version`, výchozí hodnota `1.0.0`); lo
 1. `release.yml` ověří přesný formát `vX.Y.Z` bez předních nul, shodu s oběma záznamy verze v lockfilu a příslušnost commitu k historii `main`.
 2. Na označeném commitu opět spustí celé `ci.yml`, `e2e.yml` a `security.yml` pomocí `workflow_call`. Žádná z těchto kontrol nemá zápis do repozitáře ani produkční tajemství. CI sestaví `dist/`, `server.js`, ověří Compose a Docker build. CI archivuje konzolové testovací reporty; E2E poskytuje vlastní report a diagnostiku.
 3. Schvalovatel zkontroluje commit, rozdíl od poslední stabilní verze, kompatibilitu a výsledky **tohoto běhu**. Teprve poté schválí prostředí `release`. Bez schválení se nic nepublikuje.
-4. Při autorizovaném GHCR se nahraje **přesně image prověřený Trivy** jako `ghcr.io/<owner>/pcbcraft:vX.Y.Z`. Image se před publikací znovu nesestavuje; pohyblivý tag `latest` se nevytváří.
+4. Schválený stabilní image po kontrole Trivy získá tagy `vX.Y.Z` a `X.Y.Z`. Jen nejvyšší stabilní Git tag aktualizuje také `latest`. Kontroluje se ID image po stažení.
 5. GitHub Release obsahuje generované release notes, `pcbcraft-vX.Y.Z.tar.gz` (frontend, server, migrace a npm manifesty), `SHA256SUMS` a při GHCR také `image-reference.txt` s odkazem podle digestu. Balíček neobsahuje `node_modules`, DB ani tajemství; pro běh mimo image do něj nainstalujte produkční závislosti `npm ci --omit=dev --ignore-scripts`. Vestavěné zdrojové archivy GitHubu nejsou vlastními distribučními artefakty tohoto workflow.
 
 Stáhněte všechny vydané assets do jednoho adresáře a před rozbalením spusťte `sha256sum --check SHA256SUMS`. Odkaz z `image-reference.txt` použijte pro stažení konkrétního obsahu, nikoli jiné sestavy stejné verze. Kontrolní součet detekuje poškození souboru; nenahrazuje kontrolu původu vydání. Po síťovém selhání zopakujte selhané joby původního běhu až po kontrole stavu GitHub Release/GHCR. Publikované vydání neopravujte přepsáním souborů: opravte kód přes PR a vydejte další verzi.

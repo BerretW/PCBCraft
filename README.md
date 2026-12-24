@@ -7,6 +7,8 @@ Browserová CAD/EDA aplikace pro schémata, desky a knihovny ve formátu EAGLE X
 - **Vývoj:** [lokální prostředí](docs/DEVELOPMENT.md), [testy](docs/TESTING.md), [příspěvky](CONTRIBUTING.md).
 - **Údržba:** [architektura](docs/ARCHITECTURE.md), [SDLC](docs/SDLC.md), [vydávání](docs/RELEASE_PROCESS.md), [roadmapa](ROADMAP.md), [hlášení bezpečnostních problémů](SECURITY.md).
 
+Pro provoz bez kompilace na serveru použijte [produkční Compose a update.sh](DEPLOYMENT.md#hotový-image-z-ghcr). Tag `dev` sleduje otestovaný main, `latest` patří schváleným stabilním vydáním.
+
 Rychlá kontrola v čistém checkoutu s Node 22 LTS (aktuální patch) a npm dle `packageManager`:
 
 ```sh
