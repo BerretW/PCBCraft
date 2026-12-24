@@ -158,10 +158,10 @@ jobs:
           path: trivy.json
           retention-days: 14
       - name: Retain exactly the scanned image for authorized publication
-        if: inputs.keep_image
+        if: inputs.keep_image || (github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'BerretW/PCBCraft')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: validated-image
           path: image.tar
           if-no-files-found: error
-          retention-days: 7
+          retention-days: ${{ inputs.keep_image && 7 || 1 }}

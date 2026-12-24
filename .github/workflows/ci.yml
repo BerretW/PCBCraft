@@ -81,3 +81,5 @@ jobs:
           docker compose stop app db
           docker compose up -d --no-build --wait --wait-timeout 180
           docker compose exec -T app node --input-type=module - recover < scripts/ci-postgres-smoke.mjs
+      - name: Test production updater, unhealthy rollback and DB persistence
+        run: bash scripts/test-update.sh

@@ -1,6 +1,43 @@
 # Nasazení na vlastní server
 
-## První instalace
+## Hotový image z GHCR
+
+Na Linuxu amd64 potřebujete Docker s Compose v2 podporujícím `up --wait`, Bash, Python 3, curl a flock. Použijte stejný adresář, název Compose projektu, původní `.env` a stejného uživatele Dockeru jako dosud. Vlastní úpravy původního Compose (sítě, svazky, porty, vlastní název projektu) nejprve porovnejte s produkčním souborem. Na server nekopírujte zdrojový kód. Z ověřeného commitu stačí dva soubory a pro novou instalaci šablona `.env.example`.
+
+```bash
+cd /data/docker/elektron
+# Použijte celý SHA prověřeného commitu z GitHubu.
+rev=SEM_VLOZTE_SHA
+url="https://raw.githubusercontent.com/BerretW/PCBCraft/$rev"
+curl -fsSLo compose.production.yaml "$url/compose.production.yaml" &&
+curl -fsSLo update.sh "$url/update.sh" &&
+chmod +x update.sh
+test -e .env || (umask 077 && curl -fsSLo .env "$url/.env.example")
+```
+
+Zkontrolujte `APP_DOMAIN` a soubory před spuštěním. Cloudflare Tunnel dál směrujte na `http://localhost:3004`. U soukromého balíčku použijte `sudo docker login ghcr.io -u UZIVATEL` a token classic s právem `read:packages`. Veřejný repozitář a viditelnost balíčku jsou samostatná nastavení.
+
+```bash
+sudo ./update.sh dev
+sudo docker compose -f compose.production.yaml ps
+curl -fsS http://127.0.0.1:3004/api/health
+```
+
+Po první instalaci ihned nastavte správce podle bodu 5 níže. Při přechodu z lokálního buildu nevytvářejte nový projekt ani nemažte volumes. Od přechodu používejte u příkazů Compose vždy `-f compose.production.yaml` včetně příkladů pro zálohu níže. Původní `compose.yaml` zůstává pro lokální build.
+
+| Příkaz | Co se spustí |
+| --- | --- |
+| `sudo ./update.sh` | Hodnota `PCBCRAFT_TAG` v .env, výchozí je `latest` |
+| `sudo ./update.sh dev` | Poslední prověřený vývojový build |
+| `sudo ./update.sh 1.1.0` | Příklad konkrétní verze po vydání |
+| `sudo ./update.sh sha-0123456789ab` | Příklad konkrétního buildu z main |
+| `sudo ./update.sh rollback` | Předchozí lokálně uložený image, bez stahování aplikace |
+
+Do prvního stabilního vydání nastavte pro běžné aktualizace v `.env` jeden řádek `PCBCRAFT_TAG=dev`. Pro stabilní kanál jej později změňte na `PCBCRAFT_TAG=latest`. Argument platí pro jedno spuštění. Skript neaktualizuje sám sebe, Compose ani běžící PostgreSQL. Před aktualizací zkontrolujte poznámky k vydání a zálohu. Pokud stažení selže, původní kontejner zůstane beze změny.
+
+Při výměně image se uchová jedna předchozí verze lokálně. Po selhání startu nebo HTTP kontroly se skript pokusí obnovit tuto verzi a vrátí nenulový kód i při úspěšné obnově. Při první instalaci žádný starý image není. Návrat aplikace nevrací databázové migrace ani konfiguraci. Při nekompatibilním schématu použijte obnovu ze zálohy níže. Pro diagnostiku spusťte `sudo docker compose -f compose.production.yaml logs --tail=100 app db`.
+
+## První instalace ze zdrojů
 
 1. Na serveru nainstalujte Docker Engine a Docker Compose v2.
 2. Použijte existující Cloudflare Tunnel s konektorem `cloudflared` běžícím přímo na stejném serveru. Pro veřejný hostname nastavte **Service URL: `http://localhost:3004`** (nikoli `https://localhost:3004`). Zapněte **Always Use HTTPS** pro návštěvníky.
