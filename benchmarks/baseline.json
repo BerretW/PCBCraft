@@ -25,9 +25,9 @@
     "route": {
       "routed": 1,
       "airwires": 0,
-      "wires": 2,
-      "vias": 1,
-      "totalLengthMm": 5.73,
+      "wires": 1,
+      "vias": 0,
+      "totalLengthMm": 5.7,
       "ripupIterations": 0,
       "drcViolations": 0
     }

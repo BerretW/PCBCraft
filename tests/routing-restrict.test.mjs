@@ -3,7 +3,7 @@ import test from 'node:test';
 import { createSampleProject } from '../src/data/sampleProject.ts';
 import { collectBoardRestrictZones, computeAirwires, findTraceRestrictZone, findViaRestrictZone, runDrc, computeEagleArcPoints, transformPoint } from '../src/engine/eagleCadOps.ts';
 import { boardOutline, subtractCopper, wireCopper } from '../src/engine/copperPour.ts';
-import { newRoutingViolations, buildAutorouterVariants, compareAutorouterQuality, isAutorouterVariantApplicable, runSmartAutorouterAsync, runSmartAutorouterSync, simplifyOctilinearPath, solveSingleVariant } from '../src/engine/smartAutorouter.ts';
+import { newRoutingViolations, buildAutorouterVariants, compareAutorouterQuality, isAutorouterVariantApplicable, optimizeFinalViaTransitions, runSmartAutorouterAsync, runSmartAutorouterSync, simplifyOctilinearPath, solveSingleVariant } from '../src/engine/smartAutorouter.ts';
 import { serializeBoardToXml } from '../src/engine/eagleXml.ts';
 import { getRoutingRegions, isRegionalTraceDirectionAllowed, parseRoutingRegionRules } from '../src/engine/routingRegions.ts';
 
@@ -38,6 +38,41 @@ function polygonRoutingFixture() {
   }];
   return { project, library };
 }
+
+test('final via optimization transfers a complete layer hop, but preserves fixed copper and rejects clearance conflicts', () => {
+  const { project, library } = polygonRoutingFixture();
+  const sig = project.board.signals[0];
+  sig.polygons = [];
+  const wire = (id, x1, y1, x2, y2, layer) => ({ id, x1, y1, x2, y2, layer, width: 0.254 });
+  sig.wires = [
+    wire('lead-a', 8, 15, 12, 15, 1),
+    wire('hop', 12, 15, 28, 15, 16),
+    wire('lead-b', 28, 15, 32, 15, 1),
+  ];
+  sig.vias = [12, 28].map((x, i) => ({ id: `via-${i}`, x, y: 15, drill: 0.35, diameter: 0.8, shape: 'round', extent: '1-16' }));
+  const config = {
+    effort: 'medium', routingGridMm: 0.254, topDirection: '*', bottomDirection: '*',
+    activeCopperLayers: [1, 16], optimizeTraces: true, traceWidthMm: 0.254,
+    clearanceMm: .2, viaDrillMm: .35, viaDiameterMm: .8, viaShape: 'round', viaCost: 14,
+  };
+  const libs = [library];
+  const before = runDrc(project, libs);
+  assert.equal(computeAirwires(project.board, libs, [], project).length, 0);
+  const old = structuredClone(project);
+  const optimized = optimizeFinalViaTransitions(project, libs, config, new Set(), new Set());
+  assert.equal(optimized.board.signals[0].vias.length, 0);
+  assert.equal(computeAirwires(optimized.board, libs, [], optimized).length, 0);
+  assert.equal(newRoutingViolations(before, runDrc(optimized, libs)).length, 0);
+  assert.deepEqual(project, old);
+  assert.equal(optimizeFinalViaTransitions(project, libs, config, new Set(['lead-a']), new Set()), project);
+  assert.equal(optimizeFinalViaTransitions(project, libs, config, new Set(), new Set(['via-0'])), project);
+  assert.equal(optimizeFinalViaTransitions(project, libs, { ...config, optimizeTraces: false }, new Set(), new Set()), project);
+  // A foreign copper barrier makes all top-layer shortcuts illegal. The
+  // original route is complete on Bottom, and must be retained unchanged.
+  project.board.signals.push({ name: 'BLOCK', contactrefs: [], polygons: [], vias: [],
+    wires: [wire('barrier', 20, 2, 20, 28, 1)] });
+  assert.equal(optimizeFinalViaTransitions(project, libs, config, new Set(), new Set()), project);
+});
 
 test('autorouter routes without the pour and restores it for final connectivity verification', () => {
   const { project, library } = polygonRoutingFixture();
