@@ -11,7 +11,10 @@ const button = (page: Page, name: string) => page.getByRole('button', { name, ex
 
 test.beforeEach(async ({ request, page, baseURL }) => {
   const setup = await request.post('/api/auth/setup', {
-    headers: { 'X-Requested-With': 'XMLHttpRequest' }, data: account,
+    headers: { 'X-Requested-With': 'XMLHttpRequest' }, data: {
+      ...account, publicUrl: baseURL, confirmOrigin: true,
+      githubClientId: 'fixture-client', githubClientSecret: 'example-oauth-fixture',
+    },
   });
   expect(setup.status()).toBe(201);
   await page.context().route('**/*', route =>

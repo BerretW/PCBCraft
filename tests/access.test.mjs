@@ -52,6 +52,10 @@ test('first-admin setup, mandatory login and distinct view/edit links', async (t
     };
   };
   const account = (name) => ({ email: `${name}@example.test`, displayName: name, password: 'a-long-test-password-123' });
+  const install = {
+    publicUrl: 'https://cad.example.test:8443', confirmOrigin: true,
+    githubClientId: 'fixture-client', githubClientSecret: randomBytes(20).toString('hex'),
+  };
   const project = {
     name: 'Private project', description: '', hasSchematic: false, gridUnit: 'mm',
     partCount: 0, netCount: 0, revision: 1, schematicXml: null,
@@ -61,8 +65,15 @@ test('first-admin setup, mandatory login and distinct view/edit links', async (t
   await t.test('fresh install requires setup; only one concurrent admin setup succeeds', async () => {
     assert.equal((await request('/api/auth/setup')).data.setupRequired, true);
     assert.equal((await request('/api/auth/register', { method: 'POST', body: account('too-early') })).status, 409);
+    for (const invalid of [{ confirmOrigin: false }, { publicUrl: 'http://example.test' },
+      { publicUrl: 'https://example.test/path' }, { githubClientId: '' }, { githubClientSecret: '' }]) {
+      const bad = await request('/api/auth/setup', { method: 'POST', body: { ...account('invalid'), ...install, ...invalid } });
+      assert.equal(bad.status, 422);
+    }
+    assert.equal((await request('/api/auth/setup', { method: 'POST', headers: { Origin: base },
+      body: { ...account('mismatch'), ...install } })).status, 422);
     const attempts = await Promise.all(['admin-one', 'admin-two'].map((name) =>
-      request('/api/auth/setup', { method: 'POST', body: account(name) })));
+      request('/api/auth/setup', { method: 'POST', body: { ...account(name), ...install } })));
     assert.deepEqual(attempts.map((result) => result.status).sort(), [201, 409]);
     assert.equal(attempts.find((result) => result.status === 201).data.user.isAdmin, true);
     assert.equal((await request('/api/auth/setup')).data.setupRequired, false);
@@ -227,11 +238,11 @@ test('first-admin setup, mandatory login and distinct view/edit links', async (t
     await MemoryPool.instance.query('UPDATE users SET is_admin = false');
     assert.equal((await request('/api/auth/setup')).data.setupRequired, true);
     const wrongPassword = await request('/api/auth/setup', {
-      method: 'POST', body: { ...account('owner'), password: 'a-different-password-456' },
+      method: 'POST', body: { ...account('owner'), ...install, password: 'a-different-password-456' },
     });
     assert.equal(wrongPassword.status, 401);
     assert.equal((await request('/api/auth/setup')).data.setupRequired, true);
-    const promoted = await request('/api/auth/setup', { method: 'POST', body: account('owner') });
+    const promoted = await request('/api/auth/setup', { method: 'POST', body: { ...account('owner'), ...install } });
     assert.equal(promoted.status, 201);
     assert.equal(promoted.data.user.uid, owner.data.user.uid);
     assert.equal(promoted.data.user.isAdmin, true);
@@ -244,10 +255,19 @@ test('first-admin setup, mandatory login and distinct view/edit links', async (t
     if (!server.listening) await once(server, 'listening');
     assert.equal((await request('/api/auth/setup')).data.setupRequired, false);
     const versions = await MemoryPool.instance.query('SELECT count(*)::int AS n FROM schema_migrations');
-    assert.equal(versions.rows[0].n, 2);
+    assert.equal(versions.rows[0].n, 3);
     const loggedIn = await request('/api/auth/login', { method: 'POST', body: account('owner') });
     assert.equal(loggedIn.status, 200);
     assert.equal(loggedIn.data.user.isAdmin, true);
+    const github = await request('/api/auth/github/url', { session: loggedIn });
+    assert.equal(github.data.callbackUrl, install.publicUrl + '/auth/github/callback');
+    const auth = new URL(github.data.url);
+    assert.equal(auth.searchParams.get('client_id'), install.githubClientId);
+    assert.equal(auth.searchParams.get('redirect_uri'), github.data.callbackUrl);
+    const config = await MemoryPool.instance.query('SELECT * FROM instance_settings');
+    assert.equal(config.rows.length, 1);
+    assert.ok(config.rows[0].github_secret_encrypted);
+    assert.ok(!JSON.stringify([github.data, config.rows, (await request('/api/auth/setup')).data]).includes(install.githubClientSecret));
     assert.equal((await request('/api/projects/p1', { session: loggedIn })).data.boardXml, project.boardXml);
   });
 });

@@ -2,7 +2,7 @@ import crypto from 'crypto';
 import express from 'express';
 import cookieParser from 'cookie-parser';
 import path from 'path';
-import { readdir, readFile } from 'fs/promises';
+import { readdir, readFile, writeFile, rm } from 'fs/promises';
 import { readFileSync } from 'fs';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
@@ -15,7 +15,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT || 3004);
-const APP_DOMAIN = (process.env.APP_DOMAIN || 'elektron.tirorin.cz').trim().toLowerCase();
+
 const MAX_XML_CHARS = 24 * 1024 * 1024;
 const AUTH_COOKIE = 'pcbcraft_session';
 const GIT_SESSION_COOKIE = 'eagle_git_session';
@@ -164,12 +164,20 @@ function escapeHtml(raw: string): string {
     .replace(/'/g, '&#39;');
 }
 
-function getAppUrl(): string {
-  const envUrl = process.env.APP_URL?.trim();
-  if (envUrl && envUrl !== 'MY_APP_URL') {
-    return envUrl.replace(/\/+$/, '');
-  }
-  return `http://localhost:${PORT}`;
+function installationInput(body: Record<string, unknown>, origin?: string) {
+  const field = (name: string) => typeof body[name] === 'string' ? body[name].trim() : '';
+  const publicUrl = field('publicUrl');
+  const clientId = field('githubClientId');
+  const clientSecret = field('githubClientSecret');
+  if (body.confirmOrigin !== true || publicUrl.length > 512 || (origin && origin !== publicUrl)) return null;
+  try {
+    const url = new URL(publicUrl);
+    const local = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+    if (url.origin !== publicUrl || !(url.protocol === 'https:' || (local && url.protocol === 'http:'))) return null;
+  } catch { return null; }
+  if (!/^[a-zA-Z0-9._-]{8,128}$/.test(clientId) || !/^[!-~]{16,256}$/.test(clientSecret) ||
+      clientId === 'MY_GITHUB_CLIENT_ID' || clientSecret === 'MY_GITHUB_CLIENT_SECRET') return null;
+  return { publicUrl, clientId, clientSecret };
 }
 
 function normalizeProvider(raw: unknown): GitProvider {
@@ -542,14 +550,33 @@ async function fetchProviderUser(
 
 export async function startServer(host = '0.0.0.0') {
   if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535) throw new Error('PORT must be a valid TCP port.');
-  const parsedDomain = new URL(`https://${APP_DOMAIN}`);
-  if (parsedDomain.hostname !== APP_DOMAIN || parsedDomain.port || parsedDomain.pathname !== '/') {
-    throw new Error('APP_DOMAIN must contain only a hostname, without a scheme, port or path.');
-  }
   if (process.env.NODE_ENV === 'production' && !readConfiguredSecret('DB_PASSWORD')) {
     throw new Error('DB_PASSWORD_FILE must point to a database password secret in production.');
   }
   await runMigrations();
+  const saved = (await pool.query('SELECT public_url, github_client_id, github_secret_encrypted FROM instance_settings')).rows[0];
+  // Existing sites without an installer row keep their original OAuth configuration.
+  const legacyDomain = process.env.APP_DOMAIN?.trim();
+  let installation = saved ? {
+    publicUrl: String(saved.public_url),
+    clientId: String(saved.github_client_id),
+    clientSecret: decryptSecret(saved.github_secret_encrypted),
+  } : {
+    publicUrl: process.env.APP_URL?.trim().replace(/\/+$/, '') ||
+      (legacyDomain ? `https://${legacyDomain}` : `http://localhost:${PORT}`),
+    clientId: process.env.GITHUB_CLIENT_ID || '',
+    clientSecret: process.env.GITHUB_CLIENT_SECRET || '',
+  };
+  const codeFile = process.env.PCBCRAFT_CONTAINER === '1' ? '/tmp/pcbcraft-setup-code' : null;
+  let setupCode = '';
+  if (codeFile) {
+    await rm(codeFile, { force: true });
+    const status = await pool.query('SELECT EXISTS(SELECT 1 FROM users WHERE is_admin) AS initialized');
+    if (!status.rows[0].initialized) {
+      setupCode = crypto.randomBytes(16).toString('hex');
+      await writeFile(codeFile, setupCode + '\n', { flag: 'wx', mode: 0o600 });
+    }
+  }
 
   const app = express();
   app.set('trust proxy', 1);
@@ -609,7 +636,7 @@ export async function startServer(host = '0.0.0.0') {
   app.get('/api/auth/setup', async (_req, res) => {
     try {
       const result = await pool.query('SELECT EXISTS(SELECT 1 FROM users WHERE is_admin) AS initialized');
-      return res.json({ setupRequired: !result.rows[0].initialized });
+      return res.json({ setupRequired: !result.rows[0].initialized, codeRequired: !result.rows[0].initialized && Boolean(codeFile) });
     } catch (error) {
       console.error('Failed to check installation status:', error);
       return res.status(503).json({ error: 'Stav instalace se nepodařilo načíst.' });
@@ -618,6 +645,7 @@ export async function startServer(host = '0.0.0.0') {
 
   app.post(['/api/auth/register', '/api/auth/setup'], verifyCsrfHeader, enforceAuthRateLimit, async (req, res) => {
     const setup = req.path === '/api/auth/setup';
+    const settings = setup ? installationInput(req.body ?? {}, req.headers.origin) : null;
     const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
     const displayName = typeof req.body?.displayName === 'string' ? req.body.displayName.trim() : '';
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
@@ -637,6 +665,14 @@ export async function startServer(host = '0.0.0.0') {
           return res.status(409).json({
             error: setup ? 'Správce již byl nastaven. Přihlaste se.' : 'Nejprve dokončete úvodní nastavení správce.',
           });
+        }
+        if (setup && codeFile && (!setupCode || req.body?.setupCode !== setupCode)) {
+          await client.query('ROLLBACK');
+          return res.status(403).json({ error: 'Neplatný instalační kód. Přečtěte aktuální kód na serveru.' });
+        }
+        if (setup && !settings) {
+          await client.query('ROLLBACK');
+          return res.status(422).json({ error: 'Potvrďte adresu webu a vyplňte platné GitHub Client ID a Client Secret.' });
         }
         const existing = setup
           ? await client.query('SELECT id, email, display_name, password_hash, is_admin FROM users WHERE email = $1', [email])
@@ -668,12 +704,26 @@ export async function startServer(host = '0.0.0.0') {
             authMode: 'pat', autoSync: false,
           })]
         );
+        if (settings) {
+          await client.query(
+            `INSERT INTO instance_settings (public_url, github_client_id, github_secret_encrypted)
+             VALUES ($1, $2, $3) ON CONFLICT (singleton) DO UPDATE SET
+             public_url = EXCLUDED.public_url, github_client_id = EXCLUDED.github_client_id,
+             github_secret_encrypted = EXCLUDED.github_secret_encrypted`,
+            [settings.publicUrl, settings.clientId, encryptSecret(settings.clientSecret)]
+          );
+        }
         await client.query('COMMIT');
       } catch (error) {
         await client.query('ROLLBACK');
         throw error;
       } finally {
         client.release();
+      }
+      if (settings) {
+        installation = settings;
+        setupCode = '';
+        if (codeFile) await rm(codeFile, { force: true }).catch(() => console.warn('Cannot remove expired setup code.'));
       }
       const session = await createSession(user.id);
       setAuthCookie(res, session.token);
@@ -828,12 +878,11 @@ export async function startServer(host = '0.0.0.0') {
   app.use(['/api/git', '/api/auth/github', '/auth/github'], requireAuth);
 
   app.get(['/api/git/status', '/api/auth/github/status'], async (req, res) => {
-    const clientId = process.env.GITHUB_CLIENT_ID;
-    const clientSecret = process.env.GITHUB_CLIENT_SECRET;
+    const { clientId, clientSecret } = installation;
     const oauthConfigured = Boolean(
       clientId && clientId !== 'MY_GITHUB_CLIENT_ID' && clientSecret && clientSecret !== 'MY_GITHUB_CLIENT_SECRET'
     );
-    const callbackUrl = `${getAppUrl()}/auth/github/callback`;
+    const callbackUrl = `${installation.publicUrl}/auth/github/callback`;
     const session = getSessionFromRequest(req);
 
     if (!session) {
@@ -951,16 +1000,15 @@ export async function startServer(host = '0.0.0.0') {
   });
 
   app.get('/api/auth/github/url', (_req, res) => {
-    const clientId = process.env.GITHUB_CLIENT_ID;
-    const clientSecret = process.env.GITHUB_CLIENT_SECRET;
+    const { clientId, clientSecret } = installation;
     if (!clientId || clientId === 'MY_GITHUB_CLIENT_ID' || !clientSecret || clientSecret === 'MY_GITHUB_CLIENT_SECRET') {
       return res.status(400).json({
         error: 'Sdílené GitHub OAuth není na serveru zapnuto. Připojte se níže pomocí vlastního osobního tokenu (GitHub, GitLab nebo Gitea).',
-        callbackUrl: `${getAppUrl()}/auth/github/callback`,
+        callbackUrl: `${installation.publicUrl}/auth/github/callback`,
       });
     }
 
-    const redirectUri = `${getAppUrl()}/auth/github/callback`;
+    const redirectUri = `${installation.publicUrl}/auth/github/callback`;
     const params = new URLSearchParams({
       client_id: clientId,
       redirect_uri: redirectUri,
@@ -975,8 +1023,7 @@ export async function startServer(host = '0.0.0.0') {
 
   const handleGitHubCallback = async (req: express.Request, res: express.Response) => {
     const code = typeof req.query.code === 'string' ? req.query.code : '';
-    const clientId = process.env.GITHUB_CLIENT_ID;
-    const clientSecret = process.env.GITHUB_CLIENT_SECRET;
+    const { clientId, clientSecret } = installation;
 
     if (!code || !clientId || !clientSecret) {
       return res.status(400).send(`
@@ -998,7 +1045,7 @@ export async function startServer(host = '0.0.0.0') {
           client_id: clientId,
           client_secret: clientSecret,
           code,
-          redirect_uri: `${getAppUrl()}/auth/github/callback`,
+          redirect_uri: `${installation.publicUrl}/auth/github/callback`,
         }),
       });
 

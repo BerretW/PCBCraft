@@ -18,6 +18,7 @@ RUN apk upgrade --no-cache \
 
 ENV NODE_ENV=production
 ENV PORT=3004
+ENV PCBCRAFT_CONTAINER=1
 WORKDIR /app
 COPY --from=build --chown=node:node /app/package.json /app/package.json
 COPY --from=build --chown=node:node /app/node_modules /app/node_modules

@@ -66,13 +66,12 @@ jobs:
     timeout-minutes: 20
     env:
       COMPOSE_PROJECT_NAME: pcbcraft-ci
-      APP_DOMAIN: pcbcraft-ci.invalid
       DB_NAME: pcbcraft_ci
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: docker compose config --quiet
+      - run: bash -n install.sh && docker compose config --quiet
       - run: docker compose build --pull app
       - name: Smoke test with a fresh PostgreSQL 17 service
         run: |

@@ -9,7 +9,6 @@ import { MemoryPool } from '../tests/support/memory-pool.mjs';
 if (!process.send || process.env.NODE_ENV !== 'test') throw new Error('Run via the E2E fixture');
 process.once('disconnect', () => process.exit(0));
 process.env.APP_SESSION_SECRET = randomBytes(32).toString('hex');
-process.env.APP_DOMAIN = 'localhost';
 // If the in-memory adapter is ever bypassed, pg must fail parsing before opening a socket.
 process.env.DATABASE_URL = 'postgresql://[not-a-host]';
 const reservation = createServer().listen(0, '127.0.0.1');

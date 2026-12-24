@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { acceptEditLink, getCurrentUser, getSetupStatus, type AuthUser } from '../services/backend';
+import { SetupWizard } from './SetupWizard';
 import { AuthDialog } from './AuthDialog';
 import { SharedProjectViewer } from './SharedProjectViewer';
 
@@ -7,6 +8,7 @@ export function AccessGate({ children }: { children: (user: AuthUser) => React.R
   const [shareRoute, setShareRoute] = useState(() => /^\/share\/(view|edit)\/([\w-]{43})\/?$/.exec(window.location.pathname));
   const [user, setUser] = useState<AuthUser | null>(null);
   const [setupRequired, setSetupRequired] = useState(false);
+  const [codeRequired, setCodeRequired] = useState(false);
   const [ready, setReady] = useState(false);
   const [error, setError] = useState('');
   const publicView = shareRoute?.[1] === 'view';
@@ -32,6 +34,7 @@ export function AccessGate({ children }: { children: (user: AuthUser) => React.R
     void Promise.all([getSetupStatus(), getCurrentUser()]).then(async ([status, currentUser]) => {
       if (!active) return;
       setSetupRequired(status.setupRequired);
+      setCodeRequired(status.codeRequired);
       if (!status.setupRequired && currentUser) await completeLogin(currentUser);
       if (active) setReady(true);
     }).catch((reason) => {
@@ -63,10 +66,11 @@ export function AccessGate({ children }: { children: (user: AuthUser) => React.R
     );
   }
   if (!ready) return <main className="grid h-screen place-items-center bg-[#181B20] text-white">Načítám přihlášení…</main>;
+  if (setupRequired) return <SetupWizard codeRequired={codeRequired} onAuthenticated={completeLogin} />;
   if (user) return <>{children(user)}</>;
   return (
     <main className="h-screen bg-[#181B20]">
-      <AuthDialog key={String(setupRequired)} open setupRequired={setupRequired} onAuthenticated={completeLogin} />
+      <AuthDialog open onAuthenticated={completeLogin} />
     </main>
   );
 }

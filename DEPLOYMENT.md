@@ -1,67 +1,115 @@
-# Nasazení na vlastní server
+# Instalace PCBCraftu
 
-## Hotový image z GHCR
+Pro novou instalaci stačí Docker a webový prohlížeč. Doménu, údaje GitHub OAuth i účet správce nastavíte v průvodci. Žádný soubor `.env` nemusíte vytvářet. Aplikace sama připraví databázi, databázové heslo a šifrovací klíč.
 
-Na Linuxu amd64 potřebujete Docker s Compose v2 podporujícím `up --wait`, Bash, Python 3, curl a flock. Použijte stejný adresář, název Compose projektu, původní `.env` a stejného uživatele Dockeru jako dosud. Vlastní úpravy původního Compose (sítě, svazky, porty, vlastní název projektu) nejprve porovnejte s produkčním souborem. Na server nekopírujte zdrojový kód. Z ověřeného commitu stačí dva soubory a pro novou instalaci šablona `.env.example`.
+## 1. Vyberte adresu
+
+| Kde aplikaci otevřete | Adresa v prohlížeči | Jak se připojit |
+| --- | --- | --- |
+| Na stejném počítači | `http://localhost:3004` | Přímo přes místní port |
+| V privátní síti nebo VPN | Např. `https://cad.intra.example.com` | Interní DNS a HTTPS proxy s certifikátem důvěryhodným na klientovi |
+| Na vlastní doméně | Např. `https://cad.example.com` | Caddy, Nginx nebo jiná HTTPS proxy |
+| Přes spravovaný tunel | HTTPS adresa přidělená tunelu | Např. Cloudflare Tunnel s konektorem na hostiteli |
+
+Adresu vybírejte podle toho, jak budete aplikaci používat. Pokud ji chcete používat pod doménou, dokončete průvodce přímo na této doméně. Podporovaný je kořen webu, včetně případného nestandardního portu. Cesta jako `/pcbcraft` podporovaná není. Pro každou samostatnou instalaci doporučujeme vlastní GitHub OAuth App.
+
+## 2. Čistá instalace z GHCR
+
+Na Linuxu amd64 připravte Docker Engine s Compose v2 podporujícím `up --wait`, Bash, curl, Python 3 a flock. Potřebujete volný místní port 3004, účet na GitHubu pro založení OAuth aplikace a práva k Dockeru. Veřejný image stáhnete bez přihlášení.
+
+Pro novou instalaci zvolte prázdný adresář s jedinečným názvem. Compose odvozuje jméno projektu od adresáře. Pokud už máte starou instalaci, nejprve ji v jejím původním adresáři zastavte příkazem `sudo docker compose stop` (u produkčního souboru `sudo docker compose -f compose.production.yaml stop`). Zachovejte původní adresář a svazky. Nepoužívejte stejné `COMPOSE_PROJECT_NAME`. Při návratu stačí zastavit novou instalaci a původní spustit příkazem `start` se stejnou volbou souboru.
 
 ```bash
-cd /data/docker/elektron
-# Použijte celý SHA prověřeného commitu z GitHubu.
-rev=SEM_VLOZTE_SHA
-url="https://raw.githubusercontent.com/BerretW/PCBCraft/$rev"
+mkdir -p "$HOME/pcbcraft-clean"
+cd "$HOME/pcbcraft-clean"
+url=https://raw.githubusercontent.com/BerretW/PCBCraft/main
 curl -fsSLo compose.production.yaml "$url/compose.production.yaml" &&
+curl -fsSLo install.sh "$url/install.sh" &&
 curl -fsSLo update.sh "$url/update.sh" &&
-chmod +x update.sh
-test -e .env || (umask 077 && curl -fsSLo .env "$url/.env.example")
+chmod +x install.sh update.sh
 ```
 
-Zkontrolujte `APP_DOMAIN` a soubory před spuštěním. Cloudflare Tunnel dál směrujte na `http://localhost:3004`. U soukromého balíčku použijte `sudo docker login ghcr.io -u UZIVATEL` a token classic s právem `read:packages`. Veřejný repozitář a viditelnost balíčku jsou samostatná nastavení.
+Před spuštěním soubory zkontrolujte. Pro reprodukovatelnou instalaci nahraďte v URL `main` celým prověřeným SHA a jako argument použijte `sha-` s prvními 12 znaky téhož SHA. Nejprve ověřte, že publikace pro daný commit prošla.
 
 ```bash
-sudo ./update.sh dev
-sudo docker compose -f compose.production.yaml ps
+sudo ./install.sh dev
+```
+
+Výchozí kanál instalačního skriptu je `dev`, poslední prověřený build z main. Po stabilním vydání lze zvolit `sudo ./install.sh latest` nebo zveřejněné číslo verze. Skript odmítne existující kontejnery projektu nebo databázový svazek. Při chybě neodstraňujte data a nejprve zkontrolujte stav a logy.
+
+Po úspěšném startu se v terminálu zobrazí **soukromý instalační kód**. Ponechte si ho pro první krok v prohlížeči. Pokud terminál zavřete nebo se před dokončením restartuje kontejner, aktuální kód přečtete takto:
+
+```bash
+sudo docker compose -f compose.production.yaml exec -T app cat /tmp/pcbcraft-setup-code
+```
+
+Kód se po restartu mění a po dokončení instalace přestane platit. Neukládejte ho do issue ani do screenshotů.
+
+## 3. Zpřístupnění aplikace
+
+Pro místní použití přejděte přímo na [localhost](http://localhost:3004). Na vzdáleném počítači znamená localhost tento počítač, nikoli váš VPS. Pro vzdálené použití nastavte HTTPS. Všechny následující příklady používají stejný interní cíl `http://127.0.0.1:3004`. PostgreSQL není potřeba vystavit. Produkční cookies zůstávají Secure.
+
+### Caddy na hostiteli
+
+Nasměrujte DNS na server a zajistěte dostupnost portů pro HTTPS a ověření certifikátu. Nahraďte ukázkovou doménu vlastní adresou. Do Caddyfile přidejte:
+
+```caddyfile
+cad.example.com {
+    reverse_proxy 127.0.0.1:3004
+}
+```
+
+Po kontrole konfigurace ji znovu načtěte. Průvodce otevřete na `https://cad.example.com`.
+
+### Nginx na hostiteli
+
+Do existujícího HTTPS serveru se správným certifikátem a `server_name` vložte:
+
+```nginx
+location / {
+    client_max_body_size 40m;
+    proxy_pass http://127.0.0.1:3004;
+    proxy_set_header Host $http_host;
+    proxy_set_header X-Forwarded-Host $http_host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Forwarded-For $remote_addr;
+}
+```
+
+Zkontrolujte `sudo nginx -t` a načtěte změnu. U jiné proxy zachovejte veřejný hostname včetně případného portu a přepisujte příchozí hlavičky předávané proxy. Neotevírejte nešifrovaný port 3004 do internetu.
+
+### Kontejnerová proxy či tunel
+
+Pokud proxy běží v kontejneru, připojte ji do Compose sítě `frontend` aplikace a použijte cíl `http://app:3004`. Adresa 127.0.0.1 uvnitř proxy míří do jejího vlastního kontejneru. V případě Cloudflare Tunnel na hostiteli stačí směrovat veřejný hostname na `http://127.0.0.1:3004`. Cloudflare není podmínkou instalace.
+
+## 4. Průvodce prvním spuštěním
+
+1. **Adresa.** Otevřete cílový web. Průvodce převezme protokol, doménu a port z prohlížeče. Zadejte instalační kód ze serveru a potvrďte adresu. Je-li chybná, otevřete správnou adresu a začněte tam.
+2. **GitHub.** Otevřete [registraci GitHub OAuth App](https://github.com/settings/applications/new). Do Application name zadejte například PCBCraft. Do Homepage URL a Authorization callback URL zkopírujte hodnoty z průvodce. Například pro `https://cad.example.com` je návratová adresa `https://cad.example.com/auth/github/callback`. Vyberte **Register application**, zkopírujte **Client ID**, zvolte **Generate a new client secret** a vložte obě hodnoty do průvodce. Jde o údaje OAuth App, nikoli GitHub App, heslo k účtu nebo osobní token. Průvodce kontroluje vyplnění a formát. Platnost vůči GitHubu ověříte při prvním připojení.
+3. **Správce.** Zadejte jméno, e-mail a heslo dlouhé alespoň 12 znaků. Klikněte na **Dokončit instalaci**. Při převodu účtu ve starší databázi bez správce použijte původní heslo. Po dokončení se otevře Control Panel. Pro další přihlášení používejte místní účet. OAuth slouží k připojení GitHubu.
+
+Adresa, Client ID a šifrované tajemství se zapíší společně se správcem do PostgreSQL. Předchozí instalace se správcem průvodce znovu nezobrazují a při absenci uloženého nastavení využijí dosavadní konfiguraci. Zálohujte také svazek `app_secrets`. Bez jeho klíče nelze dešifrovat Client Secret ani uložené Git tokeny.
+
+## 5. Kontrola a řešení potíží
+
+```bash
+sudo docker compose -f compose.production.yaml ps -a
+sudo docker compose -f compose.production.yaml logs --tail=80 app db
 curl -fsS http://127.0.0.1:3004/api/health
 ```
 
-Po první instalaci ihned nastavte správce podle bodu 5 níže. Při přechodu z lokálního buildu nevytvářejte nový projekt ani nemažte volumes. Od přechodu používejte u příkazů Compose vždy `-f compose.production.yaml` včetně příkladů pro zálohu níže. Původní `compose.yaml` zůstává pro lokální build.
+- **502 z proxy.** Zkontrolujte nejprve místní health endpoint a poté cíl proxy. Stav Exited (0) služby initialize-secrets je očekávaný.
+- **Otevře se přihlášení.** V připojené databázi již existuje správce. Ověřte název projektu a použité svazky.
+- **GitHub odmítá callback.** Porovnejte protokol, veřejnou doménu, port a cestu s údaji OAuth App. Prohlížeč musí používat stejnou adresu jako při instalaci.
+- **Chybí manifest.** Ověřte dostupnost tagu v [GHCR](https://github.com/BerretW/PCBCraft/pkgs/container/pcbcraft). Před prvním stabilním vydáním použijte `dev`.
 
-| Příkaz | Co se spustí |
-| --- | --- |
-| `sudo ./update.sh` | Hodnota `PCBCRAFT_TAG` v .env, výchozí je `latest` |
-| `sudo ./update.sh dev` | Poslední prověřený vývojový build |
-| `sudo ./update.sh 1.1.0` | Příklad konkrétní verze po vydání |
-| `sudo ./update.sh sha-0123456789ab` | Příklad konkrétního buildu z main |
-| `sudo ./update.sh rollback` | Předchozí lokálně uložený image, bez stahování aplikace |
+## Alternativa ze zdrojů
 
-Do prvního stabilního vydání nastavte pro běžné aktualizace v `.env` jeden řádek `PCBCRAFT_TAG=dev`. Pro stabilní kanál jej později změňte na `PCBCRAFT_TAG=latest`. Argument platí pro jedno spuštění. Skript neaktualizuje sám sebe, Compose ani běžící PostgreSQL. Před aktualizací zkontrolujte poznámky k vydání a zálohu. Pokud stažení selže, původní kontejner zůstane beze změny.
-
-Při výměně image se uchová jedna předchozí verze lokálně. Po selhání startu nebo HTTP kontroly se skript pokusí obnovit tuto verzi a vrátí nenulový kód i při úspěšné obnově. Při první instalaci žádný starý image není. Návrat aplikace nevrací databázové migrace ani konfiguraci. Při nekompatibilním schématu použijte obnovu ze zálohy níže. Pro diagnostiku spusťte `sudo docker compose -f compose.production.yaml logs --tail=100 app db`.
-
-## První instalace ze zdrojů
-
-1. Na serveru nainstalujte Docker Engine a Docker Compose v2.
-2. Použijte existující Cloudflare Tunnel s konektorem `cloudflared` běžícím přímo na stejném serveru. Pro veřejný hostname nastavte **Service URL: `http://localhost:3004`** (nikoli `https://localhost:3004`). Zapněte **Always Use HTTPS** pro návštěvníky.
-3. Nahrajte celý repozitář do adresáře na serveru a v něm spusťte:
-
-   ```sh
-   cp .env.example .env
-   # Upravte APP_DOMAIN v .env, pokud používáte jinou doménu.
-   docker compose up -d --build
-   ```
-
-   `docker compose -d --build` není platný příkaz; pro sestavení a spuštění použijte `docker compose up -d --build`.
-4. Sledujte start pomocí `docker compose logs -f app db`. Při prvním startu se vygenerují trvalá tajemství, spustí se PostgreSQL a server provede databázové migrace.
-5. Otevřete `https://<APP_DOMAIN>` a dokončete jednorázové **Nastavení správce**. Teprve poté je dostupná registrace dalších uživatelů. Po přihlášení se vždy otevře Control Panel.
-
-Při aktualizaci starší instalace bez správce se rovněž zobrazí úvodní nastavení. Můžete vytvořit nový účet správce, nebo zadat e-mail a současné heslo existujícího účtu a nastavit jej jako správce. Současné projekty a knihovny zůstanou zachované. Nastavení může dokončit pouze první úspěšný požadavek; není automaticky znovu dostupné po restartu. Dokončete je hned po nasazení, dokud máte přístup k nově vystavené instalaci pod kontrolou.
-
-Aplikace obsluhuje pouze HTTP na portu **3004**, publikovaném na **127.0.0.1:3004** serveru. HTTPS pro návštěvníky a šifrovaný tunel zajišťuje Cloudflare; lokální certifikát není potřeba. Porty 80/443 se nepublikují a není nutné je otevírat ve firewallu.
-
-`APP_DOMAIN` musí odpovídat skutečnému veřejnému hostname v tunelu (například `elektron.tirorin.site`, pokud používáte tuto doménu místo výchozí `elektron.tirorin.cz`). Veřejná adresa zůstává HTTPS a produkční session cookies zůstávají `Secure`.
-
-Pokud `cloudflared` běží v kontejneru, `localhost` označuje tento kontejner, nikoli hostitele. Připojte jej do stejné Docker sítě jako aplikaci a nastavte Service URL na `http://app:3004`; loopback publikace je určena pro konektor běžící na hostiteli.
+V checkoutu spusťte `sudo docker compose up -d --build --wait` a přečtěte kód příkazem `sudo docker compose exec -T app cat /tmp/pcbcraft-setup-code`. Ostatní kroky jsou stejné. Pro provoz bez Dockeru potřebujete samostatnou databázi a trvalý klíč před startem serveru, viz [vývojové prostředí](docs/DEVELOPMENT.md). Bez kontejneru není automaticky aktivní instalační kód. První spuštění proto omezte na správce.
 
 ## Aktualizace
+
+Pro instalaci z GHCR použijte `sudo ./update.sh dev` nebo explicitní vydanou verzi. Bez argumentu se použije `latest`, pokud není v prostředí nastaveno jinak. `sudo ./update.sh rollback` obnoví předchozí lokální image aplikace. Nevrací databázové změny. V následujících příkladech nahraďte pro GHCR příkaz `docker compose` za `docker compose -f compose.production.yaml`.
 
 Aktualizace je ruční změna schválená provozovatelem. Nejdřív ověřte tag, výsledky kontrol, kontrolní součty, release notes a kompatibilitu migrací. Zaznamenejte stávající tag, ID/digest obrazu, Compose project name, konfiguraci a názvy skutečných volumes. **Před aktualizací** dohodněte servisní okno, zastavte nové zápisy (`docker compose stop app`, nikoli databázi) a pořiďte konzistentní zálohu mimo adresář buildu, s omezenými právy a šifrovaným úložištěm. Příklad pro POSIX shell, s předem připraveným neveřejným `$BACKUP_DIR`:
 
@@ -74,11 +122,11 @@ docker compose run --rm --no-deps -T --entrypoint tar initialize-secrets \
   -C / -cf - db_secrets app_secrets > "$BACKUP_DIR/secrets.tar"
 ```
 
-Samostatně zajistěte `.env`, konfiguraci tunelu a předchozí Compose soubory. Archivy, hesla ani klíče neukládejte do Gitu nebo Actions artifacts. Ověřte seznam archivu (`pg_restore --list`) a hlavně **skutečnou obnovu** do prázdné izolované PostgreSQL 17 bez produkčních připojení. Obnovte SQL s `pg_restore --exit-on-error --no-owner` do této DB, zkontrolujte projekty, knihovny, oprávnění, migrace a otevření známého SCH/BRD. Ověřte obnovitelnost obou tajemství bez výpisu hodnot. Pokud zkouška selže, nepokračujte.
+Samostatně zajistěte případný starší `.env`, nastavení proxy a předchozí Compose soubory. Archivy, hesla ani klíče neukládejte do Gitu nebo Actions artifacts. Ověřte seznam archivu (`pg_restore --list`) a hlavně **skutečnou obnovu** do prázdné izolované PostgreSQL 17 bez produkčních připojení. Obnovte SQL s `pg_restore --exit-on-error --no-owner` do této DB, zkontrolujte projekty, knihovny, oprávnění, migrace a otevření známého SCH/BRD. Ověřte obnovitelnost obou tajemství bez výpisu hodnot. Pokud zkouška selže, nepokračujte.
 
 Na ověřeném tagu sestavte `docker compose build app` nebo použijte schválený verzovaný obraz připnutý na digest v lokálním Compose override. Uchovejte starý obraz pod samostatným tagem. Spusťte `docker compose up -d --no-build` ve **stejném Compose projektu**. Server před nasloucháním aplikuje každou dosud nepoužitou migraci samostatně transakčně; při selhání se nespustí, dříve dokončené migrace ale již mohou být zapsané. Aplikované SQL neupravujte, přidávejte nové číslované soubory.
 
-Ověřte `docker compose ps`, `curl --fail http://127.0.0.1:3004/api/health`, veřejné HTTPS přes tunel, login a otevření kontrolního projektu. Na vyhrazeném smoke projektu ověřte zápis, znovunačtení, oprávnění a export. Až poté povolte běžné zápisy a zaznamenejte výsledek, čas, digest a použitou zálohu.
+Ověřte `docker compose ps`, `curl --fail http://127.0.0.1:3004/api/health`, cílovou webovou adresu, login a otevření kontrolního projektu. Na vyhrazeném smoke projektu ověřte zápis, znovunačtení, oprávnění a export. Až poté povolte běžné zápisy a zaznamenejte výsledek, čas, digest a použitou zálohu.
 
 ### Rollback
 
@@ -90,8 +138,7 @@ Při přechodu ze starší Compose verze s Caddy použijte `docker compose up -d
 
 - PostgreSQL data: Docker volume `postgres_data`.
 - Databázové a aplikační tajemství: Docker volumes `db_secrets` a `app_secrets`; vytvoří se automaticky při prvním spuštění.
-- Doména: `APP_DOMAIN` v `.env`.
-- Volitelná integrace Gemini/GitHub OAuth: odpovídající položky v `.env`.
+- Adresa a GitHub OAuth jsou u nových instalací v tabulce `instance_settings`.
 
 Neodstraňujte volumes při běžné aktualizaci. Příkaz `docker compose down -v` smaže databázi i aplikační tajemství a nepoužívejte jej při nasazení ani aktualizaci. Zálohujte také `app_secrets`; ztráta aplikačního klíče zneplatní uložené Git tokeny.
 

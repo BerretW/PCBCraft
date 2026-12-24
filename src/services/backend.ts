@@ -100,11 +100,14 @@ export async function getCurrentUser(): Promise<AuthUser | null> {
   return result.user;
 }
 
-export async function getSetupStatus(): Promise<{ setupRequired: boolean }> {
+export async function getSetupStatus(): Promise<{ setupRequired: boolean; codeRequired: boolean }> {
   return api('/api/auth/setup');
 }
 
-export async function setupAdmin(input: { email: string; displayName: string; password: string }): Promise<AuthUser> {
+export async function setupAdmin(input: {
+  email: string; displayName: string; password: string; publicUrl: string; confirmOrigin: boolean;
+  githubClientId: string; githubClientSecret: string; setupCode: string;
+}): Promise<AuthUser> {
   const result = await api<{ user: AuthUser; csrfToken: string }>('/api/auth/setup', {
     method: 'POST', body: jsonBody(input),
   });

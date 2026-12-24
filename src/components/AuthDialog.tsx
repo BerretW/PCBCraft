@@ -1,16 +1,15 @@
 import React, { useState } from 'react';
 import { LockKeyhole, X } from 'lucide-react';
 import { version } from '../../package.json';
-import { registerWithPassword, setupAdmin, signInWithPassword, type AuthUser } from '../services/backend';
+import { registerWithPassword, signInWithPassword, type AuthUser } from '../services/backend';
 
 interface AuthDialogProps {
   open: boolean;
   onClose?: () => void;
   onAuthenticated: (user: AuthUser) => void | Promise<void>;
-  setupRequired?: boolean;
 }
 
-export const AuthDialog: React.FC<AuthDialogProps> = ({ open, onClose, onAuthenticated, setupRequired = false }) => {
+export const AuthDialog: React.FC<AuthDialogProps> = ({ open, onClose, onAuthenticated }) => {
   const [mode, setMode] = useState<'login' | 'register'>('login');
   const [email, setEmail] = useState('');
   const [displayName, setDisplayName] = useState('');
@@ -26,9 +25,7 @@ export const AuthDialog: React.FC<AuthDialogProps> = ({ open, onClose, onAuthent
     setBusy(true);
     try {
       const user =
-        setupRequired
-          ? await setupAdmin({ email, displayName, password })
-          : mode === 'register'
+        mode === 'register'
           ? await registerWithPassword({ email, displayName, password })
           : await signInWithPassword({ email, password });
       await onAuthenticated(user);
@@ -51,12 +48,10 @@ export const AuthDialog: React.FC<AuthDialogProps> = ({ open, onClose, onAuthent
         <div className="mb-5 flex items-start justify-between">
           <div>
             <h2 id="auth-dialog-title" className="text-lg font-semibold text-white">
-              {setupRequired ? 'Nastavení správce' : mode === 'register' ? 'Vytvořit účet' : 'Přihlášení'}
+              {mode === 'register' ? 'Vytvořit účet' : 'Přihlášení'}
             </h2>
             <p className="mt-1 text-sm text-[#9AA5B4]">
-              {setupRequired
-                ? 'První spuštění: vytvořte účet správce. Máte-li už účet, zadejte jeho e-mail a současné heslo.'
-                : 'Pro používání aplikace se přihlaste ke svému účtu.'}
+              Pro používání aplikace se přihlaste ke svému účtu.
             </p>
           </div>
           {onClose && <button type="button" onClick={onClose} aria-label="Zavřít" className="text-[#9AA5B4] hover:text-white">
@@ -64,7 +59,7 @@ export const AuthDialog: React.FC<AuthDialogProps> = ({ open, onClose, onAuthent
           </button>}
         </div>
         <form onSubmit={submit} className="space-y-4">
-          {(setupRequired || mode === 'register') && (
+          {(mode === 'register') && (
             <label className="block text-sm text-[#C5CCD6]">
               Jméno
               <input
@@ -93,7 +88,7 @@ export const AuthDialog: React.FC<AuthDialogProps> = ({ open, onClose, onAuthent
             Heslo
             <input
               type="password"
-              autoComplete={setupRequired || mode === 'register' ? 'new-password' : 'current-password'}
+              autoComplete={mode === 'register' ? 'new-password' : 'current-password'}
               minLength={12}
               required
               value={password}
@@ -109,10 +104,10 @@ export const AuthDialog: React.FC<AuthDialogProps> = ({ open, onClose, onAuthent
             className="inline-flex w-full items-center justify-center gap-2 rounded bg-[#2E7DDF] px-4 py-2.5 font-medium text-white hover:bg-[#3A8BEE] disabled:opacity-60"
           >
             <LockKeyhole className="h-4 w-4" />
-            {busy ? 'Čekejte…' : setupRequired ? 'Nastavit správce' : mode === 'register' ? 'Vytvořit účet' : 'Přihlásit se'}
+            {busy ? 'Čekejte…' : mode === 'register' ? 'Vytvořit účet' : 'Přihlásit se'}
           </button>
         </form>
-        {!setupRequired && <button
+        <button
           type="button"
           onClick={() => {
             setMode((current) => (current === 'login' ? 'register' : 'login'));
@@ -121,7 +116,7 @@ export const AuthDialog: React.FC<AuthDialogProps> = ({ open, onClose, onAuthent
           className="mt-4 w-full text-center text-sm text-[#58A6FF] hover:text-white"
         >
           {mode === 'register' ? 'Už účet máte? Přihlaste se' : 'Nemáte účet? Vytvořte si ho'}
-        </button>}
+        </button>
         <p className="mt-4 text-center text-xs text-[#9AA5B4]">PCBCraft v{version}</p>
       </section>
     </div>
