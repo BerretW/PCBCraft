@@ -36,3 +36,27 @@ node --test tests/exram-routing.test.mjs
 ```
 
 The engineering UI now refuses unvalidated previews and variants with new DRC findings. Existing findings are not presented as newly introduced, and a DRC-legal partial result can still be applied. This is a partial improvement to #23, not a complete resolution. Follow-up: eliminate remaining open connections, compare via counts at equal completion, check additional boards and vendor DRU rules, and independently validate finished boards in EAGLE.
+
+## Follow-up — exact island-aware fine-grid recovery
+
+Baseline for this follow-up: PR #24 first commit `8af7dd6414255787b62b40314f761965984d5f87`. Same fixture, DRU and routing options as above (via cost 14 unless specified). The remaining airwire D7 in Medium V/H at 0.35 mm had identical X/Y endpoints but was electrically disconnected on different layers. The old fine-grid repair walked touching wires by XY distance regardless of layer, could seed the same island on both ends and could lose an initial via transition. It also tried the wider second search only if the first search completed something.
+
+The repair now takes the two distinct copper components from the actual airwire connectivity calculation, retains layer-specific anchors and via transitions, and commits each patch as a transaction only if it reduces open connections and introduces no new DRC findings. An exact DRC rejection rolls back only that candidate, not neighboring successful repairs. The regular final DRC and application gate remain unchanged. The original XML and its rules are unchanged.
+
+| Variant and grid | First PR commit: open / vias / mm | Follow-up: open / vias / mm | New DRC / reimport open |
+| --- | ---: | ---: | ---: |
+| Low H/V, 0.35 mm | 8 / 56 / 1924.15 | 7 / 57 / 1928.03 | 0 / 7 |
+| Medium V/H, 0.35 mm | 3 / 86 / 2208.99 | 2 / 87 / 2209.62 | 0 / 2 |
+| Medium V/H, 0.254 mm | 3 / 80 / 2273.44 | 1 / 87 / 2354.32 | 0 / 1 |
+| Medium V/H, 0.30 mm | — | 1 / 88 / 2377.05 | 0 / 1 |
+
+All rows use internal PCBCraft DRC and Chromium, including XML export/reimport. The best measured completion is 47/48 (97.9%); the last open connection at 0.254 mm is +5V (IC1.24 to EXROM_V1.P$34). At 0.30 mm the last one is A7. They are **different** routing configurations, not a fully connected reference. Do not compare the lengths of incomplete boards as if all connections were routed.
+
+Sweeps increasing the via-cost setting did not improve the completion/quality tradeoff: for Medium V/H at 0.254 mm, cost 30 gave 6 open / 64 vias, cost 50 gave 6 open / 66 vias. At 0.30 mm, cost 30 gave 2 open / 87 vias. The default via-cost setting stays 14. There is still a large gap to the attached reference of 48/48 and 26 vias; removing redundant vias alone is not a solution to excessive layer changes.
+
+Regression: the synthetic crossing case (opposite layers, same XY, plus a detour around a via-restrict region and a fully blocked region) fails without the layer-aware repair, then passes; the original wires remain preserved. A second real-board browser regression requires 47/48 or better at 0.254 mm with zero new DRC findings and the same result after EAGLE XML reimport. The first PR commit produced 45/48 on that configuration, so the new threshold is evidence-based.
+
+```sh
+npm run bench:exram -- medium 2 0.254 14
+npm run bench:exram -- medium 2 0.30 30
+```

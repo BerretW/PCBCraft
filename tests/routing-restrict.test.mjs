@@ -241,6 +241,41 @@ test('autorouter cannot use vias when vRestrict covers the board', () => {
   assert.equal(runDrc(restricted.project, [library]).filter((violation) => violation.code === 'DRC-RESTRICT').length, 0);
 });
 
+test('autorouter connects coincident airwire endpoints on opposite layers with a legal via', () => {
+  const { project, library } = polygonRoutingFixture();
+  project.board.signals[0].polygons = [];
+  project.board.elements[1].mirrored = true;
+  // Already routed to the same XY, but the copper islands are on different layers.
+  project.board.signals[0].wires = [
+    { id: 'existing-top', x1: 8, y1: 15, x2: 20, y2: 15, layer: 1, width: 0.254 },
+    { id: 'existing-bottom', x1: 32, y1: 15, x2: 20, y2: 15, layer: 16, width: 0.254 },
+  ];
+  const existing = structuredClone(project.board.signals[0].wires);
+  const before = runDrc(project, [library]);
+  assert.deepEqual(computeAirwires(project.board, [library]), [{ signal: 'TEST', x1: 20, y1: 15, x2: 20, y2: 15 }]);
+  const [airwire] = computeAirwires(project.board, [library], [], project, true);
+  assert.deepEqual(airwire.routingAnchors.start.filter(a => a.x === 20 && a.y === 15).map(a => a.layers), [[1]]);
+  assert.deepEqual(airwire.routingAnchors.end.filter(a => a.x === 20 && a.y === 15).map(a => a.layers), [[16]]);
+  const cfg = { effort: 'low', routingGridMm: 0.5, topDirection: '*', bottomDirection: '*',
+    activeCopperLayers: [1, 16], optimizeTraces: false, ripupExisting: false };
+  const routed = runSmartAutorouterSync(project, [library], cfg);
+  assert.equal(routed.unroutedCount, 0);
+  assert.equal(routed.viaCount, 1);
+  assert.deepEqual(routed.project.board.signals[0].wires.filter(w => existing.some(e => e.id === w.id)), existing);
+  assert.equal(newRoutingViolations(before, runDrc(routed.project, [library])).length, 0);
+  // If the exact crossing is blocked, the repair must detour to another XY
+  // instead of treating opposite-layer copper as one connected island.
+  project.board.plainRects = [{ id: 'no-via-at-crossing', layer: 43, x1: 19.5, y1: 14.5, x2: 20.5, y2: 15.5 }];
+  const detour = runSmartAutorouterSync(project, [library], cfg);
+  assert.equal(detour.unroutedCount, 0);
+  assert.equal(detour.viaCount, 1);
+  assert.equal(newRoutingViolations(runDrc(project, [library]), runDrc(detour.project, [library])).length, 0);
+  project.board.plainRects = [{ id: 'no-vias', layer: 43, x1: 0, y1: 0, x2: 40, y2: 30 }];
+  const blocked = runSmartAutorouterSync(project, [library], cfg);
+  assert.equal(blocked.unroutedCount, 1);
+  assert.equal(blocked.viaCount, 0);
+});
+
 test('autorouter detours around top copper restrict without using disabled layers', () => {
   const project = fixture();
   const pkg = { name: 'SMD', pads: [], holes: [], wires: [], rects: [], circles: [], texts: [],

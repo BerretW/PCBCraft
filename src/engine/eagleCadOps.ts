@@ -381,7 +381,7 @@ export function syncSchematicToBoard(project: EagleProject, libraries: EagleLibr
  * Pads already joined by copper traces & vias on the same signal are grouped into one copper island;
  * airwires are drawn only between disconnected islands.
  */
-export function computeAirwires(board: EagleBoard, libraries: EagleLibrary[], pours?: CopperPour[], project?: EagleProject): EagleAirwire[] {
+export function computeAirwires(board: EagleBoard, libraries: EagleLibrary[], pours?: CopperPour[], project?: EagleProject, includeRoutingAnchors = false): EagleAirwire[] {
   const airwires: EagleAirwire[] = [];
   const contacts = collectCopperContacts(board, libraries);
   const copperPours = pours ?? computeCopperPours(board, libraries, project).pours;
@@ -423,12 +423,12 @@ export function computeAirwires(board: EagleBoard, libraries: EagleLibrary[], po
     const padComps = [...new Set(pads.map((_, index) => comp[index]))];
     if (padComps.length <= 1) continue;
     const anchors = nodes.flatMap((node, index) => [node, ...(node.end ? [node.end] : [])]
-      .map(point => ({ x: point.x, y: point.y, component: comp[index] })));
+      .map(point => ({ x: point.x, y: point.y, component: comp[index], layers: node.layers })));
     const visited = new Set<number>([padComps[0]]);
     while (visited.size < padComps.length) {
       let bestDist = Infinity;
-      let bestA: { x: number; y: number } | null = null;
-      let bestB: { x: number; y: number } | null = null;
+      let bestA: typeof anchors[number] | null = null;
+      let bestB: typeof anchors[number] | null = null;
       let bestComp = -1;
 
       for (const from of anchors) {
@@ -446,6 +446,8 @@ export function computeAirwires(board: EagleBoard, libraries: EagleLibrary[], po
       }
 
       if (bestA && bestB && bestComp !== -1) {
+        const startComponent = bestA.component;
+        const endComponent = bestB.component;
         visited.add(bestComp);
         airwires.push({
           signal: sig.name,
@@ -453,6 +455,10 @@ export function computeAirwires(board: EagleBoard, libraries: EagleLibrary[], po
           y1: bestA.y,
           x2: bestB.x,
           y2: bestB.y,
+          ...(includeRoutingAnchors ? { routingAnchors: {
+            start: anchors.filter(anchor => anchor.component === startComponent).map(({ x, y, layers }) => ({ x, y, layers })),
+            end: anchors.filter(anchor => anchor.component === endComponent).map(({ x, y, layers }) => ({ x, y, layers })),
+          } } : {}),
         });
       } else {
         break;

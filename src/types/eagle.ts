@@ -534,12 +534,16 @@ export interface EagleSignal {
   polygons: EaglePolygon[];
 }
 
+export interface EagleRoutingAnchor { x: number; y: number; layers: number[] }
+
 export interface EagleAirwire {
   signal: string;
   x1: number;
   y1: number;
   x2: number;
   y2: number;
+  /** Optional, electrically connected anchors for the two distinct copper islands. */
+  routingAnchors?: { start: EagleRoutingAnchor[]; end: EagleRoutingAnchor[] };
 }
 
 export interface EagleClearanceMatrix {

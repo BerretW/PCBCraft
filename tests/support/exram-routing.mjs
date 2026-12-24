@@ -5,7 +5,7 @@ import { resolveLegalAutorouterConfig } from '../../src/engine/netRules.ts';
 
 // Use the actual placed board and DRU from #23. Keep the attached routing as a
 // reference, but strip wires/vias for the reproduction. No EAGLE install needed.
-export function routeExram(xml, { effort = 'low', variantIndex = 0, routingGridMm = 0.35 } = {}) {
+export function routeExram(xml, { effort = 'low', variantIndex = 0, routingGridMm = 0.35, viaCost = 14 } = {}) {
   const b = parseBoardXml(xml);
   const reference = {
     id: 'issue-23', name: 'EXRAM issue 23', description: '', eagleVersion: '9.6.2',
@@ -22,7 +22,7 @@ export function routeExram(xml, { effort = 'low', variantIndex = 0, routingGridM
   const cfg = resolveLegalAutorouterConfig(clean, {
     effort, routingGridMm, traceWidthMm: 0.254, powerTraceWidthMm: 0.4,
     clearanceMm: clean.board.drc.minClearanceMm, viaDrillMm: 0.35, viaDiameterMm: 0.7,
-    viaShape: 'round', viaCost: 14, topDirection: '-', bottomDirection: '|',
+    viaShape: 'round', viaCost, topDirection: '-', bottomDirection: '|',
     activeCopperLayers: [1,16], ripupExisting: false, skipPolygonNets: false,
     respectBoardOutline: true, optimizeTraces: true,
   });
@@ -34,7 +34,7 @@ export function routeExram(xml, { effort = 'low', variantIndex = 0, routingGridM
   const reopened = { ...result.project, board: reimport.board, netClasses: reimport.netClasses, classClearanceMatrix: reimport.classClearanceMatrix };
   const reopenedAnalysis = analyzeDrc(reopened, reimport.embeddedLibraries);
   return {
-    effort, variant: spec.id, routingGridMm,
+    effort, variant: spec.id, routingGridMm, viaCost,
     elements: reference.board.elements.length,
     signals: reference.board.signals.length,
     reference: {
@@ -46,6 +46,8 @@ export function routeExram(xml, { effort = 'low', variantIndex = 0, routingGridM
     after: after.airwires.length,
     newDrc: newRoutingViolations(before.violations, after.violations).length,
     solverNewDrc: result.drcCopperViolations,
+    unrouted: after.airwires,
+    diagnostic: result.report?.unroutedDiagnostics,
     vias: result.viaCount,
     lengthMm: result.totalLengthMm,
     reimportAirwires: reopenedAnalysis.airwires.length,
