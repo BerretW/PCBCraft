@@ -60,3 +60,25 @@ Regression: the synthetic crossing case (opposite layers, same XY, plus a detour
 npm run bench:exram -- medium 2 0.254 14
 npm run bench:exram -- medium 2 0.30 30
 ```
+
+
+## Follow-up — DRC-checked final via optimization
+
+Baseline: merged PR #24, commit `0e4f9db5385577d459dd4adecfc6d9f31e087d94`. A separate Medium Omni bus run at 0.254 mm / via cost 14 established a fully connected baseline (48/48). The new test reproduced that result and failed on the via count (119). All figures below use the same fixture, routing options and imported DRU on both sides; no rules were relaxed.
+
+| Variant and grid | Before: routed / vias / mm | After: routed / vias / mm | New DRC / reimport open |
+| --- | ---: | ---: | ---: |
+| Low H/V, 0.35 mm | 41/48 / 57 / 1928.03 | 41/48 / 56 / 1927.29 | 0 / 7 |
+| Medium V/H, 0.254 mm | 47/48 / 87 / 2354.32 | 47/48 / 85 / 2352.02 | 0 / 1 |
+| Medium Omni bus, 0.254 mm | 48/48 / 119 / 2425.15 | 48/48 / 115 / 2422.84 | 0 / 0 |
+
+The final optimizer examines bounded unbranched subpaths on a graph whose vertices include the copper layer, and proposes shorter or equal-length octilinear shortcuts on one layer. It does not merge connections merely because they share XY coordinates. Each accepted shortcut removes at least one via, passes the configured-clearance spatial check and exact board DRC, and retains full connectivity of the affected signal. The candidate board is immutable until accepted; the index is rebuilt after successful changes. Existing wires/vias are retained, and partial nets, pours, routing regions and specialized rules (e.g. differential pairs, length matching, RF fences, guards and rounded/hand-drawn routing) are deliberately excluded.
+
+The Chromium regression requires 48/48, fewer than 119 vias, no longer total traces and no new DRC after XML export/reimport. A synthetic test covers removal of a two-via hop, preservation of fixed copper, disabling optimization, and rejection of a foreign copper barrier. Search is bounded (up to 24 edges per candidate path, 10,000 traversal steps per net/pass, three sweeps and 48 exact board validations).
+
+The fully connected EXRAM improves by 4 vias (3.4%) and 2.31 mm. **This is incremental, not EAGLE parity:** the attached reference still has only 26 vias, and independent EAGLE verification has not been run. A larger reduction likely needs a different global routing strategy or targeted rip-up of blocking nets instead of only local shortcuts.
+
+```sh
+npm run bench:exram -- medium 1 0.254 14
+node --test tests/exram-routing.test.mjs
+```

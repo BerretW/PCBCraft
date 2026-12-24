@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Autorouter (#23): závěrečná grafová optimalizace zkracuje běžné dvouvrstvé trasy a odstraňuje přechody mezi vrstvami pouze po kontrole propojenosti a DRC. EXRAM Medium Omni bus při mřížce 0,254 mm: 48/48, 119 → 115 prokovů, 2425,15 → 2422,84 mm, bez nových DRC i po exportu/importu. Referenčních 26 prokovů zatím nedosaženo.
+
 - Autorouter (#23): jemné doroutování používá skutečné elektrické měděné ostrůvky a jejich vrstvy, zachovává přechody mezi vrstvami a přijímá pouze opravy, které zlepší propojenost bez nového DRC nálezu. Nový test ověřuje i souběžné konce spojů na opačných vrstvách. EXRAM: 47/48 při mřížce 0,254 mm; vysoký počet prokovů zůstává otevřený.
 
 - Autorouter (#23): korekce lattice mřížky již nepřekračuje zvolený krok, pokud to nevyžaduje paměťový rozpočet. Editor odmítne použít nedokončené varianty nebo varianty s novými DRC nálezy. Regresní test EXRAM ověřuje i export/import; úplné doroutování zůstává otevřené.

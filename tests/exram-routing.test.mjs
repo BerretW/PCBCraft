@@ -42,3 +42,24 @@ test('EXRAM issue #23: island-aware fine-grid recovery reconnects at least 47 of
     await browser.close();
   }
 });
+
+test('EXRAM issue #23: via optimization preserves all 48 connections and improves the 119-via baseline', async () => {
+  const { page, browser } = await openHarness(new URL('./support/exram-routing.mjs', import.meta.url));
+  try {
+    const xml = await readFile(new URL('./fixtures/exram-issue23.brd', import.meta.url), 'utf8');
+    const metrics = await page.evaluate(xml => cad.routeExram(xml, {
+      effort: 'medium', variantIndex: 1, routingGridMm: 0.254,
+    }), xml);
+    console.log('EXRAM via optimization metrics:', JSON.stringify(metrics));
+    assert.equal(metrics.before, 48);
+    assert.equal(metrics.after, 0);
+    assert.equal(metrics.newDrc, 0);
+    assert.equal(metrics.solverNewDrc, 0);
+    assert.ok(metrics.vias < 119, `Expected fewer than 119 vias; got ${metrics.vias}`);
+    assert.ok(metrics.lengthMm <= 2425.15);
+    assert.equal(metrics.reimportAirwires, 0);
+    assert.equal(metrics.reimportNewDrc, 0);
+  } finally {
+    await browser.close();
+  }
+});

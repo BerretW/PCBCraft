@@ -192,6 +192,159 @@ export function simplifyOctilinearPath(
   return simplified;
 }
 
+/**
+ * Final, bounded layer-transfer pass. An unbranched path containing layer changes
+ * can be replaced by a single-layer shortcut if its length does not increase.
+ * Exact DRC and pad connectivity are the acceptance oracle, not the grid.
+ * Intentionally leave partial nets, existing copper, pours and specialized
+ * routing rules alone.
+ */
+export function optimizeFinalViaTransitions(
+  project: EagleProject,
+  libraries: EagleLibrary[],
+  cfg: EagleRouteConfig,
+  preExistingWireIds: ReadonlySet<string>,
+  preExistingViaIds: ReadonlySet<string>,
+  canPlace: (wire: EagleWire, signal: string, board: EagleProject) => boolean = () => true,
+): EagleProject {
+  if (cfg.optimizeTraces === false || cfg.traceStyle === 'rounded' || cfg.traceStyle === 'hand_drawn' ||
+      getRoutingRegions(project.board).length || project.board.signals.some(sig => sig.polygons.length) ||
+      !project.board.signals.some(sig => sig.vias.length && sig.contactrefs.length >= 2)) return project;
+  const rules = new Map(project.board.signals.map(sig => [sig.name, resolveSignalRules(project, sig.name, cfg)]));
+  // Moving shielded signal copper can invalidate a previously generated fence/guard.
+  if ([...rules.values()].some(rule => rule.viaFenceEnabled || rule.guardTraceEnabled)) return project;
+
+  let current = project;
+  let analysis = analyzeDrc(current, libraries);
+  const padContacts = collectCopperContacts(project.board, libraries).filter(contact => contact.padKey);
+  const key = (x: number, y: number) => `${Math.round(x * 10000)}:${Math.round(y * 10000)}`;
+  const length = (w: EagleWire) => Math.hypot(w.x2 - w.x1, w.y2 - w.y1);
+  let validationBudget = 48;
+  for (let pass = 0; pass < 3 && validationBudget > 0; pass++) {
+    let improved = false;
+    for (let sigIndex = 0; sigIndex < current.board.signals.length && validationBudget > 0; sigIndex++) {
+      const sig = current.board.signals[sigIndex];
+      const rule = rules.get(sig.name)!;
+      if (!sig.vias.length || sig.contactrefs.length < 2 || analysis.airwires.some(aw => aw.signal === sig.name) ||
+          sig.wires.some(w => preExistingWireIds.has(w.id) || w.curve || (w.layer !== 1 && w.layer !== 16)) ||
+          sig.vias.some(v => preExistingViaIds.has(v.id) || v.extent !== '1-16') ||
+          rule.allowedLayers !== 'both' || rule.routingLayers?.length ||
+          rule.diffPair || rule.lengthGroup || rule.targetLengthMm !== undefined ||
+          rule.targetImpedanceOhm !== undefined || rule.highSpeed || rule.noRightAngles ||
+          rule.starGround || rule.viaFenceEnabled || rule.guardTraceEnabled) continue;
+      const pads = new Map(padContacts.filter(p => p.signal === sig.name).map(p => [key(p.x, p.y), p]));
+      type Node = { x: number; y: number; layer: number; edges: Edge[] };
+      type Edge = { a: Node; b: Node; wire?: EagleWire; via?: EagleVia };
+      const nodes = new Map<string, Node>();
+      const getNode = (x: number, y: number, layer: number): Node => {
+        const k = `${layer}:${key(x, y)}`;
+        const old = nodes.get(k);
+        if (old) return old;
+        const node = { x, y, layer, edges: [] };
+        nodes.set(k, node);
+        return node;
+      };
+      const addEdge = (edge: Edge) => {
+        edge.a.edges.push(edge);
+        edge.b.edges.push(edge);
+      };
+      for (const w of sig.wires) {
+        addEdge({ a: getNode(w.x1, w.y1, w.layer), b: getNode(w.x2, w.y2, w.layer), wire: w });
+      }
+      for (const v of sig.vias) {
+        addEdge({ a: getNode(v.x, v.y, 1), b: getNode(v.x, v.y, 16), via: v });
+      }
+      const nodePad = (node: Node) => pads.get(key(node.x, node.y));
+      const canConnectOn = (node: Node, layer: number) => node.layer === layer || nodePad(node)?.layers.includes(layer);
+      type Candidate = { wires: EagleWire[]; oldWires: Set<EagleWire>; oldVias: Set<EagleVia>; delta: number };
+      const candidates: Candidate[] = [];
+      const seen = new Set<string>();
+      // Traverse short unbranched subpaths on both layers, rather than only
+      // adjacent via pairs. Stop at pads and junctions so their copper stays
+      // connected; they can be shortcut endpoints but never interior nodes.
+      // Bound enumeration as well as exact validations on very large nets.
+      let pathBudget = 10000;
+      for (const start of nodes.values()) {
+        if (pathBudget <= 0) break;
+        for (const first of start.edges) {
+          if (pathBudget <= 0) break;
+          const oldWires = new Set<EagleWire>();
+          const oldVias = new Set<EagleVia>();
+          const visited = new Set([start]);
+          let at = start;
+          let edge: Edge | undefined = first;
+          let oldLength = 0;
+          let width: number | undefined;
+          for (let step = 0; edge && step < 24 && pathBudget > 0; step++, pathBudget--) {
+            const next: Node = edge.a === at ? edge.b : edge.a;
+            if (visited.has(next)) break;
+            visited.add(next);
+            if (edge.wire) {
+              if (width !== undefined && edge.wire.width !== width) break;
+              width = edge.wire.width;
+              oldWires.add(edge.wire);
+              oldLength += length(edge.wire);
+            }
+            if (edge.via) oldVias.add(edge.via);
+            if (oldVias.size && oldWires.size && width !== undefined) {
+              for (const layer of [1, 16]) {
+                if (!canConnectOn(start, layer) || !canConnectOn(next, layer)) continue;
+                const keys = [ ...oldWires, ...oldVias ].map(item => item.id).sort();
+                const pathKey = `${layer}:${keys.join('|')}`;
+                if (seen.has(pathKey)) continue;
+                seen.add(pathKey);
+                const dx = next.x - start.x, dy = next.y - start.y;
+                const diagonal = Math.min(Math.abs(dx), Math.abs(dy));
+                const midA = { x: start.x + Math.sign(dx) * diagonal, y: start.y + Math.sign(dy) * diagonal };
+                const midB = { x: next.x - Math.sign(dx) * diagonal, y: next.y - Math.sign(dy) * diagonal };
+                const firstWire = [...oldWires][0];
+                for (const mid of [midA, midB]) {
+                  const pts = [start, mid, next];
+                  const wires = pts.slice(1).flatMap((point, index) => {
+                    const from = pts[index];
+                    if (Math.hypot(point.x - from.x, point.y - from.y) < 0.00005) return [];
+                    return [{ ...firstWire, id: `${firstWire.id}_viaopt_${index}`, x1: from.x, y1: from.y,
+                      x2: point.x, y2: point.y, layer }];
+                  });
+                  const delta = wires.reduce((n, w) => n + length(w), 0) - oldLength;
+                  if (wires.length && delta <= 1e-8) candidates.push({ wires, oldWires: new Set(oldWires),
+                    oldVias: new Set(oldVias), delta });
+                }
+              }
+            }
+            if (next.edges.length !== 2 || nodePad(next)) break;
+            at = next;
+            edge = next.edges.find(e => e !== edge);
+          }
+        }
+      }
+      candidates.sort((a, b) => b.oldVias.size - a.oldVias.size || a.delta - b.delta);
+      for (const { wires, oldWires, oldVias } of candidates) {
+        if (validationBudget <= 0) break;
+        if (!wires.every(w => canPlace(w, sig.name, current))) continue;
+        const candidateSig = { ...sig,
+          wires: [...sig.wires.filter(w => !oldWires.has(w)), ...wires],
+          vias: sig.vias.filter(v => !oldVias.has(v)),
+        };
+        const candidate = { ...current, board: { ...current.board,
+          signals: current.board.signals.map((s, i) => i === sigIndex ? candidateSig : s),
+        } };
+        validationBudget--;
+        const checked = analyzeDrc(candidate, libraries);
+        if (checked.airwires.some(aw => aw.signal === sig.name) ||
+            checked.airwires.length > analysis.airwires.length ||
+            newRoutingViolations(analysis.violations, checked.violations).length) continue;
+        current = candidate;
+        analysis = checked;
+        improved = true;
+        break;
+      }
+    }
+    if (!improved) break;
+  }
+  return current;
+}
+
 export interface SmartAutorouterCallbacks {
   onVariantsInit?: (variants: AutorouterVariantResult[]) => void;
   onVariantUpdate?: (variant: AutorouterVariantResult) => void;
@@ -6254,6 +6407,31 @@ export function solveSingleVariant(
         return !contacts.some(contact => contact.signal !== signal.name && contact.layers.includes(wire.layer) && intersectCopper(copper, contact.paths).length > 0);
       }),
     })) } };
+  }
+
+  // Optimize only ordinary two-layer routes after all recovery passes.
+  // The spatial index is a cheap conservative prefilter; final DRC sees
+  // the actual candidate board, including routes accepted by this pass.
+  if (numLayers === 2 && topDir !== 'off' && botDir !== 'off' &&
+      activeLayers.includes(1) && activeLayers.includes(16)) {
+    let indexedProject: EagleProject | undefined;
+    finalProject = optimizeFinalViaTransitions(finalProject, libraries, cfg, preExistingWireIds, preExistingViaIds,
+      (wire, name, candidateBase) => {
+        if (indexedProject !== candidateBase) {
+          for (const layer of activeLayers) wireHashByLayer.get(layer)?.clear();
+          viaHash.clear();
+          for (const signal of candidateBase.board.signals) {
+            const sigId = sigNameToId.get(signal.name);
+            if (!sigId) continue;
+            for (const w of signal.wires) insertWireHash({ sigId, w });
+            for (const v of signal.vias) insertViaHash({ sigId, v });
+          }
+          indexedProject = candidateBase;
+        }
+        const rule = rulesBySigName.get(name)!;
+        return isSegmentClean(wire.x1, wire.y1, wire.x2, wire.y2, wire.layer, wire.width,
+          sigNameToId.get(name)!, rule.effectiveClearanceMm);
+      });
   }
 
   // Recompute exact final stats after DRC sanitization
