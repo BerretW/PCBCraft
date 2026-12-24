@@ -1,0 +1,22 @@
+name: Třídění nových hlášení
+on:
+  issues:
+    types: [opened, reopened]
+permissions:
+  issues: write
+jobs:
+  triage:
+    if: >-
+      !contains(github.event.issue.labels.*.name, 'no-ai') &&
+      !contains(github.event.issue.labels.*.name, 'needs-info') &&
+      !startsWith(join(github.event.issue.labels.*.name, ','), 'ai-') &&
+      !contains(join(github.event.issue.labels.*.name, ','), ',ai-')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Přidat štítek bez změny ostatních štítků
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ github.event.issue.number }}
+        run: |
+          gh api --method POST "repos/$GITHUB_REPOSITORY/issues/$NUMBER/labels" -f 'labels[]=ai-triage' --silent
