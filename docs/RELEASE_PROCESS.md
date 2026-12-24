@@ -46,3 +46,7 @@ Stáhněte všechny vydané assets do jednoho adresáře a před rozbalením spu
 | Nightly | Denně ve 02:23 UTC na výchozí větvi nebo ručně: coverage včetně regresí referenčních projektů, CAD benchmarky, znovu browserové E2E. Výsledky měření a coverage ukládá `nightly-regressions` na 30 dní. |
 
 Bezpečnostní joby používají lokálně spouštěné nástroje a běžné Actions artefakty, neplacenou alternativu k placeným funkcím GitHub Code Security/Secret Protection a ke komerčnímu hostovanému skenování. Zdrojový kód neodesílají externímu skeneru; npm audit komunikuje s registry o balíčcích. Platí limity minut, úložiště artefaktů, registry a GHCR dle tarifu. Dependabot týdně připravuje PR pro npm, akce a Dockerfile; **neslučuje je**. Digests skenovacích image uvnitř shellových kroků a commit s pravidly Semgrep aktualizujte zvlášť kontrolovaným PR.
+
+## Docker Hub
+
+Vlastník připraví veřejný repozitář `pcbcraft`, proměnnou GitHub Actions `DOCKERHUB_USERNAME` s Docker ID a repository secret `DOCKERHUB_TOKEN` s oprávněním čtení a zápisu. Přihlašovací údaje nepatří do Git historie, issue ani Portaineru. Po publikaci do GHCR se stejný zkontrolovaný image nahraje se stejnými tagy na Docker Hub a po stažení se ověří ID. Chybějící údaje způsobí výslovné varování a přeskočení zrcadla. Chybné přihlášení nebo neshoda image ukončí úlohu chybou. Po doplnění konfigurace spusťte znovu workflow `docker.yml` na main, dokud je dostupný odpovídající artefakt Security. Stabilní tagy dál vyžadují schválení vydání.

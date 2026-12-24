@@ -93,16 +93,44 @@ jobs:
           version=${GITHUB_REF_NAME#v}
           id=$(docker image inspect pcbcraft:validated -f '{{.Id}}')
           highest=$(gh api --paginate "repos/$GITHUB_REPOSITORY/tags?per_page=100" --jq '.[].name' | grep -Ex 'v[0-9]+\.[0-9]+\.[0-9]+' | sort -V | tail -1)
+          tags=()
           for tag in "$GITHUB_REF_NAME" "$version" latest; do
             if [[ "$tag" == latest && "$highest" != "$GITHUB_REF_NAME" ]]; then break; fi
             docker tag "$id" "$image:$tag"
             docker push "$image:$tag"
             docker pull "$image:$tag"
             test "$(docker inspect -f '{{.Id}}' "$image:$tag")" = "$id"
+            tags+=("$tag")
           done
+          echo "tags=${tags[*]}" >> "$GITHUB_OUTPUT"
           digest_ref=$(docker inspect --format '{{index .RepoDigests 0}}' "$image:$GITHUB_REF_NAME")
           [[ "$digest_ref" == "$image@"sha256:* ]]
           echo "digest_ref=$digest_ref" >> "$GITHUB_OUTPUT"
+      - name: Publish the same validated image to Docker Hub
+        env:
+          HUB_USER: ${{ vars.DOCKERHUB_USERNAME }}
+          HUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          TAGS: ${{ steps.publish.outputs.tags }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$HUB_USER" || -z "$HUB_TOKEN" ]]; then
+            echo '::warning::Docker Hub not configured. GHCR published, Docker Hub skipped.'
+            exit 0
+          fi
+          [[ "$HUB_USER" =~ ^[a-z0-9][a-z0-9_-]*$ && -n "$TAGS" ]]
+          export DOCKER_CONFIG="$(mktemp -d)"
+          trap 'rm -rf -- "$DOCKER_CONFIG"' EXIT
+          printf '%s' "$HUB_TOKEN" | docker login docker.io --username "$HUB_USER" --password-stdin
+          unset HUB_TOKEN
+          id=$(docker image inspect pcbcraft:validated -f '{{.Id}}')
+          for tag in $TAGS; do
+            ref="docker.io/$HUB_USER/pcbcraft:$tag"
+            docker tag "$id" "$ref"
+            docker push "$ref"
+            docker pull "$ref"
+            test "$(docker image inspect "$ref" -f '{{.Id}}')" = "$id"
+            echo "Verified $ref" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
 
   publish:
     name: Publish GitHub Release
