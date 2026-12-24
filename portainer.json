@@ -1,0 +1,44 @@
+{
+  "version": "3",
+  "templates": [
+    {
+      "id": 1,
+      "type": 3,
+      "title": "PCBCraft",
+      "description": "Browser-based schematic, PCB and library editor for EAGLE XML. Includes PostgreSQL and a first-run wizard.",
+      "note": "Docker Standalone, Linux amd64. Use a new stack name and a free loopback port 3004. Route HTTPS to 127.0.0.1:3004. Open the app console with /bin/sh and run cat /tmp/pcbcraft-setup-code. GitHub OAuth App credentials are required.",
+      "categories": [
+        "Engineering",
+        "Electronics"
+      ],
+      "platform": "linux",
+      "logo": "https://raw.githubusercontent.com/BerretW/PCBCraft/main/public/pcbcraft.svg",
+      "repository": {
+        "url": "https://github.com/BerretW/PCBCraft",
+        "stackfile": "portainer-stack.yml"
+      },
+      "env": [
+        {
+          "name": "PCBCRAFT_IMAGE",
+          "label": "PCBCraft image",
+          "default": "ghcr.io/berretw/pcbcraft:dev"
+        },
+        {
+          "name": "PCBCRAFT_LOG_SETUP_CODE",
+          "label": "Print installer code in container logs (visible to log readers)",
+          "select": [
+            {
+              "text": "Off (recommended)",
+              "value": "false",
+              "default": true
+            },
+            {
+              "text": "On",
+              "value": "true"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

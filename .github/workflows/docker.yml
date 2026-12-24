@@ -50,7 +50,8 @@ jobs:
           github-token: ${{ github.token }}
           run-id: ${{ needs.checks.outputs.run_id }}
       - run: docker load --input image.tar
-      - name: Push checked image and verify registry digest
+      - id: push
+        name: Push checked image and verify registry digest
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -59,6 +60,7 @@ jobs:
           echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           trap 'docker logout ghcr.io' EXIT
           id=$(docker image inspect pcbcraft:validated -f '{{.Id}}')
+          tags=()
           for tag in "sha-${GITHUB_SHA:0:12}" dev; do
             if [[ "$tag" == dev && "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" != "$GITHUB_SHA" ]]; then
               echo "Newer main detected, skipping dev"
@@ -69,4 +71,31 @@ jobs:
             docker pull "$image:$tag"
             test "$(docker image inspect "$image:$tag" -f '{{.Id}}')" = "$id"
             docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$image:$tag" | grep -F "$image@sha256:" | tee -a "$GITHUB_STEP_SUMMARY"
+            tags+=("$tag")
+          done
+          echo "tags=${tags[*]}" >> "$GITHUB_OUTPUT"
+      - name: Publish the same validated image to Docker Hub
+        env:
+          HUB_USER: ${{ vars.DOCKERHUB_USERNAME }}
+          HUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          TAGS: ${{ steps.push.outputs.tags }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$HUB_USER" || -z "$HUB_TOKEN" ]]; then
+            echo '::warning::Docker Hub not configured. GHCR published, Docker Hub skipped.'
+            exit 0
+          fi
+          [[ "$HUB_USER" =~ ^[a-z0-9][a-z0-9_-]*$ && -n "$TAGS" ]]
+          export DOCKER_CONFIG="$(mktemp -d)"
+          trap 'rm -rf -- "$DOCKER_CONFIG"' EXIT
+          printf '%s' "$HUB_TOKEN" | docker login docker.io --username "$HUB_USER" --password-stdin
+          unset HUB_TOKEN
+          id=$(docker image inspect pcbcraft:validated -f '{{.Id}}')
+          for tag in $TAGS; do
+            ref="docker.io/$HUB_USER/pcbcraft:$tag"
+            docker tag "$id" "$ref"
+            docker push "$ref"
+            docker pull "$ref"
+            test "$(docker image inspect "$ref" -f '{{.Id}}')" = "$id"
+            echo "Verified $ref" | tee -a "$GITHUB_STEP_SUMMARY"
           done

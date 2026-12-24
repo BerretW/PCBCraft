@@ -575,6 +575,10 @@ export async function startServer(host = '0.0.0.0') {
     if (!status.rows[0].initialized) {
       setupCode = crypto.randomBytes(16).toString('hex');
       await writeFile(codeFile, setupCode + '\n', { flag: 'wx', mode: 0o600 });
+      // Explicit opt-in for local operators without container console access.
+      if (process.env.PCBCRAFT_LOG_SETUP_CODE === 'true') {
+        console.info('PCBCraft setup code: %s', setupCode);
+      }
     }
   }
 

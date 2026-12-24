@@ -13,6 +13,34 @@ Pro novou instalaci stačí Docker a webový prohlížeč. Doménu, údaje GitHu
 
 Adresu vybírejte podle toho, jak budete aplikaci používat. Pokud ji chcete používat pod doménou, dokončete průvodce přímo na této doméně. Podporovaný je kořen webu, včetně případného nestandardního portu. Cesta jako `/pcbcraft` podporovaná není. Pro každou samostatnou instalaci doporučujeme vlastní GitHub OAuth App.
 
+## Portainer
+
+Tato cesta nahrazuje krok 2. Pro Docker Standalone na Linuxu amd64 zvolte jednu z následujících možností. Zastavte případnou starou aplikaci používající místní port 3004. Nové instalaci dejte vlastní jméno, aby používala nové svazky.
+
+### Stack přes webové rozhraní
+
+1. V Portaineru vyberte Docker prostředí a **Stacks → Add stack**. Zadejte například `pcbcraft`.
+2. Ve **Web editor** vložte celý [portainer-stack.yml](https://raw.githubusercontent.com/BerretW/PCBCraft/main/portainer-stack.yml). Alternativně vyberte **Repository**, URL `https://github.com/BerretW/PCBCraft`, referenci `refs/heads/main` a cestu `portainer-stack.yml`.
+3. Klikněte na **Deploy the stack**. Stažení veřejného image z GHCR probíhá automaticky. Služba initialize-secrets skončí s kódem 0. Počkejte na zdravý stav db a app.
+4. V **Containers** otevřete kontejner aplikace (např. `pcbcraft-app-1`), **Console**, zvolte `/bin/sh` a **Connect**. Spusťte `cat /tmp/pcbcraft-setup-code`. Restart před dokončením změní kód.
+5. Pokračujte krokem 3 a průvodcem. Pro vzdálenou instalaci použijte HTTPS proxy nebo tunel. Port na 127.0.0.1 je dostupný jen z hostitele. Otevření adresy Portaineru na portu 3004 z jiného počítače nestačí.
+
+### Šablona aplikace
+
+V **Settings → General → App Templates** uložte URL katalogu:
+
+```text
+https://raw.githubusercontent.com/BerretW/PCBCraft/main/portainer.json
+```
+
+Změna zdroje šablon může nahradit výchozí katalog. Pokud jej chcete zachovat, použijte výše uvedený Stack nebo přidejte položku ze seznamu templates do vlastního katalogu s unikátním ID. V **App Templates** vyberte PCBCraft, vyplňte jméno Stacku a spusťte nasazení. Šablona používá Docker Compose, nepoužívejte ji ve Swarmu.
+
+### Volitelné nastavení
+
+- `PCBCRAFT_IMAGE` určuje celý název image. Výchozí je `ghcr.io/berretw/pcbcraft:dev`. U publikovaného zrcadla na Docker Hubu lze zadat `docker.io/DOCKER_ID/pcbcraft:dev` se skutečným Docker ID vydavatele. Pro předvídatelnou verzi použijte zveřejněný tag `sha-…`.
+- `PCBCRAFT_LOG_SETUP_CODE` je ve výchozím stavu `false`. Jen pokud nemáte konzoli a logy jsou soukromé, můžete před prvním startem zvolit `true`. Pak v **Logs** aplikace vyhledejte poslední řádek `PCBCraft setup code`. Kdokoli s přístupem k logům včetně jejich vzdálených kopií může použít platný kód. Po dokončení přestane platit. Vypněte volbu a nesdílejte logy.
+- Pro aktualizaci zachovejte stejný Stack a svazky, zvolte požadovaný tag a opětovné stažení image při aktualizaci Stacku. Pro návrat vyberte předchozí konkrétní tag. Portainer nespouští `update.sh`, automatická obnova z tohoto skriptu se proto nepoužije.
+
 ## 2. Čistá instalace z GHCR
 
 Na Linuxu amd64 připravte Docker Engine s Compose v2 podporujícím `up --wait`, Bash, curl, Python 3 a flock. Potřebujete volný místní port 3004, účet na GitHubu pro založení OAuth aplikace a práva k Dockeru. Veřejný image stáhnete bez přihlášení.
