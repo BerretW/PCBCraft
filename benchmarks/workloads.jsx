@@ -2,9 +2,9 @@ import React from 'react';
 import { createRoot } from 'react-dom/client';
 import { flushSync } from 'react-dom';
 import { importPair } from '../tests/support/roundtrip-core.mjs';
-import { parseLibraryXml } from '../src/engine/eagleXml.ts';
+import { parseBoardXml, parseLibraryXml, serializeBoardToXml } from '../src/engine/eagleXml.ts';
 import { analyzeDrc, autorouteBoard, computeAirwires } from '../src/engine/eagleCadOps.ts';
-import { computeCopperPours, COPPER_SCALE } from '../src/engine/copperPour.ts';
+import { collectCopperContacts, computeCopperPours, COPPER_SCALE } from '../src/engine/copperPour.ts';
 import { BoardCanvas } from '../src/components/BoardCanvas.tsx';
 import { SchematicCanvas } from '../src/components/SchematicCanvas.tsx';
 import { STANDARD_EAGLE_LAYERS } from '../src/types/eagle.ts';
@@ -63,10 +63,13 @@ export function drc() {
   return { violations: r.violations.length, airwires: r.airwires.length,
     byCode: Object.fromEntries(Object.entries(byCode).sort(([a], [b]) => a.localeCompare(b))) };
 }
+function routeOnce() {
+  return autorouteBoard(routeProject, big.b.embeddedLibraries, { effort: 'low', routingGridMm: 0.635,
+    activeCopperLayers: [1,16], traceWidthMm: 0.1524, clearanceMm: 0.1524 });
+}
 export function route() {
   const libs = big.b.embeddedLibraries;
-  const result = autorouteBoard(routeProject, libs, { effort: 'low', routingGridMm: 0.635,
-    activeCopperLayers: [1,16], traceWidthMm: 0.1524, clearanceMm: 0.1524 });
+  const result = routeOnce();
   const net = result.project.board.signals[0];
   const finalAirwires = computeAirwires(result.project.board, libs, undefined, result.project).length;
   const drc = analyzeDrc(result.project, libs);
@@ -80,6 +83,24 @@ export function route() {
     totalLengthMm: result.totalLengthMm,
     ripupIterations: result.ripupIterations,
     drcViolations: drc.violations.length,
+  };
+}
+// Independent geometry/roundtrip check, outside the timed benchmark.
+export function routeEvidence() {
+  const libs = big.b.embeddedLibraries;
+  const result = routeOnce();
+  const net = result.project.board.signals[0];
+  const before = analyzeDrc(result.project, libs);
+  const reopened = parseBoardXml(serializeBoardToXml(result.project, libs));
+  const project = { ...result.project, board: reopened.board, netClasses: reopened.netClasses,
+    classClearanceMatrix: reopened.classClearanceMatrix };
+  const after = analyzeDrc(project, reopened.embeddedLibraries);
+  return {
+    wires: net.wires, vias: net.vias,
+    padLayers: collectCopperContacts(result.project.board, libs)
+      .filter(c => c.signal === net.name && c.padKey).map(c => ({ pad: c.padKey, x: c.x, y: c.y, layers: c.layers })),
+    airwires: before.airwires.length, drc: before.violations.length,
+    reimportAirwires: after.airwires.length, reimportDrc: after.violations.length,
   };
 }
 export const save = () => saveProjectToCloud('bench', big.project, big.libraries);

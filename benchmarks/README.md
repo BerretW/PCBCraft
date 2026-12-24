@@ -48,4 +48,21 @@ Samostatná pravidla pro [pokrytí testy](../docs/TESTING.md) a [datovou kompati
 
 `npm run bench:exram -- low 0 0.35` měří první variantu; další volitelné argumenty jsou effort, index varianty (od nuly), krok mřížky v mm a váha prokovu (výchozí 14). Např. `npm run bench:exram -- medium 2 0.35` měří otočenou V/H variantu; `npm run bench:exram -- medium 2 0.254 14` měří stejnou variantu s jemnější mřížkou. Potřebuje Chromium jako ostatní browserové testy; lze použít `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH`. Používaný vstup je příloha desky z #23; routování se před měřením odstraní, pravidla a geometrie zůstanou. Výstup JSON obsahuje referenční desku, airwires před/po, nové DRC nálezy, délku, prokovy a kontrolu po opětovném importu XML. Nejde o měření EAGLE samotného.
 
-Automatický regresní test `tests/exram-routing.test.mjs` ověřuje první Low variantu a Medium V/H při mřížce 0,254 mm v Chromium (spouští jej `npm test`). Výsledky před a po jsou v [exram-results.md](exram-results.md).
+Automatický regresní test `tests/exram-routing.test.mjs` ověřuje první Low variantu, Medium V/H a plně propojenou Medium Omni bus při mřížce 0,254 mm v Chromium (spouští jej `npm test`). Výsledky před a po jsou v [exram-results.md](exram-results.md).
+
+
+## Záměrná změna geometrické reference — Project65 N$6
+
+Po závěrečné optimalizaci prokovů (#23) se geometrická reference `route` změnila. `LED5:A` je průchozí pad na (51,435; 47,625) mm, `R12:1` top SMD na (51,435; 53,325) mm. Nový výsledek je jediný přímý spoj na vrstvě Top, šířka 0,1524 mm, bez prokovu. Samostatný test `tests/autorouter-benchmark.test.mjs` ověřuje skutečné vrstvy padů, propojenost, nulové DRC a EAGLE XML reimport.
+
+Před (main `0e4f9db`):
+```json
+{"routed":1,"airwires":0,"wires":2,"vias":1,"totalLengthMm":5.73,"ripupIterations":0,"drcViolations":0}
+```
+
+Po:
+```json
+{"routed":1,"airwires":0,"wires":1,"vias":0,"totalLengthMm":5.7,"ripupIterations":0,"drcViolations":0}
+```
+
+Upravena je pouze záměrně změněná geometrie `wires`, `vias`, `totalLengthMm`. Časové limity a všechny ostatní reference zůstávají nezměněny.
