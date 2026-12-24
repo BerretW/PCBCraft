@@ -108,7 +108,7 @@ jobs:
           echo "digest_ref=$digest_ref" >> "$GITHUB_OUTPUT"
       - name: Publish the same validated image to Docker Hub
         env:
-          HUB_USER: ${{ vars.DOCKERHUB_USERNAME }}
+          HUB_USER: berretw01
           HUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
           TAGS: ${{ steps.publish.outputs.tags }}
         run: |

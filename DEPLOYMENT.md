@@ -37,7 +37,7 @@ Změna zdroje šablon může nahradit výchozí katalog. Pokud jej chcete zachov
 
 ### Volitelné nastavení
 
-- `PCBCRAFT_IMAGE` určuje celý název image. Výchozí je `ghcr.io/berretw/pcbcraft:dev`. U publikovaného zrcadla na Docker Hubu lze zadat `docker.io/DOCKER_ID/pcbcraft:dev` se skutečným Docker ID vydavatele. Pro předvídatelnou verzi použijte zveřejněný tag `sha-…`.
+- `PCBCRAFT_IMAGE` určuje celý název image. Výchozí je `ghcr.io/berretw/pcbcraft:dev`. U publikovaného zrcadla na Docker Hubu lze zadat `docker.io/berretw01/pcbcraft:dev`. Pro předvídatelnou verzi použijte zveřejněný tag `sha-…`.
 - `PCBCRAFT_LOG_SETUP_CODE` je ve výchozím stavu `false`. Jen pokud nemáte konzoli a logy jsou soukromé, můžete před prvním startem zvolit `true`. Pak v **Logs** aplikace vyhledejte poslední řádek `PCBCraft setup code`. Kdokoli s přístupem k logům včetně jejich vzdálených kopií může použít platný kód. Po dokončení přestane platit. Vypněte volbu a nesdílejte logy.
 - Pro aktualizaci zachovejte stejný Stack a svazky, zvolte požadovaný tag a opětovné stažení image při aktualizaci Stacku. Pro návrat vyberte předchozí konkrétní tag. Portainer nespouští `update.sh`, automatická obnova z tohoto skriptu se proto nepoužije.
 
