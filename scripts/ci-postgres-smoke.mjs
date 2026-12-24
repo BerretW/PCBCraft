@@ -12,12 +12,13 @@ assert.equal(process.env.DATABASE_URL, undefined);
 const base = 'http://127.0.0.1:3004';
 const account = { displayName: 'CI', email: 'ci@example.invalid', password: 'throwaway-smoke-password' };
 let session = {};
-async function request(path, method = 'GET', body) {
+async function request(path, method = 'GET', body, expectedStatus) {
   const res = await fetch(base + path, {
     method, redirect: 'error', headers: { 'content-type': 'application/json', 'x-requested-with': 'XMLHttpRequest', ...session },
     body: body && JSON.stringify(body),
   });
-  assert.ok(res.ok, `${method} ${path}: HTTP ${res.status}`);
+  if (expectedStatus !== undefined) assert.equal(res.status, expectedStatus);
+  else assert.ok(res.ok, `${method} ${path}: HTTP ${res.status}`);
   return { data: await res.json(), cookie: res.headers.get('set-cookie')?.split(';')[0] };
 }
 const project = {
@@ -28,10 +29,7 @@ assert.equal((await request('/api/auth/setup')).data.setupRequired, phase === 's
 if (phase === 'setup') {
   const settings = { ...account, publicUrl: 'https://pcbcraft-ci.invalid', confirmOrigin: true,
     githubClientId: 'fixture-client', githubClientSecret: randomBytes(20).toString('hex') };
-  const refused = await fetch(base + '/api/auth/setup', { method: 'POST',
-    headers: { 'content-type': 'application/json', 'x-requested-with': 'XMLHttpRequest' },
-    body: JSON.stringify(settings) });
-  assert.equal(refused.status, 403);
+  await request('/api/auth/setup', 'POST', settings, 403);
   Object.assign(account, settings, { setupCode: (await readFile('/tmp/pcbcraft-setup-code', 'utf8')).trim() });
 }
 const auth = await request(`/api/auth/${phase === 'setup' ? 'setup' : 'login'}`, 'POST', account);

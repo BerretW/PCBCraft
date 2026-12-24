@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Čistá instalace přes install.sh a průvodce pro adresu, povinné údaje GitHub OAuth a účet správce. Migrace 003 ukládá Client Secret šifrovaně.
+
 - GHCR po kontrolách main, stabilní tagy po schválení, produkční Compose a aktualizace s kontrolou zdraví a návratem předchozího image.
 
 - Nová hlášení se třídí pomocí štítků. Postup pro výběr oprav a regresní testy je v [návodu](docs/AI_ISSUES.md).
