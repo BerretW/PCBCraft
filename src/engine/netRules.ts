@@ -597,6 +597,7 @@ export function resolveLegalAutorouterConfig(
     skipPolygonNets: routeConfig.skipPolygonNets,
     respectBoardOutline: routeConfig.respectBoardOutline,
     optimizeTraces: routeConfig.optimizeTraces,
+    wholeBoardRecovery: routeConfig.wholeBoardRecovery,
     traceStyle: routeConfig.traceStyle,
     handDrawnCurvature: routeConfig.handDrawnCurvature,
   };

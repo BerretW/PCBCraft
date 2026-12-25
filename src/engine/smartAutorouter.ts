@@ -5571,9 +5571,26 @@ export function solveSingleVariant(
       let patchIdCounter = 0;
       let patchDrc = runRoutingDrc(finalProject);
 
-      for (let pRound = 0; pRound < 2 && patchAirwires.length > 0; pRound++) {
+      // A hard connection can require an escape far beyond either local box.
+      // Single-variant callers can explicitly trade more memory and time for
+      // one extra pass. Keep the two existing fast passes and all acceptance checks.
+      const extended = cfg.wholeBoardRecovery && numLayers === 2 && mainOutline?.length &&
+        activeLayers.includes(1) && activeLayers.includes(16) && topDir !== 'off' && botDir !== 'off';
+      // Use physical bounds, not the padded main grid or off-board labels.
+      const bounds = { minX: Infinity, minY: Infinity, maxX: -Infinity, maxY: -Infinity };
+      if (extended) for (const ring of mainOutline) for (const p of ring) {
+        bounds.minX = Math.min(bounds.minX, p.x);
+        bounds.minY = Math.min(bounds.minY, p.y);
+        bounds.maxX = Math.max(bounds.maxX, p.x);
+        bounds.maxY = Math.max(bounds.maxY, p.y);
+      }
+      for (let pRound = 0; pRound < (extended ? 3 : 2) && patchAirwires.length > 0; pRound++) {
+        const wholeBoard = pRound === 2;
+        if (wholeBoard && patchAirwires.length > 12) break;
+        // Reserve scarce cross-board corridors for the longest gaps first.
+        const order = wholeBoard ? -1 : 1;
         patchAirwires.sort(
-          (a, b) => Math.hypot(a.x2 - a.x1, a.y2 - a.y1) - Math.hypot(b.x2 - b.x1, b.y2 - b.y1)
+          (a, b) => order * (Math.hypot(a.x2 - a.x1, a.y2 - a.y1) - Math.hypot(b.x2 - b.x1, b.y2 - b.y1))
         );
 
         for (let ai = 0; ai < patchAirwires.length; ai++) {
@@ -5614,10 +5631,10 @@ export function solveSingleVariant(
               : awLen <= 20
               ? 12
               : 28;
-          const rawMinX = Math.max(minX, Math.min(aw.x1, aw.x2) - margin);
-          const rawMaxX = Math.min(maxX, Math.max(aw.x1, aw.x2) + margin);
-          const rawMinY = Math.max(minY, Math.min(aw.y1, aw.y2) - margin);
-          const rawMaxY = Math.min(maxY, Math.max(aw.y1, aw.y2) + margin);
+          const rawMinX = wholeBoard ? bounds.minX : Math.max(minX, Math.min(aw.x1, aw.x2) - margin);
+          const rawMaxX = wholeBoard ? bounds.maxX : Math.min(maxX, Math.max(aw.x1, aw.x2) + margin);
+          const rawMinY = wholeBoard ? bounds.minY : Math.max(minY, Math.min(aw.y1, aw.y2) - margin);
+          const rawMaxY = wholeBoard ? bounds.maxY : Math.min(maxY, Math.max(aw.y1, aw.y2) + margin);
           const boxW = Math.max(4, rawMaxX - rawMinX);
           const boxH = Math.max(4, rawMaxY - rawMinY);
           const maxLocCells =
@@ -5636,7 +5653,7 @@ export function solveSingleVariant(
                 : awLen <= 55
                   ? 0.127
                   : 0.165;
-          const locStep = Math.min(0.28, Math.max(baseLocStep, Math.sqrt((boxW * boxH) / maxLocCells)));
+          const locStep = wholeBoard ? 0.05 : Math.min(0.28, Math.max(baseLocStep, Math.sqrt((boxW * boxH) / maxLocCells)));
 
           // Phase-align local grid directly to aw.x1, aw.y1 so fine-pitch SMD pads have 0.000mm snap error!
           const bMinX = aw.x1 - Math.ceil((aw.x1 - rawMinX) / locStep) * locStep;
@@ -5645,7 +5662,10 @@ export function solveSingleVariant(
           const locRows = Math.ceil((rawMaxY - bMinY) / locStep) + 1;
           const locLayerSize = locCols * locRows;
           const locTotalCells = locLayerSize * numLayers;
-          if (locTotalCells > 420000 || locCols < 4 || locRows < 4) continue;
+          // 11 bytes/cell plus one via byte per XY and a capped heap.
+          // Never silently coarsen the last pass on a larger board.
+          const cellLimit = wholeBoard ? 24_000_000 : 420_000;
+          if (!Number.isSafeInteger(locTotalCells) || locTotalCells > cellLimit || locCols < 4 || locRows < 4) continue;
 
           const lToGx = (x: number) => Math.max(0, Math.min(locCols - 1, Math.round((x - bMinX) / locStep)));
           const lToGy = (y: number) => Math.max(0, Math.min(locRows - 1, Math.round((y - bMinY) / locStep)));
@@ -5704,7 +5724,7 @@ export function solveSingleVariant(
                 return index === undefined ? mask : mask | (1 << index);
               }, 0) }))
               .filter(a => a.mask !== 0);
-            if (candidates.length <= 240) return candidates;
+            if (wholeBoard || candidates.length <= 240) return candidates;
             return candidates.sort((a, b) => Math.hypot(a.x - x, a.y - y) - Math.hypot(b.x - x, b.y - y)).slice(0, 240);
           };
           const startAnchors = localAnchors(aw.x1, aw.y1, aw.routingAnchors?.start);
@@ -5745,7 +5765,19 @@ export function solveSingleVariant(
 
             // Stamp foreign pads & holes
             for (const p of localPads) {
-              if (p.sigId === sigId) continue;
+              if (p.sigId === sigId) {
+                // A wire can tap its own pad, but don't drill through it.
+                if (wholeBoard) {
+                  const gap = vr + 0.05;
+                  const gx1 = lToGx(p.x + p.rx + gap), gy1 = lToGy(p.y + p.ry + gap);
+                  for (let gy = lToGy(p.y - p.ry - gap); gy <= gy1; gy++) {
+                    for (let gx = lToGx(p.x - p.rx - gap); gx <= gx1; gx++) {
+                      if (obstaclePointDistance(p, lToWx(gx), lToWy(gy)) < gap) locViaBlk[gy * locCols + gx] = 1;
+                    }
+                  }
+                }
+                continue;
+              }
               const pName = p.sigId > 0 ? workingSignals[p.sigId - 1]?.name || '' : '';
               const baseClr =
                 p.kind === 'hole' ? drcClr.drillClearanceMm : p.kind === 'smd' ? drcClr.smdWireMm : drcClr.wirePadMm;
@@ -5867,6 +5899,9 @@ export function solveSingleVariant(
               }
             }
 
+            // Match isSegmentClean's extra margin during the long search so
+            // that a shortcut beside a restrict edge survives exact validation.
+            const restrictRadius = wholeBoard ? hw + 0.25 * Math.max(clearance, sigRules.clearanceMm) : hw;
             // Stamp restrict zones inside local box
             if (restrictZones.length > 0) {
               for (const z of restrictZones) {
@@ -5902,7 +5937,7 @@ export function solveSingleVariant(
                 } else {
                   continue;
                 }
-                const zRad = Math.max(hw, vr) + 0.05;
+                const zRad = Math.max(restrictRadius, vr) + 0.05;
                 if (
                   zMaxX + zRad < bMinX ||
                   zMinX - zRad > bMaxX ||
@@ -5923,7 +5958,7 @@ export function solveSingleVariant(
                     if ((z.blocksVias || z.blocksTop || z.blocksBottom || z.layer === 46) && pointTouchesRestrictZone(wx, wy, vr, z)) {
                       locViaBlk[rowOff + gx] = 1;
                     }
-                    if (pointTouchesRestrictZone(wx, wy, hw, z)) {
+                    if (pointTouchesRestrictZone(wx, wy, restrictRadius, z)) {
                       for (let lIdx = 0; lIdx < numLayers; lIdx++) {
                         const lNum = activeLayers[lIdx];
                         if (z.layer === 46 || (lNum === 1 && z.blocksTop) || (lNum === 16 && z.blocksBottom)) {
@@ -5937,7 +5972,7 @@ export function solveSingleVariant(
             }
 
             // Clean pad-centerline escape carve-out for start/end own pads (enables 0.5mm USB-C & VBUS straight exit!)
-            for (const p of ownEndPads) {
+            for (const p of wholeBoard ? [] : ownEndPads) {
               const gx0 = lToGx(p.x - p.rx * 0.5);
               const gx1 = lToGx(p.x + p.rx * 0.5);
               const gy0 = lToGy(p.y - p.ry * 0.5);
@@ -6018,6 +6053,7 @@ export function solveSingleVariant(
               for (let lIdx = 0; lIdx < numLayers; lIdx++) {
                 if (!(ea.mask & (1 << lIdx))) continue;
                 const idx = lIdx * locLayerSize + egy * locCols + egx;
+                if (wholeBoard && (locObs[idx] || !(allowedMask & (1 << lIdx)))) continue;
                 locObs[idx] = 0;
                 locGoal[idx] = 1;
                 endAnchorByCell.set(idx, ea);
@@ -6045,6 +6081,7 @@ export function solveSingleVariant(
               for (let lIdx = 0; lIdx < numLayers; lIdx++) {
                 if (!(sa.mask & (1 << lIdx))) continue;
                 const idx = lIdx * locLayerSize + sgy * locCols + sgx;
+                if (wholeBoard && (locObs[idx] || !(allowedMask & (1 << lIdx)))) continue;
                 locObs[idx] = 0;
                 startAnchorByCell.set(idx, sa);
                 if (locG[idx] > 0) {
@@ -6054,85 +6091,90 @@ export function solveSingleVariant(
               }
             }
 
-            const locViaCost = Math.max(6, Math.round(1.6 / locStep));
-            const maxLocExp = Math.min(locTotalCells, 110000);
+            const locViaCost = Math.max(6, Math.round((wholeBoard ? 5 : 1.6) / locStep));
+            const maxLocExp = wholeBoard ? locTotalCells : Math.min(locTotalCells, 110000);
             let locExp = 0;
             let foundGoal = -1;
 
-            while (hSize > 0 && locExp < maxLocExp) {
-              const curr = lPop();
-              if (locClosed[curr]) continue;
-              locClosed[curr] = 1;
-              locExp++;
-              if (locGoal[curr]) {
-                foundGoal = curr;
-                break;
-              }
-              const cL = (curr / locLayerSize) | 0;
-              const rem = curr - cL * locLayerSize;
-              const cy = (rem / locCols) | 0;
-              const cx = rem - cy * locCols;
-              const cG = locG[curr];
-              const lOff = cL * locLayerSize;
-              let prevDx = 0;
-              let prevDy = 0;
-              const prev = locParent[curr];
-              if (prev >= 0 && ((prev / locLayerSize) | 0) === cL) {
-                const prevRem = prev - cL * locLayerSize;
-                const prevY = (prevRem / locCols) | 0;
-                const prevX = prevRem - prevY * locCols;
-                prevDx = cx - prevX;
-                prevDy = cy - prevY;
-              }
+            // Keep the search loop small enough for JIT compilation. Compare
+            // costs at stored precision on large grids to avoid queueing ties.
+            const searchRecoveryGrid = () => {
+              while (hSize > 0 && locExp < maxLocExp) {
+                const curr = lPop();
+                if (locClosed[curr]) continue;
+                locClosed[curr] = 1;
+                locExp++;
+                if (locGoal[curr]) {
+                  foundGoal = curr;
+                  break;
+                }
+                const cL = (curr / locLayerSize) | 0;
+                const rem = curr - cL * locLayerSize;
+                const cy = (rem / locCols) | 0;
+                const cx = rem - cy * locCols;
+                const cG = locG[curr];
+                const lOff = cL * locLayerSize;
+                let prevDx = 0;
+                let prevDy = 0;
+                const prev = locParent[curr];
+                if (prev >= 0 && ((prev / locLayerSize) | 0) === cL) {
+                  const prevRem = prev - cL * locLayerSize;
+                  const prevY = (prevRem / locCols) | 0;
+                  const prevX = prevRem - prevY * locCols;
+                  prevDx = cx - prevX;
+                  prevDy = cy - prevY;
+                }
 
-              for (let d = 0; d < 8; d++) {
-                const nx = cx + DIRS[d].dx;
-                const ny = cy + DIRS[d].dy;
-                if (nx < 0 || nx >= locCols || ny < 0 || ny >= locRows) continue;
-                if (directionalRoutingRegions.length && !isRegionalTraceDirectionAllowed(
-                  directionalRoutingRegions, lToWx(cx), lToWy(cy), lToWx(nx), lToWy(ny)
-                )) continue;
-                const nIdx = lOff + ny * locCols + nx;
-                if (locClosed[nIdx] || locObs[nIdx] === 1) continue;
-                if (d >= 4) {
-                  // Prevent diagonal corner cutting through blocked orthogonal neighbors
-                  if (
-                    locObs[lOff + cy * locCols + nx] === 1 ||
-                    locObs[lOff + ny * locCols + cx] === 1
-                  ) {
-                    continue;
+                for (let d = 0; d < 8; d++) {
+                  const nx = cx + DIRS[d].dx;
+                  const ny = cy + DIRS[d].dy;
+                  if (nx < 0 || nx >= locCols || ny < 0 || ny >= locRows) continue;
+                  if (directionalRoutingRegions.length && !isRegionalTraceDirectionAllowed(
+                    directionalRoutingRegions, lToWx(cx), lToWy(cy), lToWx(nx), lToWy(ny)
+                  )) continue;
+                  const nIdx = lOff + ny * locCols + nx;
+                  if (locClosed[nIdx] || locObs[nIdx] === 1) continue;
+                  if (d >= 4) {
+                    // Prevent diagonal corner cutting through blocked orthogonal neighbors
+                    if (
+                      locObs[lOff + cy * locCols + nx] === 1 ||
+                      locObs[lOff + ny * locCols + cx] === 1
+                    ) {
+                      continue;
+                    }
+                  }
+                  let nG = cG + DIRS[d].baseCost;
+                  if ((prevDx !== 0 || prevDy !== 0) &&
+                    (prevDx !== DIRS[d].dx || prevDy !== DIRS[d].dy)) {
+                    const previousLength = Math.hypot(prevDx, prevDy);
+                    const nextLength = Math.hypot(DIRS[d].dx, DIRS[d].dy);
+                    const cosine = (prevDx * DIRS[d].dx + prevDy * DIRS[d].dy) / (previousLength * nextLength);
+                    nG += 0.95 * (1 - cosine);
+                  }
+                  if ((wholeBoard ? Math.fround(nG) : nG) < locG[nIdx]) {
+                    locG[nIdx] = nG;
+                    locParent[nIdx] = curr;
+                    lPush(nIdx, nG + lHeur(nx, ny) * 1.28);
                   }
                 }
-                let nG = cG + DIRS[d].baseCost;
-                if ((prevDx !== 0 || prevDy !== 0) &&
-                  (prevDx !== DIRS[d].dx || prevDy !== DIRS[d].dy)) {
-                  const previousLength = Math.hypot(prevDx, prevDy);
-                  const nextLength = Math.hypot(DIRS[d].dx, DIRS[d].dy);
-                  const cosine = (prevDx * DIRS[d].dx + prevDy * DIRS[d].dy) / (previousLength * nextLength);
-                  nG += 0.95 * (1 - cosine);
-                }
-                if (nG < locG[nIdx]) {
-                  locG[nIdx] = nG;
-                  locParent[nIdx] = curr;
-                  lPush(nIdx, nG + lHeur(nx, ny) * 1.28);
-                }
-              }
 
-              if (numLayers >= 2 && locViaBlk[cy * locCols + cx] === 0) {
-                for (let oL = 0; oL < numLayers; oL++) {
-                  if (oL === cL) continue;
-                  if (!(allowedMask & (1 << oL))) continue;
-                  const vIdx = oL * locLayerSize + cy * locCols + cx;
-                  if (locClosed[vIdx] || locObs[vIdx] === 1) continue;
-                  const nG = cG + locViaCost;
-                  if (nG < locG[vIdx]) {
-                    locG[vIdx] = nG;
-                    locParent[vIdx] = curr;
-                    lPush(vIdx, nG + lHeur(cx, cy) * 1.28);
+                if (numLayers >= 2 && locViaBlk[cy * locCols + cx] === 0) {
+                  for (let oL = 0; oL < numLayers; oL++) {
+                    if (oL === cL) continue;
+                    if (!(allowedMask & (1 << oL))) continue;
+                    const vIdx = oL * locLayerSize + cy * locCols + cx;
+                    if (locClosed[vIdx] || locObs[vIdx] === 1) continue;
+                    const nG = cG + locViaCost;
+                    if ((wholeBoard ? Math.fround(nG) : nG) < locG[vIdx]) {
+                      locG[vIdx] = nG;
+                      locParent[vIdx] = curr;
+                      lPush(vIdx, nG + lHeur(cx, cy) * 1.28);
+                    }
                   }
                 }
               }
-            }
+            };
+            searchRecoveryGrid();
 
             if (foundGoal < 0) continue;
 

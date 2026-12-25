@@ -421,6 +421,8 @@ export interface EagleRouteConfig {
   skipPolygonNets?: boolean;
   respectBoardOutline?: boolean;
   optimizeTraces?: boolean;
+  /** Expensive, opt-in last pass for a few remaining two-layer connections. */
+  wholeBoardRecovery?: boolean;
   traceStyle?: AutorouterTraceStyle;
   handDrawnCurvature?: number; // 0.2..1.0 organic rounding / bowing intensity
 }

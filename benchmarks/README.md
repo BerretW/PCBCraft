@@ -79,6 +79,33 @@ Vstup: `example data/SBC_65C02_IRQ_BigBoard_v11-2-2.brd`, 77 součástek, 151 s�
 
 Skutečný požadovaný a použitý krok jsou zaznamenány v `routingGrid`. Na této desce bylo 0,254 mm (10 mil), 469 515 buněk na vrstvu. Původní referenční směrování má 282 prokovů, 17 910,16 mm vodičů. Porovnání kvality zůstává otevřené; první plně překontrolovaná varianta bez polygonů má 70 otevřených spojů a po rozlití mědi 67 (výchozí deska po samotných polygonech 513). 491 prokovů, 14 571,35 mm; nula nových DRC měděných chyb a nula podlimitních šířek/vrtání. Existující nález `DRC-DIMENSION JP1` není opravou umístění komponent skryt. Lepší varianty vyžadují plnou kontrolu po rozlití mědi.
 
+### Volitelné doroutování posledních spojů
+
+Pro srovnání použijte dvakrát stejný rozpracovaný výstup PCBCraftu. Předchozí trasy zůstávají chráněné. Výsledek bez rozlití a následnou kontrolu s rozlitím měřte zvlášť.
+
+```sh
+npm run bench:bigboard -- low 0 0.254 70 /tmp/local.brd trace-only /tmp/partial.brd
+npm run bench:bigboard -- low 0 0.254 70 /tmp/whole.brd trace-only-whole-board /tmp/partial.brd
+npm run bench:bigboard -- --verify /tmp/whole.brd trace-only
+npm run bench:bigboard -- --verify /tmp/whole.brd
+```
+
+Volba `whole-board` zapne `wholeBoardRecovery` pro jednu variantu. Po obou místních průchodech může následovat jediný průchod přes fyzický obrys na mřížce 0,05 mm. Hlavní mřížka zůstává 0,254 mm. Přídavný průchod potřebuje uzavřený obrys, aktivní Top i Bottom a nejvýše 12 zbývajících spojů. Použije všechny dostupné koncové body obou měděných ostrůvků, zachová blokace i u vývodů a vyhne se novému vrtání do vlastních plošek. Každý přijatý spoj musí snížit počet nepropojených částí dané sítě a projít kontrolou nových chyb.
+
+Při více než 24 milionech buněk dohromady na obou vrstvách se tento průchod vynechá. Poblíž limitu mohou samotná pracovní pole vyžadovat přibližně 270 MiB a výpočet trvat několik minut. Proto se volba v editoru automaticky nezapíná. Návrat k místnímu hledání provedete vynecháním `whole-board`.
+
+Regresní test v `tests/routing-restrict.test.mjs` ověřuje průchod mezi dvěma zakázanými oblastmi více než 28 mm od původní spojnice a zachování chráněného úseku. Další test mění třídu +5 V a ověřuje odmítnutí takového srovnání. Při interpretaci výstupu `--verify` odpovídá `before` desce bez cest a prokovů. Počet otevřených spojů vstupního mezivýsledku zjistíte samostatným `--verify` na tomto souboru.
+
+Měření na stejném rozpracovaném vstupu BigBoard po lokální opravě u J3 (8 otevřených spojů, 713 prokovů, 17 474,08 mm). Soubor není součástí repozitáře. SHA-256 vstupu je `affac1d0ce02ff547cbc8c1ee7bc899a85cacb0a3507e9cb246741166e362080`. Node 24.24.0, Chromium 158.0.8127.0, parametry podle příkazů výše. Hodnoty jsou po exportu a opětovném načtení bez rozlití polygonů.
+
+| Metoda | Zbývající spoje | Nové chyby DRC | Prokovy | Délka |
+| --- | ---: | ---: | ---: | ---: |
+| Místní hledání | 7 | 0 | 716 | 17 650,90 mm |
+| Pokus přes celý obrys od krátkých spojů | 1 | 0 | 751 | 18 620,90 mm |
+| Celý obrys od dlouhých spojů | 0 | 0 | 762 | 18 826,25 mm |
+
+Dokončený průchod trval přibližně 203 s. Jde o doroutování, nikoli výsledek od prázdné desky. Vstup i výstup obsahují původní nález JP1. Přísnější nezávislý geometrický přepočet našel u obou stejných 92 dvojic pod odstupem 6 mil a tři konflikty vrtání ve starších trasách. Obnovení chrání tuto měď před změnou. Samotné nulové airwires proto nestačí jako podklad pro výrobu. Samostatná vyčištěná varianta s pomocnými úpravami mimo tento benchmark má 599 prokovů, 17 469,55 mm a žádný z těchto konfliktů. Další automatická optimalizace a kontrola starších tras zůstává otevřená v #23.
+
 ### Změna geometrické reference — PicoVGA
 
 Opravy rozlišení spravovaných a místních knihoven, explicitních tříd a geometrie dlouhých průchozích padů mění skutečnou měď i DRC. Původní plochy: 6204,39 / 6126,52 mm² (26 / 13 ostrůvků), nově 6199,53 / 6094,96 mm² (stejný počet ostrůvků). Původních 47 DRC nálezů (22 WP, 2 WS, 4 copper-dimension, 19 drill); nově 36 (13 WS, 4 copper-dimension, 19 drill), stále nula airwires. Regresní testy kontrolují přesnou geometrii dlouhých padů, třídy a import duplicitních knihoven i kontinuitu mědi při dlaždicovém offsetu. Změna samotného počtu nálezů není důkazem bezchybnosti referenční DPS a vyžaduje review. Časové limity ani referenční N$6 se nemění.

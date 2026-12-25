@@ -5,7 +5,7 @@ import { resolveLegalAutorouterConfig, resolveSignalRules } from '../../src/engi
 
 // Use the full BigBoard fixture and its DRU. Keep the attached routing as a
 // reference, but strip wires/vias for the reproduction. No EAGLE install needed.
-export function routeBigBoard(xml, { effort = 'medium', variantIndex = 0, routingGridMm = 0.254, viaCost = 14, deferPolygons = false, skipPolygonNets = false, backbone = false, optimizeTraces = true, resumeXml } = {}) {
+export function routeBigBoard(xml, { effort = 'medium', variantIndex = 0, routingGridMm = 0.254, viaCost = 14, deferPolygons = false, skipPolygonNets = false, backbone = false, optimizeTraces = true, wholeBoardRecovery = false, resumeXml } = {}) {
   const b = parseBoardXml(xml);
   const reference = {
     id: 'bigboard', name: 'BigBoard v11-2-2', description: '', eagleVersion: '9.6.2',
@@ -20,7 +20,7 @@ export function routeBigBoard(xml, { effort = 'medium', variantIndex = 0, routin
   const resumed = resumeXml ? parseBoardXml(resumeXml) : undefined;
   const input = resumed ? {...reference, board: {...reference.board, signals: clean.board.signals.map(s => {
     const previous = resumed.board.signals.find(p => p.name === s.name);
-    if (!previous || JSON.stringify(previous.contactrefs) !== JSON.stringify(s.contactrefs)) throw Error('Resume board netlist differs for ' + s.name);
+    if (!previous || (previous.netClass ?? 0) !== (s.netClass ?? 0) || JSON.stringify(previous.contactrefs) !== JSON.stringify(s.contactrefs)) throw Error('Resume board netlist differs for ' + s.name);
     return {...s, wires: previous.wires, vias: previous.vias};
   })}} : clean;
   console.log('Parsed full BigBoard; measuring unrouted fixture before starting solver');
@@ -31,7 +31,7 @@ export function routeBigBoard(xml, { effort = 'medium', variantIndex = 0, routin
     clearanceMm: clean.board.drc.minClearanceMm, viaDrillMm: 0.381, viaDiameterMm: 0.7874,
     viaShape: 'round', viaCost, topDirection: '|', bottomDirection: '-',
     activeCopperLayers: [1,16], ripupExisting: false, skipPolygonNets,
-    respectBoardOutline: true, optimizeTraces,
+    respectBoardOutline: true, optimizeTraces, wholeBoardRecovery,
   });
   const spec = buildAutorouterVariants(cfg)[variantIndex];
   if (backbone && spec) spec.ordering = "backbone-first";
@@ -61,7 +61,7 @@ export function routeBigBoard(xml, { effort = 'medium', variantIndex = 0, routin
     return result;
   },{narrowWires:0,smallDrills:0});
   return {
-    ruleAudit, outputXml, deferPolygons, skipPolygonNets, backbone, optimizeTraces, resumed: Boolean(resumed), effort, variant: spec.id, routingGridMm, viaCost,
+    ruleAudit, outputXml, deferPolygons, skipPolygonNets, backbone, optimizeTraces, wholeBoardRecovery, resumed: Boolean(resumed), effort, variant: spec.id, routingGridMm, viaCost,
     elements: reference.board.elements.length,
     signals: reference.board.signals.length,
     reference: {

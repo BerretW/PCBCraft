@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Autorouter (#23) má v benchmarku BigBoard volitelné doroutování přes celý obrys. Když po místních pokusech zbývá nejvýše 12 spojů na dvou vrstvách, může hledat průchod i mimo dosavadní okna na mřížce 0,05 mm. Výchozí režim zůstává stejný. Ověření a obnovení desky teď kontroluje také přiřazení tříd sítí včetně napájení.
+
 - Autorouter (#23, rozpracováno): respektuje explicitní výchozí třídu 0, skutečnou velikost 10mil mřížky v paměťovém rozpočtu, geometrii dlouhých padů a oddělené měděné ostrůvky na různých vrstvách. Import rozlišuje stejně pojmenované spravované a místní knihovny, DRC identifikuje konkrétní kolidující objekty a benchmark BigBoard sleduje propojenost i znovu načtený export. Plošný offset polygonů se zpracovává po dlaždicích. Předchozí EXRAM 48/48 nebylo legální (36 podlimitních šířek a 115 podlimitních vrtání); úplné doroutování BigBoard i EXRAM a redukce prokovů zůstávají otevřené.
 
 - Autorouter (#23): závěrečná grafová optimalizace zkracuje běžné dvouvrstvé trasy a odstraňuje přechody mezi vrstvami pouze po kontrole propojenosti a DRC. EXRAM Medium Omni bus při mřížce 0,254 mm: 48/48, 119 → 115 prokovů, 2425,15 → 2422,84 mm, bez nových DRC i po exportu/importu. Referenčních 26 prokovů zatím nedosaženo.

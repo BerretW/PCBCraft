@@ -466,3 +466,38 @@ test('autorouter only permits applying completed variants verified by final DRC'
   assert.equal(isAutorouterVariantApplicable({ ...valid, report: undefined }), false);
   assert.equal(isAutorouterVariantApplicable(null), false);
 });
+
+test('opt-in whole-board recovery reaches a narrow passage beyond both local windows', () => {
+  const { project, library } = polygonRoutingFixture();
+  const b = project.board;
+  b.signals[0].polygons = [];
+  b.heightMm = 60;
+  const corners = [[0,0],[40,0],[40,60],[0,60]];
+  b.plainWires = corners.map(([x1,y1], i) => {
+    const [x2,y2] = corners[(i+1)%4];
+    return { id: 'edge'+i, layer: 20, x1,y1,x2,y2,width:0 };
+  });
+  // The only channel is more than 28 mm away from the straight connection.
+  b.plainRects = [41,42].flatMap(layer => [
+    { id: 'lower'+layer, layer, x1: 17, x2: 23, y1: -1, y2: 51.04 },
+    { id: 'upper'+layer, layer, x1: 17, x2: 23, y1: 51.46, y2: 61 },
+  ]);
+  const fixed = { id:'fixed', x1:8, x2:11, y1:15, y2:15, width:0.254, layer:1 };
+  b.signals[0].wires = [fixed];
+  const config = {
+    effort:'low', routingGridMm:0.5, traceWidthMm:0.254, clearanceMm:0.2,
+    topDirection:'*', bottomDirection:'*', activeCopperLayers:[1,16],
+    viaShape:'round', viaCost:14, viaDrillMm:0.35, viaDiameterMm:0.7,
+    optimizeTraces:false, ripupExisting:false, respectBoardOutline:true,
+  };
+  const solve = opts => solveSingleVariant(project, [library], opts, buildAutorouterVariants(opts)[0]);
+  const before = structuredClone(project);
+  const local = solve(config);
+  const result = solve({...config, wholeBoardRecovery:true});
+  assert.equal(local.unroutedCount, 1);
+  assert.equal(result.unroutedCount, 0);
+  assert.equal(result.drcCopperViolations, 0);
+  assert.deepEqual(result.project.board.signals[0].wires.find(w => w.id === 'fixed'), fixed);
+  assert.ok(result.project.board.signals[0].wires.some(w => w.y2 > 51));
+  assert.deepEqual(project, before);
+});

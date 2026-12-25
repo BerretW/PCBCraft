@@ -22,7 +22,7 @@ if (args[0] === '--verify') {
   if (!['low','medium','high','ultra'].includes(effort) || !Number.isInteger(variantIndex) ||
       variantIndex < 0 || !Number.isFinite(routingGridMm) || routingGridMm <= 0 ||
       !Number.isFinite(viaCost) || viaCost <= 0) {
-    throw Error('Usage: npm run bench:bigboard -- [effort] [variant index] [grid mm] [via cost] [output.brd] [trace-only|skip-planes|no-opt (combine with hyphens)] [earlier PCBCraft result.brd]');
+    throw Error('Usage: npm run bench:bigboard -- [effort] [variant index] [grid mm] [via cost] [output.brd] [trace-only|skip-planes|no-opt|whole-board (combine with hyphens)] [earlier PCBCraft result.brd]');
   }
   const resumeXml = resumePath ? await readFile(resumePath, 'utf8') : undefined;
   const { browser, page } = await openHarness(new URL('../tests/support/bigboard-routing.mjs', import.meta.url));
@@ -32,7 +32,7 @@ if (args[0] === '--verify') {
     const metrics = await page.evaluate(({ xml, options }) => cad.routeBigBoard(xml, options), {
       xml, options: { effort, variantIndex, routingGridMm, viaCost, deferPolygons: mode.includes('trace-only'),
         skipPolygonNets: mode.includes('skip-planes'), backbone: mode.includes('backbone'),
-        optimizeTraces: !mode.includes('no-opt'), resumeXml },
+        optimizeTraces: !mode.includes('no-opt'), wholeBoardRecovery: mode.includes('whole-board'), resumeXml },
     });
     const { outputXml, ...report } = metrics;
     if (outputPath) await writeFile(outputPath, outputXml);
