@@ -4,8 +4,8 @@ import { createSampleProject } from '../src/data/sampleProject.ts';
 import { EAGLE_DRU_PRESETS, parseEagleDruFile, resolveEagleDruConstraints, serializeEagleDruFile } from '../src/engine/eagleDru.ts';
 import { serializeBoardToXml } from '../src/engine/eagleXml.ts';
 import { runSmartAutorouterSync } from '../src/engine/smartAutorouter.ts';
-import { resolveLegalAutorouterConfig } from '../src/engine/netRules.ts';
-import { buildAdaptiveRoutingPlan, compareBusSignalNames, getRoutingBusKey, pointToPadShapeDistance, resolvePadGeometry, resolveSmdGeometry, resolveViaGeometry, segmentToPadShapeDistance, selectAdaptiveRoutingStep } from '../src/engine/routingGeometry.ts';
+import { resolveLegalAutorouterConfig, resolveSignalRules } from '../src/engine/netRules.ts';
+import { buildAdaptiveRoutingPlan, buildSteinerIslands, routingGridBudgetFloor, obstaclePointDistance, obstacleSegmentDistance, compareBusSignalNames, getRoutingBusKey, pointToPadShapeDistance, resolvePadGeometry, resolveSmdGeometry, resolveViaGeometry, segmentToPadShapeDistance, selectAdaptiveRoutingStep } from '../src/engine/routingGeometry.ts';
 
 const source = [
   'description[en] = <b>Four layers</b>\\n<p>Example &amp; test</p>',
@@ -179,4 +179,53 @@ test('bus-aware ordering preserves explicit groups and individual signal rules',
   assert.equal(getRoutingBusKey('SPI_MOSI', 'SPI_BUS'), 'group:SPI_BUS');
   assert.ok(compareBusSignalNames('D0', 'D7') < 0);
   assert.ok(compareBusSignalNames('SPI_MISO', 'SPI_MOSI', 'SPI_BUS', 'SPI_BUS') < 0);
+});
+
+test('BigBoard 10 mil grid is not coarsened by medium effort when memory allows', () => {
+  // Actual BigBoard occupied bounds plus margins, on a two-layer stackup.
+  const step = routingGridBudgetFloor(205, 141, 0.254, 240000, 1400000, 2);
+  assert.ok(step <= 0.254 + 1e-8, String(step));
+  const manyLayers = routingGridBudgetFloor(205, 141, 0.254, 240000, 1400000, 16);
+  assert.ok(manyLayers > 0.254);
+  assert.ok((Math.ceil(205/manyLayers)+3)*(Math.ceil(141/manyLayers)+3)*16 <= 1400000);
+});
+test('explicit default class is a manufacturing floor even with smaller UI and per-net overrides', () => {
+  const project = createSampleProject();
+  project.board.drc = {...project.board.drc, minTraceWidthMm: 0.1524, minDrillMm: 0.35, minClearanceMm: 0.1524};
+  project.netClasses = [{...project.netClasses[0], widthMm: 0.254, clearanceMm: 0.381,
+    viaDrillMm: 0.508, viaDiameterMm: 0.9144}];
+  project.schematic.nets = [];
+  project.board.signals = [{name:'EXRAM', netClass:0, wires:[], vias:[], polygons:[], contactrefs:[]}];
+  project.netRuleOverrides = {EXRAM: {signalName:'EXRAM', widthMm:0.15, clearanceMm:0.15, viaDrillMm:0.35, viaDiameterMm:0.6}};
+  const r = resolveSignalRules(project, 'EXRAM', {traceWidthMm:0.15,clearanceMm:0.15,viaDrillMm:0.35,viaDiameterMm:0.6});
+  assert.equal(r.hasExplicitClass,true);
+  assert.equal(r.widthMm,0.254);
+  assert.equal(r.clearanceMm,0.381);
+  assert.equal(r.viaDrillMm,0.508);
+  assert.ok(r.viaDiameterMm >= 0.9144);
+});
+test('long pad copper uses a capsule and exact segment distance, including rotations', () => {
+  const project = createSampleProject();
+  const drc = {...project.board.drc, eagleParams:{rlMinPadTop:'10mil',psElongationLong:'100'}};
+  const el = {id:'e',name:'U',library:'test',packageName:'test',value:'',x:0,y:0,rot:90,mirrored:false};
+  const g = resolvePadGeometry({name:'1',x:0,y:0,drill:0.8,diameter:1.308,diameterAuto:false,shape:'long'},el,drc);
+  assert.ok(Math.abs(g.rx-0.654)<1e-8);
+  assert.ok(Math.abs(g.ry-1.308)<1e-8);
+  const p = {...g,padGeometry:g};
+  assert.ok(obstaclePointDistance(p,1,0)>0.34);
+  assert.equal(obstaclePointDistance(p,0,1.1),0);
+  // Long segment crosses a pad far from any uniformly sampled endpoint.
+  assert.equal(obstacleSegmentDistance(p,-100,0.7,99,0.7),0);
+  assert.ok(obstacleSegmentDistance(p,0.9,-100,0.9,100)>0.24);
+});
+
+test('Steiner topology never merges across layers without real plated copper or across a narrow gap', () => {
+  const wire = (id, x1,y1,x2,y2,layer) => ({id,x1,y1,x2,y2,layer,width:0.1524});
+  const wires=[wire('top',0,0,10,0,1),wire('bottom',5,-5,5,5,16),wire('gap',0,0.3,10,0.3,1)];
+  const mask=layer=>layer===1?1:2;
+  const unconnected=buildSteinerIslands(wires,[],mask);
+  assert.deepEqual([...unconnected(0,0,1)],[0]);
+  assert.deepEqual([...unconnected(5,5,2)],[1]);
+  const connected=buildSteinerIslands(wires,[{x:5,y:0,rx:0.1,ry:0.1,isRound:true,layerMask:3}],mask);
+  assert.deepEqual([...connected(0,0,1)],[0,1]);
 });

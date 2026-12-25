@@ -66,3 +66,19 @@ Po:
 ```
 
 Upravena je pouze záměrně změněná geometrie `wires`, `vias`, `totalLengthMm`. Časové limity a všechny ostatní reference zůstávají nezměněny.
+
+## BigBoard (#23): měření realistické dvouvrstvé desky
+
+```sh
+npm run bench:bigboard -- low 0 0.254 70 /tmp/bigboard-pass1.brd trace-only
+npm run bench:bigboard -- medium 3 0.254 14 /tmp/bigboard-pass2.brd trace-only /tmp/bigboard-pass1.brd
+npm run bench:bigboard -- --verify /tmp/bigboard-pass2.brd
+```
+
+Vstup: `example data/SBC_65C02_IRQ_BigBoard_v11-2-2.brd`, 77 součástek, 151 sítí, 587 spojení padů bez polygonů. Z referenční desky se odstraní všechny vodiče a prokovy; umístění, pravidla a netlist zůstanou zachovány. Volitelný poslední argument obnoví dříve vygenerovanou variantu PCBCraftu. Nepoužívejte původní trasovanou desku jako vstup obnovení. Režim `trace-only` dočasně vypíná polygonovou měď; export obnovuje původní definice polygonů. **Teprve `--verify` bez trace-only kontroluje plnou desku s polygony**. Otevřené spoje nejsou akceptovatelný výrobní výsledek, ani když nevzniknou nové DRC nálezy.
+
+Skutečný požadovaný a použitý krok jsou zaznamenány v `routingGrid`. Na této desce bylo 0,254 mm (10 mil), 469 515 buněk na vrstvu. Původní referenční směrování má 282 prokovů, 17 910,16 mm vodičů. Porovnání kvality zůstává otevřené; první plně překontrolovaná varianta bez polygonů má 70 otevřených spojů a po rozlití mědi 67 (výchozí deska po samotných polygonech 513). 491 prokovů, 14 571,35 mm; nula nových DRC měděných chyb a nula podlimitních šířek/vrtání. Existující nález `DRC-DIMENSION JP1` není opravou umístění komponent skryt. Lepší varianty vyžadují plnou kontrolu po rozlití mědi.
+
+### Změna geometrické reference — PicoVGA
+
+Opravy rozlišení spravovaných a místních knihoven, explicitních tříd a geometrie dlouhých průchozích padů mění skutečnou měď i DRC. Původní plochy: 6204,39 / 6126,52 mm² (26 / 13 ostrůvků), nově 6199,53 / 6094,96 mm² (stejný počet ostrůvků). Původních 47 DRC nálezů (22 WP, 2 WS, 4 copper-dimension, 19 drill); nově 36 (13 WS, 4 copper-dimension, 19 drill), stále nula airwires. Regresní testy kontrolují přesnou geometrii dlouhých padů, třídy a import duplicitních knihoven i kontinuitu mědi při dlaždicovém offsetu. Změna samotného počtu nálezů není důkazem bezchybnosti referenční DPS a vyžaduje review. Časové limity ani referenční N$6 se nemění.

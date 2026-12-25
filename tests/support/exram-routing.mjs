@@ -1,7 +1,7 @@
 import { parseBoardXml, serializeBoardToXml } from '../../src/engine/eagleXml.ts';
 import { analyzeDrc } from '../../src/engine/eagleCadOps.ts';
 import { buildAutorouterVariants, solveSingleVariant, newRoutingViolations } from '../../src/engine/smartAutorouter.ts';
-import { resolveLegalAutorouterConfig } from '../../src/engine/netRules.ts';
+import { resolveLegalAutorouterConfig, resolveSignalRules } from '../../src/engine/netRules.ts';
 
 // Use the actual placed board and DRU from #23. Keep the attached routing as a
 // reference, but strip wires/vias for the reproduction. No EAGLE install needed.
@@ -33,7 +33,15 @@ export function routeExram(xml, { effort = 'low', variantIndex = 0, routingGridM
   const reimport = parseBoardXml(serializeBoardToXml(result.project, libs));
   const reopened = { ...result.project, board: reimport.board, netClasses: reimport.netClasses, classClearanceMatrix: reimport.classClearanceMatrix };
   const reopenedAnalysis = analyzeDrc(reopened, reimport.embeddedLibraries);
+  const widthsAndDrills = (p) => p.board.signals.reduce((counts, signal) => {
+    const rules = resolveSignalRules(p, signal.name);
+    counts.narrowWires += signal.wires.filter(w => w.width + 0.00005 < rules.widthMm).length;
+    counts.smallDrills += signal.vias.filter(v => v.drill + 0.00005 < rules.viaDrillMm).length;
+    return counts;
+  }, { narrowWires: 0, smallDrills: 0 });
   return {
+    ruleAudit: widthsAndDrills(result.project),
+    reimportRuleAudit: widthsAndDrills(reopened),
     effort, variant: spec.id, routingGridMm, viaCost,
     elements: reference.board.elements.length,
     signals: reference.board.signals.length,

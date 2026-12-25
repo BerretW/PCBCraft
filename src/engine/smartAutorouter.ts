@@ -40,7 +40,7 @@ import {
 import { applyHandDrawnStyleToBoard } from './handDrawnTraces';
 import { applyRegionalWidths, findViaRoutingRegion, getRoutingRegions, isRegionalTraceDirectionAllowed, regionalTraceStyle } from './routingRegions';
 import { boardOutline, collectCopperContacts, COPPER_SCALE, intersectCopper, offsetCopper, wireCopper } from './copperPour';
-import { buildAdaptiveRoutingPlan, compareBusSignalNames, pointToPadShapeDistance, resolvePadGeometry, resolveSmdGeometry, resolveViaGeometry, segmentToPadShapeDistance } from './routingGeometry';
+import { buildAdaptiveRoutingPlan, buildSteinerIslands, compareBusSignalNames, obstaclePointDistance, obstacleSegmentDistance, routingGridBudgetFloor, type ResolvedPadGeometry, resolvePadGeometry, resolveSmdGeometry, resolveViaGeometry } from './routingGeometry';
 
 // ============================================================================
 // Intelligent Multi-Variant PathFinder Rip-Up & Reroute PCB AutoRouter
@@ -66,6 +66,7 @@ interface PadObstacle {
   isRound?: boolean;
   shape?: EaglePad['shape'];
   rotationDeg?: number;
+  padGeometry?: ResolvedPadGeometry;
   element?: string;
   padName?: string;
 }
@@ -91,7 +92,7 @@ export interface VariantSpec {
   label: string;
   topDirection: EagleRouteConfig['topDirection'];
   bottomDirection: EagleRouteConfig['bottomDirection'];
-  ordering: 'short-first' | 'bus-grouped' | 'congested-first' | 'long-first';
+  ordering: 'short-first' | 'backbone-first' | 'bus-grouped' | 'congested-first' | 'long-first';
   viaCostMult: number;
   strategyLabel: string;
 }
@@ -562,13 +563,13 @@ export function buildAutorouterVariants(cfg: EagleRouteConfig): VariantSpec[] {
       strategyLabel: 'Minimalizace prokovů na 2 vrstvách',
     },
     {
-      id: 'var_long_power',
-      label: 'Varianta 6: Dlouhé & Napájecí první',
-      topDirection: '-',
-      bottomDirection: '|',
-      ordering: 'long-first',
-      viaCostMult: 0.85,
-      strategyLabel: 'Dlouhé páteřní spoje + PathFinder',
+      id: 'var_backbone',
+      label: 'Varianta 6: Páteře sběrnic + Rip-Up',
+      topDirection: '|',
+      bottomDirection: '-',
+      ordering: 'backbone-first',
+      viaCostMult: 1.85,
+      strategyLabel: 'Přímé paralelní páteře před odbočkami',
     },
     {
       id: 'var_ultra_omni_short',
@@ -907,8 +908,9 @@ export function solveSingleVariant(
       padObstacles.push({
         x: resolved.x,
         y: resolved.y,
-        rx: r,
-        ry: r,
+        rx: resolved.rx,
+        ry: resolved.ry,
+        padGeometry: resolved,
         layerMask: allLayersMask,
         sigId,
         kind: 'pad',
@@ -971,7 +973,7 @@ export function solveSingleVariant(
   const rawSpanX = Math.max(10, maxX - minX);
   const rawSpanY = Math.max(10, maxY - minY);
   const boardAreaMm2 = rawSpanX * rawSpanY;
-  const userGridMm = cfg.routingGridMm || 0.35;
+  const userGridMm = cfg.routingGridMm || 0.254;
   componentPitches.sort((a, b) => a - b);
   const dominantPadPitch =
     componentPitches.length > 0 ? componentPitches[Math.floor(componentPitches.length * 0.5)] : minPadPitch;
@@ -1003,11 +1005,7 @@ export function solveSingleVariant(
   // Keep full per-layer grid resolution on 2L and 4L boards (never coarsen a 4L board to a 0.635mm grid!).
   // Only gently cap per-layer cells on 6L–16L boards so total TypedArray memory stays fast and bounded.
   const totalCellCap = isUltraFineGrid ? 2200000 : 1400000;
-  const maxCellsPerLayer = Math.max(
-    40000,
-    Math.min(baseBudget, Math.floor(totalCellCap / Math.max(1, numLayers)))
-  );
-  const minStepForBudget = Math.sqrt(boardAreaMm2 / maxCellsPerLayer);
+  const minStepForBudget = routingGridBudgetFloor(rawSpanX, rawSpanY, userGridMm, baseBudget, totalCellCap, numLayers);
 
   // On compact boards with fine-pitch SMD (<= 0.68mm e.g. USB-C), auto-refine grid to 0.10mm;
   // on large mixed boards (> 100cm2) dominated by 2.54mm/1.27mm components, pick a 1.27mm lattice divisor
@@ -1033,7 +1031,7 @@ export function solveSingleVariant(
     // A lattice adjustment may improve packing, but must not silently make the
     // selected grid coarser. Only the memory budget can require a larger step.
     const maxStep = Math.max(userGridMm, rawStep);
-    const feasible = pitchDivisors.filter((cand) => cand + 0.015 >= rawStep && cand <= maxStep + 1e-9);
+    const feasible = pitchDivisors.filter((cand) => cand + 0.015 >= rawStep && cand + 1e-9 >= minStepForBudget && cand <= maxStep + 1e-9);
     if (feasible.length > 0) {
       let bestCand = feasible[0];
       let bestQuantPitch = Math.ceil(estMinTracePitch / bestCand) * bestCand;
@@ -1184,7 +1182,8 @@ export function solveSingleVariant(
     sigId: number,
     isPad: boolean,
     isRound = false,
-    objClearanceMm = clearance
+    objClearanceMm = clearance,
+    obstacle?: PadObstacle
   ) => {
     const haloMargin = Math.max(0.08, objClearanceMm + minLegalTraceRadius - 0.012);
     const crowdMargin = haloMargin + step * 1.8;
@@ -1200,7 +1199,7 @@ export function solveSingleVariant(
       for (let gx = gx0; gx <= gx1; gx++) {
         const wx = toWorldX(gx);
         const dxAbs = Math.abs(wx - cx);
-        const distFromShape = useCircular
+        const distFromShape = obstacle?.padGeometry ? obstaclePointDistance(obstacle, wx, wy) : useCircular
           ? Math.max(0, Math.hypot(dxAbs, dyAbs) - rx)
           : Math.hypot(Math.max(0, dxAbs - rx), dyBox);
         const idx = cellIdx(layerIdx, gx, gy);
@@ -1252,10 +1251,13 @@ export function solveSingleVariant(
   const shKey = (bx: number, by: number) => ((bx + 4096) << 14) | (by + 4096);
   const padHash = new Map<number, PadObstacle[]>();
   for (const p of padObstacles) {
-    const objClr = p.kind === 'hole' ? drillClr : p.kind === 'smd' ? smdWireClr : wirePadClr;
+    const baseObjClr = p.kind === 'hole' ? drillClr : p.kind === 'smd' ? smdWireClr : wirePadClr;
+    const pClass = p.sigId > 0 ? resolveSignalRules(baseProject, workingSignals[p.sigId - 1].name, cfg).netClassId : undefined;
+    const objClr = pClass !== undefined && baseProject.netClasses?.length
+      ? getClassPairClearanceMm(baseProject, 0, pClass, baseObjClr) : baseObjClr;
     for (let lIdx = 0; lIdx < numLayers; lIdx++) {
       if (p.layerMask & (1 << lIdx)) {
-        stampFixedBox(lIdx, p.x, p.y, p.rx, p.ry, p.sigId, p.kind !== 'hole', Boolean(p.isRound), objClr);
+        stampFixedBox(lIdx, p.x, p.y, p.rx, p.ry, p.sigId, p.kind !== 'hole', Boolean(p.isRound), objClr, p);
       }
     }
     const bx0 = Math.floor((p.x - p.rx) / SH_CELL);
@@ -1583,7 +1585,7 @@ export function solveSingleVariant(
   const getEndpointLayerMask = (x: number, y: number, sigId: number): number => {
     let mask = 0;
     for (const p of padObstacles) {
-      if (p.sigId === sigId && Math.hypot(p.x - x, p.y - y) <= Math.max(p.rx, p.ry, 0.45) + 0.2) {
+      if (p.sigId === sigId && obstaclePointDistance(p,x,y) <= 0.0005) {
         mask |= p.layerMask;
       }
     }
@@ -1591,10 +1593,13 @@ export function solveSingleVariant(
     const sig = workingSignals[sigId - 1];
     if (sig) {
       for (const v of sig.vias) {
-        if (Math.hypot(v.x - x, v.y - y) < 0.45) mask |= allLayersMask;
+        if (Math.hypot(v.x - x, v.y - y) <= v.diameter/2+0.0005) {
+          const [lo,hi]=v.extent.split('-').map(Number);
+          for(let idx=0;idx<activeLayers.length;idx++) if(activeLayers[idx]>=lo&&activeLayers[idx]<=hi) mask|=1<<idx;
+        }
       }
       for (const w of sig.wires) {
-        if (Math.hypot(w.x1 - x, w.y1 - y) < 0.45 || Math.hypot(w.x2 - x, w.y2 - y) < 0.45) {
+        if (pointToSegmentDist(x,y,w.x1,w.y1,w.x2,w.y2) <= w.width/2+0.0005) {
           const lIdx = layerNumToIdx.get(w.layer);
           if (lIdx !== undefined) mask |= 1 << lIdx;
         }
@@ -1694,7 +1699,7 @@ export function solveSingleVariant(
   const getDesiredTraceWidth = (sigName: string, isPower: boolean): number => {
     const r = rulesBySigName.get(sigName);
     if (r) {
-      if (r.hasOverride || r.netClassId !== 0 || r.diffPair) {
+      if (r.hasOverride || r.hasExplicitClass || r.diffPair) {
         return Math.max(0.1, r.widthMm);
       }
     }
@@ -1782,6 +1787,17 @@ export function solveSingleVariant(
       return a.length - b.length;
     }
 
+    if (spec.ordering === 'backbone-first') {
+      const trunkRank = (t: ConnectionTask) => {
+        const count = workingSignals[t.sigId - 1]?.contactrefs.length ?? 0;
+        const aligned = Math.min(Math.abs(t.x2 - t.x1), Math.abs(t.y2 - t.y1)) <= step * 0.6;
+        return count >= 4 && aligned ? 2 : aligned ? 1 : 0;
+      };
+      const rankA = trunkRank(a), rankB = trunkRank(b);
+      if (rankA !== rankB) return rankB - rankA;
+      if (rankA === 2) return b.length - a.length || compareBusSignalNames(a.sigName, b.sigName);
+      return a.length - b.length;
+    }
     if (spec.ordering === 'short-first') {
       return a.length - b.length;
     }
@@ -1910,7 +1926,7 @@ export function solveSingleVariant(
     const wideTrackExtraRadius = Math.max(0, traceWidth / 2 - minLegalTraceRadius);
     const needsExactWidePadCheck =
       wideTrackExtraRadius > 0.04 &&
-      Boolean(taskRules.hasOverride || taskRules.netClassId !== 0 || taskRules.diffPair || traceWidth > signalTraceWidth + 0.04);
+      Boolean(taskRules.hasOverride || taskRules.hasExplicitClass || taskRules.diffPair || traceWidth > signalTraceWidth + 0.04);
     const taskRasterClr = Math.max(taskRules.effectiveClearanceMm, getRasterClearanceForClass(taskRules.netClassId));
     const reqDynSpanMm = traceWidth / 2 + taskRasterClr + baseTraceRadius + 0.008;
     const wideDynOffsets: Array<{ dx: number; dy: number }> = [];
@@ -2020,9 +2036,7 @@ export function solveSingleVariant(
                 const dyAbs = Math.abs(wyCell - p.y);
                 if (dxAbs > p.rx + reqDist || dyAbs > p.ry + reqDist) continue;
                 const distFromShape =
-                  p.isRound && Math.abs(p.rx - p.ry) < 0.05
-                    ? Math.max(0, Math.hypot(dxAbs, dyAbs) - p.rx)
-                    : Math.hypot(Math.max(0, dxAbs - p.rx), Math.max(0, dyAbs - p.ry));
+                  obstaclePointDistance(p, wxCell, wyCell);
                 if (distFromShape < reqDist) return -1;
               }
             }
@@ -2184,124 +2198,23 @@ export function solveSingleVariant(
       }
     }
 
-    const startIslandSet = new Set<number>();
-    const endIslandSet = new Set<number>();
-    if (allSigWires.length > 0) {
-      const TOUCH_EPS = 0.45;
-      const wiresTouch = (a: EagleWire, b: EagleWire): boolean => {
-        const minAx = Math.min(a.x1, a.x2) - TOUCH_EPS;
-        const maxAx = Math.max(a.x1, a.x2) + TOUCH_EPS;
-        const minAy = Math.min(a.y1, a.y2) - TOUCH_EPS;
-        const maxAy = Math.max(a.y1, a.y2) + TOUCH_EPS;
-        const minBx = Math.min(b.x1, b.x2);
-        const maxBx = Math.max(b.x1, b.x2);
-        const minBy = Math.min(b.y1, b.y2);
-        const maxBy = Math.max(b.y1, b.y2);
-        if (maxBx < minAx || minBx > maxAx || maxBy < minAy || minBy > maxAy) return false;
-        return (
-          pointToSegmentDist(a.x1, a.y1, b.x1, b.y1, b.x2, b.y2) <= TOUCH_EPS ||
-          pointToSegmentDist(a.x2, a.y2, b.x1, b.y1, b.x2, b.y2) <= TOUCH_EPS ||
-          pointToSegmentDist(b.x1, b.y1, a.x1, a.y1, a.x2, a.y2) <= TOUCH_EPS ||
-          pointToSegmentDist(b.x2, b.y2, a.x1, a.y1, a.x2, a.y2) <= TOUCH_EPS
-        );
-      };
-
-      // Build lightweight spatial grid for O(W) island BFS when signal has many wires (e.g. GND / +5V)
-      const useWireHash = allSigWires.length > 24;
-      const wireCellMm = 4.0;
-      const wireBuckets = useWireHash ? new Map<number, number[]>() : null;
-      const wKey = (bx: number, by: number) => ((bx + 4096) << 14) | (by + 4096);
-      if (wireBuckets) {
-        for (let i = 0; i < allSigWires.length; i++) {
-          const w = allSigWires[i];
-          const bx0 = Math.floor((Math.min(w.x1, w.x2) - TOUCH_EPS) / wireCellMm);
-          const bx1 = Math.floor((Math.max(w.x1, w.x2) + TOUCH_EPS) / wireCellMm);
-          const by0 = Math.floor((Math.min(w.y1, w.y2) - TOUCH_EPS) / wireCellMm);
-          const by1 = Math.floor((Math.max(w.y1, w.y2) + TOUCH_EPS) / wireCellMm);
-          for (let by = by0; by <= by1; by++) {
-            for (let bx = bx0; bx <= bx1; bx++) {
-              const k = wKey(bx, by);
-              let arr = wireBuckets.get(k);
-              if (!arr) {
-                arr = [];
-                wireBuckets.set(k, arr);
-              }
-              arr.push(i);
-            }
-          }
-        }
-      }
-
-      const expandIsland = (seedX: number, seedY: number, targetSet: Set<number>, forbiddenSet?: Set<number>) => {
-        const queue: number[] = [];
-        if (wireBuckets) {
-          const bx0 = Math.floor((seedX - TOUCH_EPS) / wireCellMm);
-          const bx1 = Math.floor((seedX + TOUCH_EPS) / wireCellMm);
-          const by0 = Math.floor((seedY - TOUCH_EPS) / wireCellMm);
-          const by1 = Math.floor((seedY + TOUCH_EPS) / wireCellMm);
-          for (let by = by0; by <= by1; by++) {
-            for (let bx = bx0; bx <= bx1; bx++) {
-              const cand = wireBuckets.get(wKey(bx, by));
-              if (!cand) continue;
-              for (let ci = 0; ci < cand.length; ci++) {
-                const i = cand[ci];
-                if (targetSet.has(i) || forbiddenSet?.has(i)) continue;
-                const w = allSigWires[i];
-                if (pointToSegmentDist(seedX, seedY, w.x1, w.y1, w.x2, w.y2) <= TOUCH_EPS) {
-                  targetSet.add(i);
-                  queue.push(i);
-                }
-              }
-            }
-          }
-        } else {
-          for (let i = 0; i < allSigWires.length; i++) {
-            if (forbiddenSet?.has(i)) continue;
-            const w = allSigWires[i];
-            if (pointToSegmentDist(seedX, seedY, w.x1, w.y1, w.x2, w.y2) <= TOUCH_EPS) {
-              targetSet.add(i);
-              queue.push(i);
-            }
-          }
-        }
-        let qHead = 0;
-        while (qHead < queue.length) {
-          const curIdx = queue[qHead++];
-          const curW = allSigWires[curIdx];
-          if (wireBuckets) {
-            const bx0 = Math.floor((Math.min(curW.x1, curW.x2) - TOUCH_EPS) / wireCellMm);
-            const bx1 = Math.floor((Math.max(curW.x1, curW.x2) + TOUCH_EPS) / wireCellMm);
-            const by0 = Math.floor((Math.min(curW.y1, curW.y2) - TOUCH_EPS) / wireCellMm);
-            const by1 = Math.floor((Math.max(curW.y1, curW.y2) + TOUCH_EPS) / wireCellMm);
-            for (let by = by0; by <= by1; by++) {
-              for (let bx = bx0; bx <= bx1; bx++) {
-                const cand = wireBuckets.get(wKey(bx, by));
-                if (!cand) continue;
-                for (let ci = 0; ci < cand.length; ci++) {
-                  const j = cand[ci];
-                  if (targetSet.has(j) || forbiddenSet?.has(j)) continue;
-                  if (wiresTouch(curW, allSigWires[j])) {
-                    targetSet.add(j);
-                    queue.push(j);
-                  }
-                }
-              }
-            }
-          } else {
-            for (let j = 0; j < allSigWires.length; j++) {
-              if (targetSet.has(j) || forbiddenSet?.has(j)) continue;
-              if (wiresTouch(curW, allSigWires[j])) {
-                targetSet.add(j);
-                queue.push(j);
-              }
-            }
-          }
-        }
-      };
-
-      expandIsland(task.x1, task.y1, startIslandSet);
-      expandIsland(task.x2, task.y2, endIslandSet, startIslandSet);
-    }
+    const allSigVias = [...(fixedViasBySig.get(sigId) || [])];
+    if (sigActiveRecs) for (const rec of sigActiveRecs) if (rec.id !== task.id) allSigVias.push(...rec.vias);
+    const bridges = [
+      ...padObstacles.filter(p => p.sigId === sigId),
+      ...allSigVias.map(v => ({ x:v.x,y:v.y,rx:v.diameter/2,ry:v.diameter/2,isRound:v.shape !== 'square',
+        layerMask: activeLayers.reduce((mask,layer,idx) => {
+          const [lo,hi]=v.extent.split('-').map(Number);
+          return layer>=lo&&layer<=hi ? mask|(1<<idx) : mask;
+        },0) })),
+    ];
+    const islandAt = buildSteinerIslands(allSigWires,bridges,layer => {
+      const idx=layerNumToIdx.get(layer);
+      return idx===undefined?0:1<<idx;
+    });
+    const startIslandSet = islandAt(task.x1,task.y1,task.startMask);
+    const endIslandSet = islandAt(task.x2,task.y2,task.endMask);
+    for(const i of startIslandSet) endIslandSet.delete(i);
 
     const validEndMask = task.endMask & (taskAllowedMask | endEscapeMask);
     const validStartMask = task.startMask & (taskAllowedMask | startEscapeMask);
@@ -2868,26 +2781,28 @@ export function solveSingleVariant(
 
   // Detect whether a routed track's Steiner T-junction endpoint was orphaned when a trunk track moved
   const hasOrphanedSteinerAnchor = (rec: RoutedTrackRecord, task: ConnectionTask): boolean => {
-    const isAnchorValid = (pt: { x: number; y: number }, origX: number, origY: number): boolean => {
-      if (Math.hypot(pt.x - origX, pt.y - origY) <= 0.45) return true;
-      const fixedWires = fixedWiresBySig.get(rec.sigId) || [];
-      for (let i = 0; i < fixedWires.length; i++) {
-        const fw = fixedWires[i];
-        if (pointToSegmentDist(pt.x, pt.y, fw.x1, fw.y1, fw.x2, fw.y2) <= 0.45) return true;
+    const isAnchorValid = (pt: { x:number;y:number }, origX:number, origY:number, origMask:number):boolean => {
+      let mask=0;
+      for(const w of rec.wires) if(pointToSegmentDist(pt.x,pt.y,w.x1,w.y1,w.x2,w.y2)<=w.width/2+0.0005) {
+        const idx=layerNumToIdx.get(w.layer); if(idx!==undefined)mask|=1<<idx;
       }
-      const sigRecs = recordsBySigId.get(rec.sigId);
-      if (sigRecs) {
-        for (const other of sigRecs) {
-          if (other.id === rec.id) continue;
-          for (let i = 0; i < other.wires.length; i++) {
-            const w = other.wires[i];
-            if (pointToSegmentDist(pt.x, pt.y, w.x1, w.y1, w.x2, w.y2) <= 0.45) return true;
-          }
-        }
+      for(const v of rec.vias)if(Math.hypot(pt.x-v.x,pt.y-v.y)<=v.diameter/2+0.0005)mask|=allLayersMask;
+      if(!mask)return false;
+      if((mask&origMask)&&Math.hypot(pt.x-origX,pt.y-origY)<=0.0005)return true;
+      if(padObstacles.some(p=>p.sigId===rec.sigId&&(p.layerMask&mask)&&obstaclePointDistance(p,pt.x,pt.y)<=rec.width/2+0.0005))return true;
+      const connectedTo = (w:EagleWire) => {
+        const idx=layerNumToIdx.get(w.layer);
+        return idx!==undefined&&(mask&(1<<idx))&&pointToSegmentDist(pt.x,pt.y,w.x1,w.y1,w.x2,w.y2)<=(rec.width+w.width)/2+0.0005;
+      };
+      if((fixedWiresBySig.get(rec.sigId)||[]).some(connectedTo))return true;
+      if((fixedViasBySig.get(rec.sigId)||[]).some(v=>Math.hypot(pt.x-v.x,pt.y-v.y)<=(rec.width+v.diameter)/2+0.0005))return true;
+      for(const other of recordsBySigId.get(rec.sigId)||[]){
+        if(other.id===rec.id)continue;
+        if(other.wires.some(connectedTo)||other.vias.some(v=>Math.hypot(pt.x-v.x,pt.y-v.y)<=(rec.width+v.diameter)/2+0.0005))return true;
       }
       return false;
     };
-    return !isAnchorValid(rec.startPt, task.x1, task.y1) || !isAnchorValid(rec.endPt, task.x2, task.y2);
+    return !isAnchorValid(rec.startPt,task.x1,task.y1,task.startMask)||!isAnchorValid(rec.endPt,task.x2,task.y2,task.endMask);
   };
 
   // Initial pass (iteration 0): use PathFinder with presentFactor=2.2 so non-blocked nets
@@ -2897,8 +2812,11 @@ export function solveSingleVariant(
   for (const task of orderedTasks) {
     pass0Idx++;
     const desiredW = getDesiredTraceWidth(task.sigName, task.isPower);
-    const hasExplicitWidth = Boolean(task.rules.hasOverride || task.rules.netClassId !== 0 || task.rules.diffPair);
-    let rec = routeTaskAStar(task, true, presentFactor, desiredW, 'i0');
+    const hasExplicitWidth = Boolean(task.rules.hasOverride || task.rules.hasExplicitClass || task.rules.diffPair);
+    const backboneTask = spec.ordering === 'backbone-first' &&
+      Math.min(Math.abs(task.x2 - task.x1), Math.abs(task.y2 - task.y1)) <= step * 0.6;
+    let rec = backboneTask ? routeTaskAStar(task, false, presentFactor, desiredW, 'i0b') : null;
+    if (!rec) rec = routeTaskAStar(task, true, presentFactor, desiredW, 'i0');
     if (!rec && !hasExplicitWidth && desiredW > signalTraceWidth) {
       rec = routeTaskAStar(task, true, presentFactor, signalTraceWidth, 'i0f');
     }
@@ -2969,7 +2887,7 @@ export function solveSingleVariant(
       }
 
       const desiredW = getDesiredTraceWidth(task.sigName, task.isPower);
-      const hasExplicitWidth = Boolean(task.rules.hasOverride || task.rules.netClassId !== 0 || task.rules.diffPair);
+      const hasExplicitWidth = Boolean(task.rules.hasOverride || task.rules.hasExplicitClass || task.rules.diffPair);
       // In final 2 iterations, try strict conflict-free first before falling back to high-cost sharing
       let nextRec =
         iter >= maxRipupIters - 1
@@ -3012,7 +2930,7 @@ export function solveSingleVariant(
   let stillFailed: ConnectionTask[] = [];
   for (const task of remainingUnrouted) {
     const desiredW = getDesiredTraceWidth(task.sigName, task.isPower);
-    const hasExplicitWidth = Boolean(task.rules.hasOverride || task.rules.netClassId !== 0 || task.rules.diffPair);
+    const hasExplicitWidth = Boolean(task.rules.hasOverride || task.rules.hasExplicitClass || task.rules.diffPair);
     let rec = routeTaskAStar(task, false, 1, desiredW, 'leg');
     if (!rec && !hasExplicitWidth && desiredW > signalTraceWidth) {
       rec = routeTaskAStar(task, false, 1, signalTraceWidth, 'legf');
@@ -3047,7 +2965,7 @@ export function solveSingleVariant(
 
       const blockedDesiredW = getDesiredTraceWidth(blockedTask.sigName, blockedTask.isPower);
       const blockedHasExplicitW = Boolean(
-        blockedTask.rules.hasOverride || blockedTask.rules.netClassId !== 0 || blockedTask.rules.diffPair
+        blockedTask.rules.hasOverride || blockedTask.rules.hasExplicitClass || blockedTask.rules.diffPair
       );
 
       // Quick strict re-try first (previous blocker moves in this round often open a free corridor!)
@@ -3139,7 +3057,7 @@ export function solveSingleVariant(
           allRestored = false;
           break;
         }
-        const bHasExplicitW = Boolean(bTask.rules.hasOverride || bTask.rules.netClassId !== 0 || bTask.rules.diffPair);
+        const bHasExplicitW = Boolean(bTask.rules.hasOverride || bTask.rules.hasExplicitClass || bTask.rules.diffPair);
         const nextB =
           routeTaskAStar(bTask, false, 1, sb.width, `tbr${bRound}_${fi}`) ||
           (!bHasExplicitW && sb.width > signalTraceWidth
@@ -3393,9 +3311,7 @@ export function solveSingleVariant(
                 ? getClassPairClearanceMm(baseProject, rulesA.netClassId, rulesP.netClassId, basePadClr)
                 : basePadClr;
             const reqPadClr = isGuardMode ? 0.008 : Math.max(0.12, Math.max(minWireDist, classPadClr)) + 0.006;
-            const d = p.isRound
-              ? Math.max(0, pointToSegmentDist(p.x, p.y, x1, y1, x2, y2) - p.rx)
-              : segmentToBoxDist(x1, y1, x2, y2, p.x, p.y, p.rx, p.ry);
+            const d = obstacleSegmentDistance(p, x1, y1, x2, y2);
             if (d < r + reqPadClr) return false;
           }
         }
@@ -3613,7 +3529,7 @@ export function solveSingleVariant(
       }
     }
     const recRules = rulesBySigId.get(rec.sigId);
-    const hasExplicitRecW = Boolean(recRules && (recRules.hasOverride || recRules.netClassId !== 0 || recRules.diffPair));
+    const hasExplicitRecW = Boolean(recRules && (recRules.hasOverride || recRules.hasExplicitClass || recRules.diffPair));
     if (!geometricallySafe && !hasExplicitRecW && effectiveWidth > signalTraceWidth) {
       effectiveWidth = signalTraceWidth;
       geometricallySafe = true;
@@ -4457,7 +4373,7 @@ export function solveSingleVariant(
       for (let i = 0; i < padObstacles.length; i++) {
         const p = padObstacles[i];
         if (p.sigId === guardSigId || (lBit !== 0 && !(p.layerMask & lBit))) continue;
-        const d = segmentToBoxDist(gx1, gy1, gx2, gy2, p.x, p.y, p.rx, p.ry);
+        const d = obstacleSegmentDistance(p, gx1, gy1, gx2, gy2);
         if (d < guardW / 2 + clearance + 0.12) return false;
       }
       // Check foreign vias
@@ -4736,12 +4652,12 @@ export function solveSingleVariant(
   // Per-signal legal DRC floors (strictly matches runDrc so explicit NetClasses like 'power' are NEVER violated!)
   const getMinLegalWidth = (sigName: string): number => {
     const r = rulesBySigName.get(sigName);
-    const hasExplicit = Boolean(r && (r.hasOverride || r.netClassId !== 0 || r.diffPair));
+    const hasExplicit = Boolean(r && (r.hasOverride || r.hasExplicitClass || r.diffPair));
     return hasExplicit ? Math.max(minDrcWidth, r!.widthMm) : minDrcWidth;
   };
   const getMinLegalDrill = (sigName: string): number => {
     const r = rulesBySigName.get(sigName);
-    const hasExplicit = Boolean(r && (r.hasOverride || r.netClassId !== 0 || r.diffPair));
+    const hasExplicit = Boolean(r && (r.hasOverride || r.hasExplicitClass || r.diffPair));
     return hasExplicit ? Math.max(minDrcDrill, r!.viaDrillMm) : minDrcDrill;
   };
   const getMinLegalViaDia = (sigName: string): number => {
@@ -4858,9 +4774,9 @@ export function solveSingleVariant(
               const pClassId = pSigName ? (rulesBySigName.get(pSigName)?.netClassId ?? 0) : 0;
               const pairKey = `${Math.min(classIdA, pClassId)}:${Math.max(classIdA, pClassId)}`;
               const effReq =
-                p.kind === 'hole' || finalProject.classClearanceMatrix?.[pairKey] === undefined
-                  ? baseObjClr
-                  : Math.max(baseObjClr, finalProject.classClearanceMatrix[pairKey]);
+                p.kind === 'hole' ? baseObjClr
+                  : finalProject.netClasses?.length || finalProject.classClearanceMatrix?.[pairKey] !== undefined
+                    ? getPairReqMm(baseObjClr, sigName, pSigName) : baseObjClr;
               if (
                 Math.max(seg.x1, seg.x2) + hw + effReq < p.x - p.rx ||
                 Math.min(seg.x1, seg.x2) - hw - effReq > p.x + p.rx ||
@@ -4869,9 +4785,7 @@ export function solveSingleVariant(
               ) {
                 continue;
               }
-              const distFromPad = p.isRound
-                ? Math.max(0, pointToSegmentDist(p.x, p.y, seg.x1, seg.y1, seg.x2, seg.y2) - p.rx)
-                : segmentToBoxDist(seg.x1, seg.y1, seg.x2, seg.y2, p.x, p.y, p.rx, p.ry);
+              const distFromPad = obstacleSegmentDistance(p, seg.x1, seg.y1, seg.x2, seg.y2);
               const edgeClr = distFromPad - hw;
               const deficit = effReq - (edgeClr + DRC_TOL);
               if (deficit > maxDeficit) maxDeficit = deficit;
@@ -5170,9 +5084,7 @@ export function solveSingleVariant(
                       : drcClr.padViaMm;
                 const req = p.kind === 'hole' ? baseObjClr : getPairReqMm(baseObjClr, sig.name, pSigName);
                 if (Math.abs(vx - p.x) > vr + p.rx + req || Math.abs(vy - p.y) > vr + p.ry + req) continue;
-                const distFromPad = p.isRound
-                  ? Math.max(0, Math.hypot(vx - p.x, vy - p.y) - p.rx)
-                  : Math.hypot(Math.max(0, Math.abs(vx - p.x) - p.rx), Math.max(0, Math.abs(vy - p.y) - p.ry));
+                const distFromPad = obstaclePointDistance(p, vx, vy);
                 const def = req - (distFromPad - vr + DRC_TOL);
                 if (def > maxDef) maxDef = def;
               }
@@ -5288,25 +5200,28 @@ export function solveSingleVariant(
       let bestWire: { sig: EagleSignal; idx: number; dist: number } | null = null;
       let bestVia: { sig: EagleSignal; idx: number; dist: number } | null = null;
 
-      const candidateSignals = targetSigName
-        ? finalProject.board.signals.filter((s) => s.name === targetSigName)
-        : finalProject.board.signals;
+      const participants = viol.copperObjects;
+      const candidateSignals = participants
+        ? finalProject.board.signals.filter(s => participants.some(p=>p.signal===s.name))
+        : targetSigName
+          ? finalProject.board.signals.filter((s) => s.name === targetSigName)
+          : finalProject.board.signals;
       const searchSignals = candidateSignals.length > 0 ? candidateSignals : finalProject.board.signals;
 
       for (const sig of searchSignals) {
         for (let wi = 0; wi < sig.wires.length; wi++) {
           const w = sig.wires[wi];
-          if (preExistingWireIds.has(w.id)) continue;
+          if (preExistingWireIds.has(w.id) || (participants && !participants.some(p => p.signal === sig.name && p.kind === 'wire' && p.id === w.id))) continue;
           const d = pointToSegmentDist(vx, vy, w.x1, w.y1, w.x2, w.y2);
-          if (d <= 2.5 && (!bestWire || d < bestWire.dist)) {
+          if ((participants || d <= 2.5) && (!bestWire || d < bestWire.dist)) {
             bestWire = { sig, idx: wi, dist: d };
           }
         }
         for (let vi = 0; vi < sig.vias.length; vi++) {
           const v = sig.vias[vi];
-          if (preExistingViaIds.has(v.id)) continue;
+          if (preExistingViaIds.has(v.id) || (participants && !participants.some(p => p.signal === sig.name && p.kind === 'via' && p.id === v.id))) continue;
           const d = Math.hypot(vx - v.x, vy - v.y);
-          if (d <= 2.5 && (!bestVia || d < bestVia.dist)) {
+          if ((participants || d <= 2.5) && (!bestVia || d < bestVia.dist)) {
             bestVia = { sig, idx: vi, dist: d };
           }
         }
@@ -5469,7 +5384,7 @@ export function solveSingleVariant(
           rules: sigRules,
         };
         const desiredW = getDesiredTraceWidth(aw.signal, rTask.isPower);
-        const hasExplicitW = Boolean(sigRules.hasOverride || sigRules.netClassId !== 0 || sigRules.diffPair);
+        const hasExplicitW = Boolean(sigRules.hasOverride || sigRules.hasExplicitClass || sigRules.diffPair);
         const rec =
           routeTaskAStar(rTask, false, 1, desiredW, `p6r${ri}`) ||
           (!hasExplicitW && desiredW > signalTraceWidth
@@ -5511,9 +5426,7 @@ export function solveSingleVariant(
                     const pName = p.sigId > 0 ? workingSignals[p.sigId - 1]?.name || '' : '';
                     const baseClr = p.kind === 'hole' ? drcClr.drillClearanceMm : p.kind === 'smd' ? drcClr.smdViaMm : drcClr.padViaMm;
                     const req = p.kind === 'hole' ? baseClr : getPairReqMm(baseClr, sig.name, pName);
-                    const d = p.isRound
-                      ? Math.max(0, Math.hypot(v.x - p.x, v.y - p.y) - p.rx)
-                      : Math.hypot(Math.max(0, Math.abs(v.x - p.x) - p.rx), Math.max(0, Math.abs(v.y - p.y) - p.ry));
+                    const d = obstaclePointDistance(p, v.x, v.y);
                     if (d - vr < req + 0.004) {
                       clean = false;
                       break;
@@ -5605,9 +5518,7 @@ export function solveSingleVariant(
               const baseClr =
                 p.kind === 'hole' ? drcClr.drillClearanceMm : p.kind === 'smd' ? drcClr.smdViaMm : drcClr.padViaMm;
               const req = p.kind === 'hole' ? baseClr : getPairReqMm(baseClr, sigName, pName);
-              const d = p.isRound
-                ? Math.max(0, Math.hypot(vx - p.x, vy - p.y) - p.rx)
-                : Math.hypot(Math.max(0, Math.abs(vx - p.x) - p.rx), Math.max(0, Math.abs(vy - p.y) - p.ry));
+              const d = obstaclePointDistance(p, vx, vy);
               if (d - vr < req + 0.004) return false;
             }
           }
@@ -5850,9 +5761,7 @@ export function solveSingleVariant(
                 for (let gx = gx0; gx <= gx1; gx++) {
                   const wx = lToWx(gx);
                   const dxA = Math.abs(wx - p.x);
-                  const dist = p.isRound
-                    ? Math.max(0, Math.hypot(dxA, dyA) - p.rx)
-                    : Math.hypot(Math.max(0, dxA - p.rx), Math.max(0, dyA - p.ry));
+                  const dist = obstaclePointDistance(p, wx, wy);
                   if (dist < reqWClr) {
                     for (let lIdx = 0; lIdx < numLayers; lIdx++) {
                       if (p.layerMask & (1 << lIdx)) locObs[lIdx * locLayerSize + rowOff + gx] = 1;
@@ -5874,9 +5783,7 @@ export function solveSingleVariant(
                 for (let gx = vgx0; gx <= vgx1; gx++) {
                   const wx = lToWx(gx);
                   const dxA = Math.abs(wx - p.x);
-                  const dist = p.isRound
-                    ? Math.max(0, Math.hypot(dxA, dyA) - p.rx)
-                    : Math.hypot(Math.max(0, dxA - p.rx), Math.max(0, dyA - p.ry));
+                  const dist = obstaclePointDistance(p, wx, wy);
                   if (dist < reqVClr) locViaBlk[rowOff + gx] = 1;
                 }
               }
@@ -6586,14 +6493,14 @@ export function solveSingleVariant(
         2
       )} mm + 2× clearance ${effClr.toFixed(2)} mm = ${requiredCorridor.toFixed(2)} mm.`;
       suggestedFix =
-        'Snižte izolační mezeru (Clearance) na 0.15 mm (6 mil) a šířku vodiče na 0.15–0.20 mm.';
+        'Změňte umístění součástek nebo použijte jiný povolený kanál; pravidla DRU a třídy signálu zůstávají závazná.';
     } else if (step > 0.24) {
       causeCode = 'routing_grid_coarse';
       causeTitle = 'Hrubá routovací mřížka v hustém poli vývodů';
       causeDetail = `Krok mřížky (${step.toFixed(
         2
       )} mm) omezuje počet paralelních tras mezi piny konektorů/IC (${fromPin} → ${toPin}).`;
-      suggestedFix = 'Nastavte Routovací mřížku (Grid) na 0.20 mm (Ultra-jemná) a Clearance na 0.15 mm.';
+      suggestedFix = 'Zkuste jemnější routovací mřížku bez snižování pravidel DRU nebo třídy signálu.';
     } else if (blockerSignals.length >= 3) {
       causeCode = 'dense_pin_escape';
       causeTitle = 'Zablokovaný fanout (únik z pinu) v hustém pouzdře';
@@ -6601,7 +6508,7 @@ export function solveSingleVariant(
         ', '
       )}) a prokovy bez volného DRC-legálního únikového kanálu.`;
       suggestedFix =
-        'Spusťte Effort Ultra (26 Rip-Up iterací), snižte Clearance na 0.15 mm, nebo aktivujte 4 vrstvy mědi.';
+        'Zkuste vyšší Effort nebo přeroutování blokujících signálů; využijte další vrstvy pouze pokud je deska skutečně má.';
     }
 
     return {
@@ -6640,37 +6547,33 @@ export function solveSingleVariant(
   if (remainingAirwires.length > 0) {
     if (
       minPadPitch <= 0.68 &&
-      ((cfg.routingGridMm || 0.35) > 0.11 || (cfg.clearanceMm || 0.2) > 0.11 || (cfg.traceWidthMm || 0.254) > 0.13)
+      ((cfg.routingGridMm || 0.254) > 0.11 || (cfg.clearanceMm || 0.2) > 0.11 || (cfg.traceWidthMm || 0.254) > 0.13)
     ) {
       recommendations.push({
         id: 'rec_usbc_fine_pitch',
         priority: 'high',
-        title: 'Aktivovat režim USB-C / Fine-Pitch SMD (Grid 0.10 mm / 4 mil, Clearance 0.10 mm, Šířka 0.127 mm / 5 mil)',
+        title: 'Zkusit jemnější mřížku 0.10 mm (4 mil)',
         description:
-          `Detekovány jemné SMD plošky s roztečí ${minPadPitch.toFixed(2)} mm (např. USB-C / QFN / TQFP). Zjemnění mřížky na 0.10 mm (4 mil) a izolační mezery na 0.10 mm umožní vyvést vnitřní vývody při 100% dodržení DRC.`,
-        impactLabel: 'Odemkne vyvedení 0.50 mm USB-C a Fine-Pitch SMD konektorů',
+          `Detekovány jemné SMD plošky s roztečí ${minPadPitch.toFixed(2)} mm (např. USB-C / QFN / TQFP). Jemnější mřížka může umožnit vyvedení vnitřních vývodů, pouze pokud to dovolí stávající pravidla.`,
+        impactLabel: 'Přesnější hledání průchodu mezi piny',
         action: 'reduce_clearance',
         actionPayload: {
           routingGridMm: 0.1,
-          clearanceMm: 0.1,
-          traceWidthMm: Math.min(cfg.traceWidthMm || 0.254, 0.127),
-          viaDrillMm: Math.min(cfg.viaDrillMm || 0.35, 0.2),
-          viaDiameterMm: Math.min(cfg.viaDiameterMm || 0.7, 0.45),
+
         },
       });
-    } else if ((cfg.routingGridMm || 0.35) > 0.21 || (cfg.clearanceMm || 0.2) > 0.16) {
+    } else if ((cfg.routingGridMm || 0.254) > 0.21 || (cfg.clearanceMm || 0.2) > 0.16) {
       recommendations.push({
         id: 'rec_fine_grid_clearance',
         priority: 'high',
-        title: 'Zjemnit mřížku na 0.127 mm (5 mil) a Clearance na 0.127 mm (5 mil)',
+        title: 'Zkusit mřížku 0.127 mm (5 mil)',
         description:
-          'Jemná výrobní pravidla 5 mil / 5 mil (0.127 mm) s mřížkou 0.127 mm umožní vést spoje i mezi hustými SMD a THT vývody při 100% dodržení DRC.',
-        impactLabel: '+10 % až +25 % dokončených spojů v hustých sběrnicích',
+          'Jemnější mřížka může najít průchod mezi hustými vývody bez změny výrobních pravidel.',
+        impactLabel: 'Možné zpřesnění průchodů; výsledek závisí na desce',
         action: 'reduce_clearance',
         actionPayload: {
           routingGridMm: 0.127,
-          clearanceMm: 0.127,
-          traceWidthMm: Math.min(cfg.traceWidthMm || 0.254, 0.15),
+
         },
       });
     }
@@ -6743,13 +6646,14 @@ export function solveSingleVariant(
 
   const report: AutorouterDiagnosticReport = {
     generatedAt: new Date().toISOString(),
+    routingGrid: { requestedMm: userGridMm, actualMm: step, cellsPerLayer: layerSize, layers: numLayers },
     preFlightConflicts: baselineConflicts,
     postRouteCopperViolations,
     drcSanitizedCount,
     drcNeckdownCount,
     unroutedDiagnostics,
     recommendations,
-    summaryText: `Naroutováno ${routedCount}/${totalAirwires} spojů. Zbývá ${remainingAirwires.length} airwires; nových DRC nálezů: ${newConflictCount}. Výsledek se vyhodnocoval proti dostupným pravidlům EAGLE.`,
+    summaryText: `Naroutováno ${routedCount}/${totalAirwires} spojů. Zbývá ${remainingAirwires.length} airwires; nových DRC nálezů: ${newConflictCount}. Mřížka: ${step.toFixed(4)} mm (požadováno ${userGridMm} mm). Výsledek se vyhodnocoval proti dostupným pravidlům EAGLE.`,
   };
 
   return {
@@ -7109,7 +7013,7 @@ export function runSmartAutorouterSync(
           viaDrillMm: 0.35,
           viaDiameterMm: 0.7,
           viaShape: 'round',
-          routingGridMm: 0.35,
+          routingGridMm: 0.254,
           topDirection: '-',
           bottomDirection: '|',
           viaCost: 14,
@@ -7126,7 +7030,7 @@ export function runSmartAutorouterSync(
           viaDrillMm: configOrWidth.viaDrillMm ?? 0.35,
           viaDiameterMm: configOrWidth.viaDiameterMm ?? 0.7,
           viaShape: configOrWidth.viaShape ?? 'round',
-          routingGridMm: configOrWidth.routingGridMm ?? 0.35,
+          routingGridMm: configOrWidth.routingGridMm ?? 0.254,
           topDirection: configOrWidth.topDirection ?? '-',
           bottomDirection: configOrWidth.bottomDirection ?? '|',
           viaCost: configOrWidth.viaCost ?? 14,

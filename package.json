@@ -23,7 +23,8 @@
     "test:library": "node --import tsx --test tests/library-variants.test.mjs",
     "test:routing": "node --import tsx --test tests/routing-restrict.test.mjs tests/copper-pour.test.mjs tests/board-analysis.test.mjs tests/board-interaction.test.mjs",
     "test:sync": "node --experimental-test-module-mocks --import tsx --test tests/backend-sync.test.mjs",
-    "bench:exram": "node benchmarks/exram.mjs"
+    "bench:exram": "node benchmarks/exram.mjs",
+    "bench:bigboard": "node benchmarks/bigboard.mjs"
   },
   "dependencies": {
     "clipper-lib": "6.4.2",

@@ -16,9 +16,9 @@ import type {
 } from '../types/eagle';
 import { runSmartAutorouterSync } from './smartAutorouter';
 import { resolveDeviceVariant } from './deviceVariants';
-import { COPPER_SCALE, boardOutline, clipCopper, copperIslands, collectCopperContacts, computeCopperPours, intersectCopper, offsetCopper, subtractCopper, type CopperPour } from './copperPour';
+import { COPPER_SCALE, boardOutline, clipCopper, copperIslands, copperHasAreaOverlap, collectCopperContacts, computeCopperPours, intersectCopper, offsetCopper, subtractCopper, type CopperPour } from './copperPour';
 import { findViaRoutingRegion, regionalMinWidth } from './routingRegions';
-import { pointToPadShapeDistance, resolvePadGeometry, resolveSmdGeometry, segmentToPadShapeDistance } from './routingGeometry';
+import { obstaclePointDistance, obstacleSegmentDistance, type ResolvedPadGeometry, resolvePadGeometry, resolveSmdGeometry } from './routingGeometry';
 import {
   computeClassCalculatedImpedanceOhm,
   computeCpwgWidthMm,
@@ -411,12 +411,15 @@ export function computeAirwires(board: EagleBoard, libraries: EagleLibrary[], po
       }
       return { minX, maxX, minY, maxY };
     });
+    const expanded = new Map<number, ReturnType<typeof offsetCopper>>();
     for (let i = 0; i < nodes.length; i++) {
       for (let j = i + 1; j < nodes.length; j++) {
         if (root(i) === root(j) || !nodes[i].layers.some(layer => nodes[j].layers.includes(layer))) continue;
         const a = bounds[i], b = bounds[j];
         if (a.maxX + 50 < b.minX || b.maxX + 50 < a.minX || a.maxY + 50 < b.minY || b.maxY + 50 < a.minY) continue;
-        if (intersectCopper(offsetCopper(nodes[i].paths, 0.0005), nodes[j].paths).length) parent[root(j)] = root(i);
+        let padded = expanded.get(i);
+        if (!padded) { padded = offsetCopper(nodes[i].paths, 0.0005); expanded.set(i,padded); }
+        if (copperHasAreaOverlap(padded, nodes[j].paths)) parent[root(j)] = root(i);
       }
     }
     const comp = nodes.map((_, index) => root(index));
@@ -705,7 +708,7 @@ export function analyzeDrc(project: EagleProject, libraries: EagleLibrary[]): { 
 
   for (const sig of board.signals) {
     const rules = resolveSignalRules(project, sig.name);
-    const hasExplicitClassWidth = Boolean(rules.hasOverride || rules.netClassId !== 0 || rules.diffPair);
+    const hasExplicitClassWidth = Boolean(rules.hasOverride || rules.hasExplicitClass || rules.diffPair);
     const minSignalWidth = hasExplicitClassWidth
       ? Math.max(board.drc.minTraceWidthMm, rules.widthMm)
       : board.drc.minTraceWidthMm;
@@ -1170,6 +1173,7 @@ export function analyzeDrc(project: EagleProject, libraries: EagleLibrary[]): { 
     isRound: boolean;
     shape: EaglePad['shape'];
     rotationDeg: number;
+    padGeometry?: ResolvedPadGeometry;
     layer: number; // 0 = through-hole (all copper layers)
     sigName: string; // '' = unconnected / mounting hole
     label: string;
@@ -1196,13 +1200,13 @@ export function analyzeDrc(project: EagleProject, libraries: EagleLibrary[]): { 
     }
     for (const pad of pkg.pads) {
       const resolved = resolvePadGeometry(pad, el, board.drc);
-      const r = Math.max(resolved.rx, resolved.ry);
       drcPads.push({
         kind: 'pad',
         x: resolved.x,
         y: resolved.y,
-        rx: r,
-        ry: r,
+        rx: resolved.rx,
+        ry: resolved.ry,
+        padGeometry: resolved,
         isRound: resolved.isRound,
         shape: resolved.shape,
         rotationDeg: resolved.rotationDeg,
@@ -1400,6 +1404,7 @@ export function analyzeDrc(project: EagleProject, libraries: EagleLibrary[]): { 
             x: (a.w.x1 + a.w.x2 + b.w.x1 + b.w.x2) / 4,
             y: (a.w.y1 + a.w.y2 + b.w.y1 + b.w.y2) / 4,
             targetName: a.sigName,
+                copperObjects: [{signal:a.sigName,kind:'wire',id:a.w.id},{signal:b.sigName,kind:'wire',id:b.w.id}],
           });
         }
       }
@@ -1506,6 +1511,7 @@ export function analyzeDrc(project: EagleProject, libraries: EagleLibrary[]): { 
                 x: vb.v.x,
                 y: vb.v.y,
                 targetName: a.sigName,
+                copperObjects: [{signal:a.sigName,kind:'wire',id:a.w.id},{signal:vb.sigName,kind:'via',id:vb.v.id}],
               });
             }
           }
@@ -1554,6 +1560,7 @@ export function analyzeDrc(project: EagleProject, libraries: EagleLibrary[]): { 
                 : getPairReq(baseObjClr, a.sigName, a.classId, p.sigName, pClassId);
             const effReq =
               fromClassMatrix &&
+              !project.netClasses?.length &&
               !project.classClearanceMatrix?.[`${Math.min(a.classId, pClassId)}:${Math.max(a.classId, pClassId)}`]
                 ? baseObjClr
                 : req;
@@ -1565,9 +1572,7 @@ export function analyzeDrc(project: EagleProject, libraries: EagleLibrary[]): { 
             ) {
               continue;
             }
-            const distFromPad = p.isRound
-              ? Math.max(0, ptToSegDist(p.x, p.y, a.w.x1, a.w.y1, a.w.x2, a.w.y2) - p.rx)
-              : segToBoxDistDrc(a.w.x1, a.w.y1, a.w.x2, a.w.y2, p.x, p.y, p.rx, p.ry);
+            const distFromPad = obstacleSegmentDistance(p, a.w.x1, a.w.y1, a.w.x2, a.w.y2);
             const edgeClr = distFromPad - a.w.width / 2;
             if (edgeClr + CLR_TOL < effReq) {
               const pairKey = `wp:${layerNum}:${a.sigName}:${p.label}`;
@@ -1590,6 +1595,7 @@ export function analyzeDrc(project: EagleProject, libraries: EagleLibrary[]): { 
                 x: p.x,
                 y: p.y,
                 targetName: a.sigName,
+                copperObjects: [{signal:a.sigName,kind:'wire',id:a.w.id}],
               });
             }
           }
@@ -1638,6 +1644,7 @@ export function analyzeDrc(project: EagleProject, libraries: EagleLibrary[]): { 
               x: (a.v.x + b.v.x) / 2,
               y: (a.v.y + b.v.y) / 2,
               targetName: a.sigName,
+                copperObjects: [{signal:a.sigName,kind:'via',id:a.v.id},{signal:b.sigName,kind:'via',id:b.v.id}],
             });
           }
         }
@@ -1680,9 +1687,7 @@ export function analyzeDrc(project: EagleProject, libraries: EagleLibrary[]): { 
           if (Math.abs(a.v.x - p.x) > a.r + p.rx + req || Math.abs(a.v.y - p.y) > a.r + p.ry + req) {
             continue;
           }
-          const distFromPad = p.isRound
-            ? Math.max(0, Math.hypot(a.v.x - p.x, a.v.y - p.y) - p.rx)
-            : ptToBoxDist(a.v.x, a.v.y, p.x, p.y, p.rx, p.ry);
+          const distFromPad = obstaclePointDistance(p, a.v.x, a.v.y);
           const edgeClr = distFromPad - a.r;
           if (edgeClr + CLR_TOL < req) {
             const pairKey = `vp:${a.v.id}:${p.label}`;
@@ -1697,6 +1702,7 @@ export function analyzeDrc(project: EagleProject, libraries: EagleLibrary[]): { 
               x: a.v.x,
               y: a.v.y,
               targetName: a.sigName,
+                copperObjects: [{signal:a.sigName,kind:'via',id:a.v.id}],
             });
           }
         }

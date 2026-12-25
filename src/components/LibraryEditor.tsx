@@ -2166,7 +2166,7 @@ export const LibraryEditor: React.FC<LibraryEditorProps> = ({
                       </div>
                       <div>
                         <label className="block text-[#8B95A5] mb-0.5">Průměr (mm)</label>
-                        <input type="number" step="0.1" value={selectedPad.diameter} onChange={(e) => updatePackage((p) => ({ ...p, pads: p.pads.map((pd, i) => (i === selPkgItem.index ? { ...pd, diameter: Math.max(0.4, parseFloat(e.target.value) || 1.6) } : pd)) }))} className="w-full bg-[#101318] border border-[#343B47] rounded px-2 py-1 text-white font-mono-cad" />
+                        <input type="number" step="0.1" value={selectedPad.diameter} onChange={(e) => updatePackage((p) => ({ ...p, pads: p.pads.map((pd, i) => (i === selPkgItem.index ? { ...pd, diameterAuto: false, diameter: Math.max(0.4, parseFloat(e.target.value) || 1.6) } : pd)) }))} className="w-full bg-[#101318] border border-[#343B47] rounded px-2 py-1 text-white font-mono-cad" />
                       </div>
                     </div>
                   </div>

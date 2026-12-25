@@ -56,13 +56,13 @@ function sourceRecords(text) {
       JSON.stringify(['gate','pin','pad'].map(k => c.getAttribute(k)))).sort();
     records.push(JSON.stringify(['placed device', part.getAttribute('name'), variant.getAttribute('package'), connects]));
   }
-  // The model resolves embedded definitions by (library name, definition name),
-  // not EAGLE managed URN. Project65 contains two separate "rcl" libraries.
-  const effective = new Map();
-  for (const def of doc.querySelectorAll('library > packages > package, library > symbols > symbol, library > devicesets > deviceset')) {
-    const key = JSON.stringify([def.closest('library').getAttribute('name'), def.tagName, def.getAttribute('name')]);
-    effective.get(key)?.remove();
-    effective.set(key, def);
+  // Normalize portable aliases, not package definitions. Managed and local
+  // libraries with the same name must retain both sets of footprints.
+  for (const lib of doc.querySelectorAll('libraries > library[urn]')) {
+    lib.setAttribute('name', lib.getAttribute('name') + '__' + lib.getAttribute('urn').replace(/[^a-zA-Z0-9_-]/g, '_'));
+  }
+  for (const ref of doc.querySelectorAll('part[library_urn], element[library_urn]')) {
+    ref.setAttribute('library', ref.getAttribute('library') + '__' + ref.getAttribute('library_urn').replace(/[^a-zA-Z0-9_-]/g, '_'));
   }
   function add(selector, attrs, owners) {
     for (const node of doc.querySelectorAll(selector)) {

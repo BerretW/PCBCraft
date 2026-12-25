@@ -190,7 +190,7 @@ function serializePackageXml(pkg: EaglePackage, compact = false): string {
   const pads = pkg.pads
     .map(
       (p) =>
-        `${pad}<pad name="${esc(p.name)}" x="${fmt(p.x)}" y="${fmt(p.y)}" drill="${fmt(p.drill)}" diameter="${fmt(p.diameter)}" shape="${p.shape || 'round'}"${p.rot ? ` rot="R${Math.round(p.rot)}"` : ''}/>`
+        `${pad}<pad name="${esc(p.name)}" x="${fmt(p.x)}" y="${fmt(p.y)}" drill="${fmt(p.drill)}"${p.diameterAuto ? '' : ` diameter="${fmt(p.diameter)}"`} shape="${p.shape || 'round'}"${p.rot ? ` rot="R${Math.round(p.rot)}"` : ''}/>`
     )
     .join('\n');
   const holes = pkg.holes
@@ -279,6 +279,20 @@ ${devicesetsXml}
   </drawing>
 </eagle>
 `;
+}
+
+/** EAGLE permits managed and unmanaged libraries to share a name and a
+ * package name. Our local model keys by library name, so encode the managed
+ * identity in a portable name shared by schematic and board imports. */
+function embeddedLibraryName(name: string, urn: string | null): string {
+  const clean = name.replace(/\.lbr$/i, '');
+  return urn ? `${clean}__${urn.replace(/[^a-zA-Z0-9_-]/g, '_')}` : clean;
+}
+function parseEmbeddedLibrary(node: Element): EagleLibrary {
+  const name = embeddedLibraryName(node.getAttribute('name') || 'embedded', node.getAttribute('urn'));
+  const clone = node.cloneNode(true) as Element;
+  clone.setAttribute('name', name);
+  return parseLibraryXml(`<eagle version="9.6.2"><drawing>${clone.outerHTML}</drawing></eagle>`, name);
 }
 
 export function parseLibraryXml(xml: string, fallbackName = 'imported.lbr'): EagleLibrary {
@@ -440,6 +454,7 @@ export function parseLibraryXml(xml: string, fallbackName = 'imported.lbr'): Eag
         y: parseFloat(p.getAttribute('y') || '0'),
         drill,
         diameter: Number.isFinite(parsedDia) && parsedDia > 0 ? parsedDia : autoDia,
+        diameterAuto: !diamAttr || diamAttr === 'auto' || !Number.isFinite(parsedDia) || parsedDia <= 0,
         shape: (p.getAttribute('shape') as 'round' | 'square' | 'octagon' | 'long') || 'round',
         rot: rotParsed.rot || undefined,
       };
@@ -1064,8 +1079,8 @@ function parseEagleClasses(
     const rawId = parseInt(cEl.getAttribute('number') || '0', 10);
     const id = Number.isFinite(rawId) ? rawId : out.length;
     const name = cEl.getAttribute('name') || (id === 0 ? 'default' : `Class${id}`);
-    const widthMm = parseFloat(cEl.getAttribute('width') || '0') || (id === 0 ? 0.254 : 0.35);
-    const viaDrillMm = parseFloat(cEl.getAttribute('drill') || '0') || 0.35;
+    const widthMm = Math.max(0, parseFloat(cEl.getAttribute('width') || '0') || 0);
+    const viaDrillMm = Math.max(0, parseFloat(cEl.getAttribute('drill') || '0') || 0);
     let selfClearanceMm = 0;
     cEl.querySelectorAll('clearance').forEach((clrEl) => {
       const otherId = parseInt(clrEl.getAttribute('class') || `${id}`, 10);
@@ -1079,13 +1094,13 @@ function parseEagleClasses(
         }
       }
     });
-    const clearanceMm = selfClearanceMm > 0 ? selfClearanceMm : 0.2;
-    const viaDiameterMm = calcEagleRestringViaDia(
+    const clearanceMm = selfClearanceMm;
+    const viaDiameterMm = viaDrillMm > 0 ? calcEagleRestringViaDia(
       viaDrillMm,
       restring?.rvViaOuter ?? 0.25,
       restring?.rlMinViaOuterMm ?? 0.2032,
       restring?.rlMaxViaOuterMm ?? 0.508
-    );
+    ) : 0;
     out.push({
       id,
       name,
@@ -1129,9 +1144,8 @@ export function parseSchematicXml(xml: string): {
 
   const embeddedLibraries: EagleLibrary[] = [];
   schEl.querySelectorAll('libraries > library').forEach((libNode) => {
-    const wrapped = `<eagle version="9.6.2"><drawing>${libNode.outerHTML}</drawing></eagle>`;
     try {
-      embeddedLibraries.push(parseLibraryXml(wrapped, libNode.getAttribute('name') || 'embedded.lbr'));
+      embeddedLibraries.push(parseEmbeddedLibrary(libNode));
     } catch {
       // ignore malformed embedded lib
     }
@@ -1153,7 +1167,7 @@ export function parseSchematicXml(xml: string): {
     }
     return {
       name: p.getAttribute('name') || 'U?',
-      library: (p.getAttribute('library') || 'rcl').replace(/\.lbr$/i, ''),
+      library: embeddedLibraryName(p.getAttribute('library') || 'rcl', p.getAttribute('library_urn')),
       deviceset: p.getAttribute('deviceset') || '',
       device: p.getAttribute('device') || '',
       value: p.getAttribute('value') || p.getAttribute('deviceset') || '',
@@ -1323,9 +1337,8 @@ export function parseBoardXml(xml: string): {
 
   const embeddedLibraries: EagleLibrary[] = [];
   brdEl.querySelectorAll('libraries > library').forEach((libNode) => {
-    const wrapped = `<eagle version="9.6.2"><drawing>${libNode.outerHTML}</drawing></eagle>`;
     try {
-      embeddedLibraries.push(parseLibraryXml(wrapped, libNode.getAttribute('name') || 'embedded.lbr'));
+      embeddedLibraries.push(parseEmbeddedLibrary(libNode));
     } catch {
       // ignore
     }
@@ -1436,7 +1449,7 @@ export function parseBoardXml(xml: string): {
     return {
       id: `el_${idx}_${el.getAttribute('name') || idx}`,
       name: el.getAttribute('name') || `E${idx + 1}`,
-      library: (el.getAttribute('library') || 'rcl').replace(/\.lbr$/i, ''),
+      library: embeddedLibraryName(el.getAttribute('library') || 'rcl', el.getAttribute('library_urn')),
       packageName: el.getAttribute('package') || 'R0603',
       value: el.getAttribute('value') || '',
       x: parseFloat(el.getAttribute('x') || '0'),

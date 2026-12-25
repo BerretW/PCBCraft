@@ -1,3 +1,4 @@
+import { resolvePadGeometry } from '../engine/routingGeometry';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { resolveDeviceVariant } from '../engine/deviceVariants';
 import {
@@ -1590,8 +1591,8 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
             const padHi = !isIsolating && highlightedSignalName && padSig === highlightedSignalName;
             const pt = transformPoint(pad.x, pad.y, el.x, el.y, el.rot, el.mirrored);
             const sc = worldToScreen(pt.x, pt.y);
-            const effPadDia = pad.diameter || pad.drill + 0.4;
-            const rOuter = (effPadDia / 2) * camera.scale;
+            const g = resolvePadGeometry(pad, el, project.board.drc);
+            const rOuter = g.localRy * camera.scale;
             const rDrill = (pad.drill / 2) * camera.scale;
             const padRot = el.rot + (el.mirrored ? -(pad.rot || 0) : pad.rot || 0);
             ctx.save();
@@ -1609,7 +1610,7 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
             if (pad.shape === 'square') {
               ctx.fillRect(-rOuter, -rOuter, rOuter * 2, rOuter * 2);
             } else if (pad.shape === 'long') {
-              const halfLen = rOuter * 2;
+              const halfLen = g.localRx * camera.scale;
               ctx.beginPath();
               ctx.arc(-halfLen + rOuter, 0, rOuter, Math.PI / 2, (3 * Math.PI) / 2);
               ctx.arc(halfLen - rOuter, 0, rOuter, -Math.PI / 2, Math.PI / 2);
