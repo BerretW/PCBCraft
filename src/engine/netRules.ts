@@ -585,7 +585,7 @@ export function resolveLegalAutorouterConfig(
     viaDrillMm,
     viaDiameterMm,
     viaShape: routeConfig.viaShape ?? 'round',
-    routingGridMm: routeConfig.routingGridMm ?? 0.35,
+    routingGridMm: routeConfig.routingGridMm ?? 0.254,
     topDirection: routeConfig.topDirection ?? '-',
     bottomDirection: routeConfig.bottomDirection ?? '|',
     activeCopperLayers: activeCopperLayers.length > 0 ? activeCopperLayers : physicalLayers,
@@ -597,6 +597,7 @@ export function resolveLegalAutorouterConfig(
     skipPolygonNets: routeConfig.skipPolygonNets,
     respectBoardOutline: routeConfig.respectBoardOutline,
     optimizeTraces: routeConfig.optimizeTraces,
+    wholeBoardRecovery: routeConfig.wholeBoardRecovery,
     traceStyle: routeConfig.traceStyle,
     handDrawnCurvature: routeConfig.handDrawnCurvature,
   };
@@ -633,6 +634,9 @@ export function resolveSignalRules(
   const isRfClass = classType === 'rf-microstrip' || classType === 'rf-cpwg';
   const isAnalogSensitive = classType === 'analog-sensitive';
 
+  // Class 0 is an actual EAGLE net class when supplied by the project, not a UI fallback.
+  const hasExplicitClass = netClassId !== 0 || Boolean(project.netClasses?.some(c => c.id === netClassId));
+  const classFloor = (value: number) => hasExplicitClass ? value : 0;
   const defaultWidth =
     netClassId === 0
       ? routeConfig?.traceWidthMm ?? cls.widthMm
@@ -659,15 +663,17 @@ export function resolveSignalRules(
   const drcMinAnnularRing = dru.rlMinViaOuterMm;
   const physicalLayers = dru.activeCopperLayers;
 
-  const widthMm = Math.max(drcMinWidth, override?.widthMm ?? diffPair?.widthMm ?? defaultWidth);
+  const widthMm = Math.max(drcMinWidth, classFloor(cls.widthMm), override?.widthMm ?? diffPair?.widthMm ?? defaultWidth);
   const clearanceMm = Math.max(
     drcMinClearance,
+    classFloor(cls.clearanceMm),
     diffPair?.gapMm ?? 0,
     override?.clearanceMm ?? defaultClearance
   );
-  const viaDrillMm = Math.max(drcMinDrill, override?.viaDrillMm ?? diffPair?.viaDrillMm ?? defaultViaDrill);
+  const viaDrillMm = Math.max(drcMinDrill, classFloor(cls.viaDrillMm), override?.viaDrillMm ?? diffPair?.viaDrillMm ?? defaultViaDrill);
   const viaDiameterMm = Math.max(
     viaDrillMm + 2 * drcMinAnnularRing,
+    classFloor(cls.viaDiameterMm),
     override?.viaDiameterMm ?? diffPair?.viaDiameterMm ?? defaultViaDia
   );
   const allowedLayers = override?.allowedLayers ?? diffPair?.allowedLayers ?? cls.allowedLayers ?? 'both';
@@ -765,6 +771,7 @@ export function resolveSignalRules(
     diffPair,
     diffPairRole,
     hasOverride,
+    hasExplicitClass,
     targetImpedanceOhm,
     substrateEr,
     substrateHeightMm,

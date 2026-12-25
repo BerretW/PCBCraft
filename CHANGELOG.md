@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- V dialogu AUTO je dostupná správa DRU včetně profilů, importu, exportu a matice rozestupů. Změna pravidel zruší vypočtené varianty a spustí novou kontrolu. Uložení pravidel bez změny rozměrů zachová původní obrys desky.
+
+- Autorouter (#23) má v dialogu AUTO předvolbu pro sběrnice a volitelné jemné trasování dvouvrstvých desek. BigBoard v11-2-2 zvládne z prázdného vstupu všech 587 spojů, 692 prokovů a žádné nové nálezy DRC po načtení exportu s polygony. Původní nález JP1 zůstává. Postup a regresní test popisuje [benchmark](benchmarks/README.md#automatické-trasování-od-nuly).
+
+- Autorouter (#23) má v benchmarku BigBoard volitelné doroutování přes celý obrys. Když po místních pokusech zbývá nejvýše 12 spojů na dvou vrstvách, může hledat průchod i mimo dosavadní okna na mřížce 0,05 mm. Výchozí režim zůstává stejný. Ověření a obnovení desky teď kontroluje také přiřazení tříd sítí včetně napájení.
+
+- Autorouter (#23, rozpracováno): respektuje explicitní výchozí třídu 0, skutečnou velikost 10mil mřížky v paměťovém rozpočtu, geometrii dlouhých padů a oddělené měděné ostrůvky na různých vrstvách. Import rozlišuje stejně pojmenované spravované a místní knihovny, DRC identifikuje konkrétní kolidující objekty a benchmark BigBoard sleduje propojenost i znovu načtený export. Plošný offset polygonů se zpracovává po dlaždicích. Předchozí EXRAM 48/48 nebylo legální (36 podlimitních šířek a 115 podlimitních vrtání); u EXRAM zůstává otevřené úplné doroutování a u obou desek redukce prokovů.
+
 - Autorouter (#23): závěrečná grafová optimalizace zkracuje běžné dvouvrstvé trasy a odstraňuje přechody mezi vrstvami pouze po kontrole propojenosti a DRC. EXRAM Medium Omni bus při mřížce 0,254 mm: 48/48, 119 → 115 prokovů, 2425,15 → 2422,84 mm, bez nových DRC i po exportu/importu. Referenčních 26 prokovů zatím nedosaženo.
 
 - Autorouter (#23): jemné doroutování používá skutečné elektrické měděné ostrůvky a jejich vrstvy, zachovává přechody mezi vrstvami a přijímá pouze opravy, které zlepší propojenost bez nového DRC nálezu. Nový test ověřuje i souběžné konce spojů na opačných vrstvách. EXRAM: 47/48 při mřížce 0,254 mm; vysoký počet prokovů zůstává otevřený.

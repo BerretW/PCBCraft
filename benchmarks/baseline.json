@@ -14,13 +14,27 @@
   },
   "results": {
     "pour": [
-      { "signal": "GND", "layer": 1, "islands": 26, "areaMm2": 6204.39 },
-      { "signal": "GND", "layer": 16, "islands": 13, "areaMm2": 6126.52 }
+      {
+        "signal": "GND",
+        "layer": 1,
+        "islands": 26,
+        "areaMm2": 6199.53
+      },
+      {
+        "signal": "GND",
+        "layer": 16,
+        "islands": 13,
+        "areaMm2": 6094.96
+      }
     ],
     "drc": {
-      "violations": 47,
+      "violations": 36,
       "airwires": 0,
-      "byCode": { "error:DRC-CLR-WP": 22, "error:DRC-CLR-WS": 2, "error:DRC-COPPER-DIMENSION": 4, "warning:DRC-DRILL": 19 }
+      "byCode": {
+        "error:DRC-CLR-WS": 13,
+        "error:DRC-COPPER-DIMENSION": 4,
+        "warning:DRC-DRILL": 19
+      }
     },
     "route": {
       "routed": 1,

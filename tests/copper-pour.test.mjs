@@ -3,7 +3,7 @@ import test from 'node:test';
 import Clipper from 'clipper-lib';
 import { createSampleProject } from '../src/data/sampleProject.ts';
 import { analyzeDrc, computeAirwires, generateGerberLayer, runDrc, syncSchematicToBoard } from '../src/engine/eagleCadOps.ts';
-import { computeCopperPours, copperPath, intersectCopper, offsetCopper, collectCopperContacts, validateVia } from '../src/engine/copperPour.ts';
+import { computeCopperPours, copperPath, intersectCopper, offsetCopper, subtractCopper, clipCopper, filterMinimumCopperFeature, copperHasAreaOverlap, collectCopperContacts, validateVia } from '../src/engine/copperPour.ts';
 import { applyRegionalWidths, findViaRoutingRegion, regionalMinWidth } from '../src/engine/routingRegions.ts';
 import { runSmartAutorouterSync } from '../src/engine/smartAutorouter.ts';
 
@@ -389,4 +389,40 @@ test('a local hand-drawn preference produces connected curves while global routi
   assert.ok(result.project.board.signals[0].wires.some(wire => wire.curve));
   assert.ok(result.project.board.signals[0].wires.some(wire => !wire.curve && Math.min(wire.x1, wire.x2) > 17));
   assert.equal(computeAirwires(result.project.board, libraries).length, 0);
+});
+
+test('tiled minimum-feature opening removes thin copper across seams without filling holes', () => {
+  // Thin bridge from x=4 to 8, including the tile boundary x=6; two clearance holes.
+  const body = clipCopper([copperPath(box(0,0,4,8)), copperPath(box(4,3.95,8,4.05)), copperPath(box(8,0,12,8))]);
+  const fill = subtractCopper(body, [copperPath(box(1,1,2,2)), copperPath(box(9,5,10,6))]);
+  const global = filterMinimumCopperFeature(fill, 0.18);
+  const tiled = filterMinimumCopperFeature(fill, 0.18, 3);
+  assert.equal(subtractCopper(tiled, fill).length, 0);
+  assert.equal(intersectCopper(tiled, [copperPath(box(5,3.98,7,4.02))]).length, 0);
+  const area = paths => Math.abs(paths.reduce((sum,p)=>sum+Clipper.Clipper.Area(p),0))/1e10;
+  assert.ok(area(subtractCopper(global,tiled)) + area(subtractCopper(tiled,global)) < 0.025);
+});
+
+test('large copper overlap shortcut cannot bridge an isolated hole or falsely count edge touch', () => {
+  const ring = subtractCopper([copperPath(box(0,0,10,10))],[copperPath(box(2,2,8,8))]);
+  const inHole = [copperPath(box(3,3,7,7))];
+  const onCopper = [copperPath(box(0.5,0.5,1,1))];
+  const crossing = [copperPath(box(1.9,3,2.1,7))];
+  assert.equal(copperHasAreaOverlap(inHole, ring), false);
+  assert.equal(copperHasAreaOverlap(onCopper, ring), true);
+  assert.equal(copperHasAreaOverlap(crossing, ring), true);
+  assert.equal(copperHasAreaOverlap([copperPath(box(10,0,11,1))], ring), false);
+});
+test('wire-via DRC identifies both copper participants, including a via on another signal', () => {
+  const {project,libraries} = fixture();
+  project.board.elements = [];
+  project.board.signals = [
+    {name:'FIXED',contactrefs:[],polygons:[],vias:[],wires:[{id:'fixed_trace',x1:5,y1:5,x2:20,y2:5,width:0.254,layer:1}]},
+    {name:'NEW',contactrefs:[],polygons:[],wires:[],vias:[{id:'new_via',x:10,y:5.2,drill:0.4,diameter:0.8,extent:'1-16',shape:'round'}]},
+  ];
+  const finding = analyzeDrc(project,libraries).violations.find(v => v.code==='DRC-CLR-WV'||v.code==='DRC-CLASS-CLR');
+  assert.ok(finding);
+  assert.deepEqual(finding.copperObjects, [
+    {signal:'FIXED',kind:'wire',id:'fixed_trace'},{signal:'NEW',kind:'via',id:'new_via'},
+  ]);
 });

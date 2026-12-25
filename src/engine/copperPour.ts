@@ -1,6 +1,7 @@
 import ClipperLib from 'clipper-lib';
 import type { EagleBoard, EagleCircle, EagleLibrary, EagleProject, EagleRect, EagleVia, EagleWire } from '../types/eagle';
 import { collectBoardRestrictZones, computeEagleArcPoints, findPackage, transformPoint } from './eagleCadOps';
+import { resolvePadGeometry } from './routingGeometry';
 import { getClassPairClearanceMm, resolveDrcClearanceMatrix, resolveSignalRules } from './netRules';
 
 export type CopperPaths = ClipperLib.Paths;
@@ -28,6 +29,46 @@ export function clipCopper(subject: CopperPaths, clip: CopperPaths = [], operati
 export const subtractCopper = (subject: CopperPaths, clip: CopperPaths) => clipCopper(subject, clip, ClipType.ctDifference);
 export const intersectCopper = (subject: CopperPaths, clip: CopperPaths) => clipCopper(subject, clip, ClipType.ctIntersection);
 
+/** Exact positive-area overlap. Discard paths whose bounds cannot contribute
+ * to the intersection; a strictly interior vertex proves overlap for normalized
+ * nonzero-filled copper (otherwise fall through to Clipper). */
+const overlapBounds = new WeakMap<CopperPaths, { path: ClipperLib.Path; bounds: ClipperLib.IntRect }[]>();
+export function copperHasAreaOverlap(a: CopperPaths, b: CopperPaths): boolean {
+  if (!a.length || !b.length) return false;
+  const indexed = (paths: CopperPaths) => {
+    let entries = overlapBounds.get(paths);
+    if (!entries) {
+      entries = paths.map(path => ({path,bounds:ClipperLib.JS.BoundsOfPaths([path])}));
+      overlapBounds.set(paths, entries);
+    }
+    return entries;
+  };
+  if (a.reduce((n,p)=>n+p.length,0) > b.reduce((n,p)=>n+p.length,0)) [a,b]=[b,a];
+  const ab = ClipperLib.JS.BoundsOfPaths(a);
+  const local = indexed(b).filter(p => ab.left <= p.bounds.right && p.bounds.left <= ab.right &&
+    ab.top <= p.bounds.bottom && p.bounds.top <= ab.bottom);
+  if (!local.length) return false;
+  // Try a handful of vertices before invoking a potentially very expensive
+  // clipping operation against a large perforated plane. This is only a
+  // positive shortcut; all ambiguous cases (including touching edges) are clipped.
+  for (const path of a.slice(0,4)) {
+    const stride = Math.max(1, Math.floor(path.length/4));
+    for (let i=0;i<path.length;i+=stride) {
+      const v=path[i];
+      let inside=0, boundary=false;
+      for (const entry of local) {
+        const r=entry.bounds;
+        if(v.X<r.left || v.X>r.right || v.Y<r.top || v.Y>r.bottom) continue;
+        const hit=Clipper.PointInPolygon(v,entry.path);
+        if(hit===-1) {boundary=true;break;}
+        if(hit===1) inside += Clipper.Orientation(entry.path) ? 1 : -1;
+      }
+      if(!boundary && inside!==0) return true;
+    }
+  }
+  return intersectCopper(a,local.map(p=>p.path)).length>0;
+}
+
 export function offsetCopper(paths: CopperPaths, distance: number, open = false): CopperPaths {
   if (!paths.length) return [];
   const engine = new ClipperOffset(2, 0.001 * COPPER_SCALE);
@@ -35,6 +76,39 @@ export function offsetCopper(paths: CopperPaths, distance: number, open = false)
   const result: CopperPaths = [];
   engine.Execute(result, distance * COPPER_SCALE);
   return result;
+}
+
+/** A morphological opening removes copper narrower than the polygon's minimum
+ * feature. Erosion followed by dilation has a dependency radius of 2r; tiles
+ * therefore use a 2r+rounding halo and retain only their central rectangle.
+ * This avoids a pathological global ClipperOffset on large, perforated planes.
+ * The final intersection guarantees that no copper outside the original fill
+ * (including clearance cutouts) can be introduced by roundoff at a tile edge.
+ */
+export function filterMinimumCopperFeature(fill: CopperPaths, radius: number, tileMm?: number): CopperPaths {
+  if (!fill.length || radius <= 0) return fill;
+  const open = (paths: CopperPaths) => offsetCopper(offsetCopper(paths, -radius), radius);
+  const pointCount = fill.reduce((sum, path) => sum + path.length, 0);
+  if (pointCount <= 10000 && tileMm === undefined) return intersectCopper(fill, open(fill));
+  const bounds = ClipperLib.JS.BoundsOfPaths(fill);
+  const tile = Math.max(Math.round((tileMm ?? 20) * COPPER_SCALE), Math.ceil(radius * 8 * COPPER_SCALE));
+  const halo = Math.ceil((2 * radius + 0.01) * COPPER_SCALE);
+  const pathBounds = fill.map(path => ({ path, bounds: ClipperLib.JS.BoundsOfPaths([path]) }));
+  const rect = (left: number, top: number, right: number, bottom: number): CopperPaths => [[
+    {X:left,Y:top},{X:right,Y:top},{X:right,Y:bottom},{X:left,Y:bottom},
+  ]];
+  const tiles: CopperPaths = [];
+  for (let x = bounds.left; x < bounds.right; x += tile) {
+    for (let y = bounds.top; y < bounds.bottom; y += tile) {
+      const right = Math.min(x + tile, bounds.right), bottom = Math.min(y + tile, bounds.bottom);
+      const local = pathBounds.filter(p => p.bounds.right >= x-halo && p.bounds.left <= right+halo &&
+        p.bounds.bottom >= y-halo && p.bounds.top <= bottom+halo).map(p=>p.path);
+      const clipped = intersectCopper(local, rect(x-halo,y-halo,right+halo,bottom+halo));
+      if (!clipped.length) continue;
+      tiles.push(...intersectCopper(open(clipped), rect(x,y,right,bottom)));
+    }
+  }
+  return intersectCopper(fill, clipCopper(tiles));
 }
 
 function circle(x: number, y: number, radius: number): CopperPaths {
@@ -92,10 +166,12 @@ export function collectCopperContacts(board: EagleBoard, libraries: EagleLibrary
       const padKey = `${element.name}:${pad.name}`;
       const signal = nets.get(padKey) || '';
       if ('drill' in pad) {
-        const r = Math.max(pad.diameter || pad.drill + 0.4, pad.drill) / 2;
+        const g = resolvePadGeometry(pad, element, board.drc);
+        const r = g.localRy;
+        const halfAxis = g.localRx - r;
         const paths = pad.shape === 'square' ? rectangle(x, y, r, r, rot)
           : pad.shape === 'long' ? offsetCopper([copperPath([
-            transformPoint(-r, 0, x, y, rot, false), transformPoint(r, 0, x, y, rot, false),
+            transformPoint(-halfAxis, 0, x, y, rot, false), transformPoint(halfAxis, 0, x, y, rot, false),
           ])], r, true) : pad.shape === 'octagon' ? [copperPath(Array.from({ length: 8 }, (_, i) =>
             transformPoint(r * Math.cos((i + 0.5) * Math.PI / 4), r * Math.sin((i + 0.5) * Math.PI / 4), x, y, rot, false)))] : circle(x, y, r);
         contacts.push({ signal, x, y, paths, layers: throughLayers, padKey, drill: pad.drill, clearanceKind: 'pad' });
@@ -258,7 +334,7 @@ export function computeCopperPours(board: EagleBoard, libraries: EagleLibrary[],
     let fill = subtractCopper(base, [...barriers, ...clipCopper(thermalGaps)]);
     if (spokes.length) fill = clipCopper([...fill, ...subtractCopper(intersectCopper(clipCopper(spokes), base), barriers)]);
     const minFeature = Math.max(polygon.width, board.drc.minTraceWidthMm) / 2 - 0.001;
-    if (minFeature > 0) fill = intersectCopper(fill, offsetCopper(offsetCopper(fill, -minFeature), minFeature));
+    if (minFeature > 0) fill = filterMinimumCopperFeature(fill, minFeature);
     if (polygon.pour === 'hatch') {
       const bounds = ClipperLib.JS.BoundsOfPaths(base);
       const width = Math.max(polygon.width, board.drc.minTraceWidthMm);
@@ -276,21 +352,31 @@ export function computeCopperPours(board: EagleBoard, libraries: EagleLibrary[],
     pours.push({ signal, polygonId: polygon.id, layer, islands: copperIslands(fill) });
   }
   const connectedGroups = new Map<string, CopperPaths>();
+  const singleGroups = new Set<string>();
   for (const pour of pours) {
     const key = JSON.stringify([pour.signal, pour.layer]);
-    if (connectedGroups.has(key)) continue;
+    if (connectedGroups.has(key) || singleGroups.has(key)) continue;
     const group = pours.filter(other => other.signal === pour.signal && other.layer === pour.layer);
     const anchors = clipCopper([
       ...contacts.filter(contact => contact.signal === pour.signal && contact.layers.includes(pour.layer)).flatMap(contact => contact.paths),
       ...group.filter(other => polygons.find(item => item.polygon.id === other.polygonId)?.polygon.orphans).flatMap(other => other.islands.flat()),
     ]);
+    if (group.length === 1) {
+      const keepOrphans = polygons.find(item => item.polygon.id === pour.polygonId)?.polygon.orphans;
+      if (!keepOrphans) pour.islands = pour.islands.filter(island => copperHasAreaOverlap(island, anchors));
+      singleGroups.add(key);
+      continue;
+    }
     // Orphan removal uses the combined net: overlapping polygons can feed each other.
     connectedGroups.set(key, copperIslands(clipCopper(group.flatMap(other => other.islands.flat())))
-      .filter(island => intersectCopper(island, anchors).length > 0).flat());
+      .filter(island => copperHasAreaOverlap(island, anchors)).flat());
   }
   for (const pour of pours) {
-    const connected = connectedGroups.get(JSON.stringify([pour.signal, pour.layer]))!;
-    pour.islands = pour.islands.filter(island => intersectCopper(island, connected).length > 0);
+    const key = JSON.stringify([pour.signal, pour.layer]);
+    if (!singleGroups.has(key)) {
+      const connected = connectedGroups.get(key)!;
+      pour.islands = pour.islands.filter(island => copperHasAreaOverlap(island, connected));
+    }
     if (!pour.islands.length) warnings.push(`${pour.signal}: polygon na vrstvě ${pour.layer} nemá připojenou měď. Zkontrolujte signál, izolaci, vrstvu nebo volbu Ponechat ostrůvky.`);
   }
   return { pours, errors, warnings };

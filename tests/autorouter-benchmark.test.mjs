@@ -19,3 +19,14 @@ test('Project65 N$6 benchmark: the via-free shortcut connects both pads and surv
     assert.equal(evidence.reimportDrc, 0);
   } finally { await browser.close(); }
 });
+
+test('BigBoard verification rejects reassignment of the power net before measuring connectivity', async () => {
+  const { browser, page } = await openHarness(new URL('./support/bigboard-check.mjs', import.meta.url));
+  try {
+    const { brd } = await readPair('SBC_65C02_IRQ_BigBoard_v11-2-2');
+    const changed = brd.replace('<signal name="+5V" class="1">', '<signal name="+5V">');
+    assert.ok(brd !== changed);
+    await assert.rejects(page.evaluate(([input, output]) => cad.verifyBigBoard(input, output, true),
+      [brd, changed]), /netlist differs/);
+  } finally { await browser.close(); }
+});

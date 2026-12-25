@@ -192,6 +192,8 @@ export interface EaglePad {
   y: number;
   drill: number;
   diameter: number;
+  /** True when EAGLE leaves diameter to board Restring; false for explicit library diameter. */
+  diameterAuto?: boolean;
   shape?: 'round' | 'square' | 'octagon' | 'long';
   rot?: number;
 }
@@ -419,6 +421,8 @@ export interface EagleRouteConfig {
   skipPolygonNets?: boolean;
   respectBoardOutline?: boolean;
   optimizeTraces?: boolean;
+  /** Expensive, opt-in last pass for a few remaining two-layer connections. */
+  wholeBoardRecovery?: boolean;
   traceStyle?: AutorouterTraceStyle;
   handDrawnCurvature?: number; // 0.2..1.0 organic rounding / bowing intensity
 }
@@ -481,8 +485,10 @@ export interface AutorouterRecommendation {
 
 export interface AutorouterDiagnosticReport {
   generatedAt: string;
+  routingGrid?: { requestedMm: number; actualMm: number; cellsPerLayer: number; layers: number };
   preFlightConflicts: RuleViolation[];
   postRouteCopperViolations: RuleViolation[];
+  remainingAirwires?: EagleAirwire[];
   drcSanitizedCount: number;
   drcNeckdownCount: number;
   unroutedDiagnostics: AutorouterUnroutedDiagnostic[];
@@ -684,6 +690,7 @@ export interface ResolvedSignalRules {
   diffPair?: EagleDifferentialPair;
   diffPairRole?: 'pos' | 'neg';
   hasOverride: boolean;
+  hasExplicitClass: boolean;
   // RF & Analog resolved parameters
   targetImpedanceOhm?: number;
   substrateEr?: number;
@@ -756,6 +763,8 @@ export interface RuleViolation {
   x?: number;
   y?: number;
   targetName?: string;
+  /** Concrete copper participants, used to repair only newly routed objects. */
+  copperObjects?: Array<{ signal: string; kind: 'wire' | 'via'; id: string }>;
 }
 
 export type GitProvider = 'github' | 'gitlab' | 'gitea';

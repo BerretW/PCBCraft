@@ -9,13 +9,13 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import { STANDARD_EAGLE_LAYERS, type EagleLibrary, type EagleProject } from '../types/eagle';
+import { STANDARD_EAGLE_LAYERS, type AutorouterDiagnosticReport, type EagleLibrary, type EagleProject } from '../types/eagle';
 import { getCopperLayerShortLabel } from '../engine/boardLayerOps';
 import {
   computeAirwires,
   computeEagleArcPoints,
   findPackage,
-  runDrc,
+  analyzeDrc,
   transformPoint,
 } from '../engine/eagleCadOps';
 import { boardOutline, COPPER_SCALE } from '../engine/copperPour';
@@ -25,6 +25,8 @@ interface VariantBoardPreviewProps {
   project: EagleProject;
   libraries: EagleLibrary[];
   variantLabel: string;
+  live?: boolean;
+  report?: AutorouterDiagnosticReport;
   variantStrategy: string;
 }
 
@@ -56,6 +58,8 @@ export const VariantBoardPreview: React.FC<VariantBoardPreviewProps> = ({
   project,
   libraries,
   variantLabel,
+  live,
+  report,
   variantStrategy,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -80,8 +84,15 @@ export const VariantBoardPreview: React.FC<VariantBoardPreviewProps> = ({
 
   const { board } = project;
 
-  const airwires = useMemo(() => computeAirwires(board, libraries, undefined, project), [board, libraries, project]);
-  const drcViolations = useMemo(() => runDrc(project, libraries), [project, libraries]);
+  // A live snapshot has no pours yet. The worker already checked the
+  // completed variant, so never re-pour it on the editor thread.
+  const { airwires, violations: drcViolations } = useMemo(() => {
+    if (live) return { airwires: computeAirwires(board, libraries, [], project), violations: [] };
+    if (report?.remainingAirwires) {
+      return { airwires: report.remainingAirwires, violations: report.postRouteCopperViolations };
+    }
+    return analyzeDrc(project, libraries);
+  }, [board, libraries, project, live, report]);
   const dimensionOutline = useMemo(
     () => boardOutline(board, libraries, false).map(path => path.map(point => ({
       x: point.X / COPPER_SCALE,
@@ -908,6 +919,7 @@ export const VariantBoardPreview: React.FC<VariantBoardPreviewProps> = ({
 
         <div className="flex items-center gap-1.5">
           {(() => {
+            if (live) return <span>Náhled bez polygonů · DRC po dokončení</span>;
             const copperViolations = drcViolations.filter((v) => v.code !== 'DRC-AIRWIRE');
             return copperViolations.length === 0 ? (
               <span

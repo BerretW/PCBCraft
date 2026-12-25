@@ -26,6 +26,7 @@ import {
   type AutorouterRecommendation,
   type AutorouterTraceStyle,
   type AutorouterVariantResult,
+  type EagleDrcSettings,
   type EagleLibrary,
   type EagleNetRuleOverride,
   type EagleProject,
@@ -37,9 +38,10 @@ import {
   getCopperLayerName,
   getCopperLayerShortLabel,
 } from '../engine/boardLayerOps';
-import { computeAirwires, runDrc } from '../engine/eagleCadOps';
+import { analyzeDrc } from '../engine/eagleCadOps';
 import { getProjectDiffPairs, getProjectNetClasses } from '../engine/netRules';
 import { getDetectedCpuCores, isAutorouterVariantApplicable, runSmartAutorouterAsync } from '../engine/smartAutorouter';
+import { DrcDialog } from './DrcDialog';
 import { EmptyVariantPreview, VariantBoardPreview } from './VariantBoardPreview';
 
 interface AutorouterModalProps {
@@ -49,6 +51,7 @@ interface AutorouterModalProps {
   routeConfig: EagleRouteConfig;
   onChangeRouteConfig: (updates: Partial<EagleRouteConfig>) => void;
   onUpdateNetRuleOverride?: (signalName: string, patch: Partial<EagleNetRuleOverride>) => void;
+  onSaveDru: (rules: EagleDrcSettings) => void;
   onApplyRoutedProject: (routedProject: EagleProject, summary: string) => void;
   onOpenNetClasses?: () => void;
   onClose: () => void;
@@ -66,10 +69,12 @@ export const AutorouterModal: React.FC<AutorouterModalProps> = ({
   onChangeRouteConfig,
   onUpdateNetRuleOverride,
   onApplyRoutedProject,
+  onSaveDru,
   onOpenNetClasses,
   onClose,
 }) => {
   const [tab, setTab] = useState<'setup' | 'variants' | 'report'>('setup');
+  const [editingDru, setEditingDru] = useState(false);
   const [isRunning, setIsRunning] = useState(false);
   const [statusText, setStatusText] = useState('');
   const [activeThreads, setActiveThreads] = useState(0);
@@ -84,16 +89,16 @@ export const AutorouterModal: React.FC<AutorouterModalProps> = ({
 
   const detectedCores = useMemo(() => getDetectedCpuCores(), []);
 
-  const currentAirwiresCount = useMemo(
-    () => open ? computeAirwires(project.board, libraries, undefined, project).length : 0,
-    [open, project, libraries]
-  );
+  const { currentAirwiresCount, preFlightViolations } = useMemo(() => {
+    if (!open) return { currentAirwiresCount: 0, preFlightViolations: [] };
+    const { airwires, violations } = analyzeDrc(project, libraries);
+    return {
+      currentAirwiresCount: airwires.length,
+      preFlightViolations: violations.filter(v => v.code !== 'DRC-AIRWIRE'),
+    };
+  }, [open, project, libraries]);
 
-  // Pre-Flight DRC check before running AutoRouter (identifies existing board layout conflicts excluding unrouted airwires)
-  const preFlightViolations = useMemo(
-    () => open ? runDrc(project, libraries).filter((v) => v.code !== 'DRC-AIRWIRE') : [],
-    [open, project, libraries]
-  );
+  const hasRoutes = project.board.signals.some(s => s.wires.length || s.vias.length);
 
   const existingPolygonSignals = useMemo(
     () => project.board.signals.filter((s) => s.polygons.length > 0).map((s) => s.name),
@@ -127,8 +132,8 @@ export const AutorouterModal: React.FC<AutorouterModalProps> = ({
   );
   const fmtMmMil = (mm: number) =>
     displayUnit === 'mil'
-      ? `${Number((mm / 0.0254).toFixed(1))} mil (${Number(mm.toFixed(3))} mm)`
-      : `${Number(mm.toFixed(3))} mm (${Number((mm / 0.0254).toFixed(1))} mil)`;
+      ? `${Number((mm / 0.0254).toFixed(1))} mil (${Number(mm.toFixed(4))} mm)`
+      : `${Number(mm.toFixed(4))} mm (${Number((mm / 0.0254).toFixed(1))} mil)`;
 
   const activeCopperLayers = useMemo(() => {
     const raw = routeConfig.activeCopperLayers;
@@ -153,10 +158,21 @@ export const AutorouterModal: React.FC<AutorouterModalProps> = ({
   useEffect(() => {
     if (!open) {
       abortRef.current?.abort();
+      setEditingDru(false);
       setIsRunning(false);
       setActiveThreads(0);
     }
   }, [open]);
+
+  // A variant contains a whole board snapshot. Applying it under different
+  // rules would put back the old DRU and bypass the new preflight.
+  useEffect(() => {
+    setVariants([]);
+    setSelectedVariantId(null);
+    setStatusText('');
+    setShowPreFlightDetails(false);
+    setTab('setup');
+  }, [project.id, project.board.drc]);
 
   // ArrowUp / ArrowDown keyboard navigation to quickly flip between finished routing variants
   useEffect(() => {
@@ -178,11 +194,29 @@ export const AutorouterModal: React.FC<AutorouterModalProps> = ({
   }, [open, tab, variants, selectedVariantId]);
 
   if (!open) return null;
+  const rules = project.board.drc;
+  if (editingDru) {
+    return (
+      <DrcDialog
+        open
+        rulesOnly
+        drc={rules}
+        boardWidthMm={project.board.widthMm}
+        boardHeightMm={project.board.heightMm}
+        routeConfig={routeConfig}
+        onChangeRouteConfig={onChangeRouteConfig}
+        onClose={() => setEditingDru(false)}
+        onSaveAndCheck={onSaveDru}
+      />
+    );
+  }
 
   const effort: AutorouterEffort = routeConfig.effort || 'medium';
   const traceStyle: AutorouterTraceStyle = routeConfig.traceStyle || 'standard';
   const handDrawnCurvature = routeConfig.handDrawnCurvature ?? 0.78;
   const powerWidth = routeConfig.powerTraceWidthMm ?? Math.max(routeConfig.traceWidthMm, 0.4);
+  const supportsRecovery = activeCopperLayers.length === 2 && activeCopperLayers.includes(1) &&
+    activeCopperLayers.includes(16) && routeConfig.topDirection !== 'off' && routeConfig.bottomDirection !== 'off';
   const configuredThreads = routeConfig.maxThreads || 0; // 0 = auto all cores
 
   const toggleCopperLayer = (layerNum: number) => {
@@ -269,7 +303,9 @@ export const AutorouterModal: React.FC<AutorouterModalProps> = ({
     setIsRunning(true);
     setVariants([]);
     setSelectedVariantId(null);
-    setStatusText(`Spouštím paralelní multi-core AutoRouter (${configuredThreads || detectedCores} CPU vláken)...`);
+    setStatusText(effectiveConfig.wholeBoardRecovery
+      ? 'Spouštím jemné doroutování se zachováním stávajících tras…'
+      : `Spouštím paralelní multi-core AutoRouter (${configuredThreads || detectedCores} CPU vláken)...`);
 
     try {
       const sortedResults = await runSmartAutorouterAsync(
@@ -279,7 +315,7 @@ export const AutorouterModal: React.FC<AutorouterModalProps> = ({
           ...effectiveConfig,
           activeCopperLayers: effectiveLayers,
           effort: effectiveEffort,
-          maxThreads: configuredThreads || detectedCores,
+          maxThreads: effectiveConfig.wholeBoardRecovery ? 1 : configuredThreads || detectedCores,
           powerTraceWidthMm: effectiveConfig.powerTraceWidthMm ?? powerWidth,
           respectBoardOutline: effectiveConfig.respectBoardOutline !== false,
           optimizeTraces: effectiveConfig.optimizeTraces !== false,
@@ -308,7 +344,7 @@ export const AutorouterModal: React.FC<AutorouterModalProps> = ({
       if (bestDone) {
         setSelectedVariantId(bestDone.id);
         setStatusText(
-          `Dokončeno! Nejlepší: ${bestDone.label} — ${bestDone.completionPct}% (${bestDone.routedCount} spojů, ${bestDone.viaCount} prokovů, DRC mědi: ${bestDone.drcCopperViolations ?? 0} kolizí)`
+          `Dokončeno! Nejlepší: ${bestDone.label} — ${bestDone.completionPct}% (${bestDone.routedCount} spojů, ${bestDone.viaCount} prokovů, nové DRC nálezy: ${bestDone.drcCopperViolations ?? 0})`
         );
       } else {
         const rejected = sortedResults.find((v) => v.status === 'done' && v.project);
@@ -510,6 +546,31 @@ export const AutorouterModal: React.FC<AutorouterModalProps> = ({
         <div className="p-5 overflow-y-auto space-y-4 text-xs">
           {tab === 'setup' && (
             <>
+              <section aria-label="Pravidla desky" className="flex flex-wrap items-center justify-between gap-3 rounded border border-[#344255] bg-[#141B25] px-3.5 py-3">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2 font-semibold text-sky-200">
+                    <FileText className="h-4 w-4 shrink-0" />
+                    <span className="truncate">{rules.druName || 'Pravidla desky'}</span>
+                    <code className="text-[11px] text-slate-400">{rules.layerSetup || '(1*16)'}</code>
+                  </div>
+                  <div className="mt-1 flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-slate-300">
+                    <span>Min. šířka {fmtMmMil(rules.minTraceWidthMm)}</span>
+                    <span>Min. mezera {fmtMmMil(rules.minClearanceMm)}</span>
+                    <span>Min. vrtání {fmtMmMil(rules.minDrillMm)}</span>
+                  </div>
+                  {variants.length > 0 && (
+                    <p className="mt-1 text-[11px] text-amber-300">Uložením pravidel se zruší vypočtené varianty.</p>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  disabled={isRunning}
+                  onClick={() => setEditingDru(true)}
+                  className="rounded border border-sky-500/40 bg-sky-500/10 px-3 py-2 font-semibold text-sky-200 hover:bg-sky-500/20 disabled:opacity-40"
+                >
+                  Správa DRU
+                </button>
+              </section>
               {/* Pre-Flight Board DRC Check Banner (before running AutoRouter) */}
               {preFlightViolations.length === 0 ? (
                 <div className="bg-emerald-950/35 border border-emerald-600/40 rounded px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">
@@ -865,6 +926,9 @@ export const AutorouterModal: React.FC<AutorouterModalProps> = ({
                         onChange={(e) => onChangeRouteConfig({ viaDrillMm: parseFloat(e.target.value) })}
                         className="w-full bg-[#1C212A] border border-[#343C4A] rounded px-2 py-1 text-white font-mono-cad text-[11px]"
                       >
+                        {![0.15, 0.2, 0.25, 0.3, 0.35, 0.4, 0.5].includes(routeConfig.viaDrillMm) && (
+                          <option value={routeConfig.viaDrillMm}>{fmtMmMil(routeConfig.viaDrillMm)}</option>
+                        )}
                         <option value={0.15}>0.15 mm (6 mil)</option>
                         <option value={0.2}>0.20 mm (8 mil — USB-C)</option>
                         <option value={0.25}>0.25 mm (10 mil)</option>
@@ -881,6 +945,9 @@ export const AutorouterModal: React.FC<AutorouterModalProps> = ({
                         onChange={(e) => onChangeRouteConfig({ viaDiameterMm: parseFloat(e.target.value) })}
                         className="w-full bg-[#1C212A] border border-[#343C4A] rounded px-2 py-1 text-white font-mono-cad text-[11px]"
                       >
+                        {![0.35, 0.45, 0.55, 0.65, 0.7, 0.8, 0.9].includes(routeConfig.viaDiameterMm) && (
+                          <option value={routeConfig.viaDiameterMm}>{fmtMmMil(routeConfig.viaDiameterMm)}</option>
+                        )}
                         <option value={0.35}>0.35 mm (14 mil)</option>
                         <option value={0.45}>0.45 mm (18 mil — USB-C)</option>
                         <option value={0.55}>0.55 mm (22 mil)</option>
@@ -900,6 +967,8 @@ export const AutorouterModal: React.FC<AutorouterModalProps> = ({
                         <option value={8}>Nízká (8)</option>
                         <option value={14}>Střední (14)</option>
                         <option value={24}>Vysoká (24)</option>
+                        <option value={51}>Velmi vysoká (51)</option>
+                        <option value={120}>Úspora prokovů (120)</option>
                       </select>
                     </div>
                   </div>
@@ -1255,7 +1324,41 @@ export const AutorouterModal: React.FC<AutorouterModalProps> = ({
                     </div>
                   </label>
                   <p className="text-[11px] text-[#8B95A5]">
-                    Během routování se měděné plochy nepřepočítávají; rozlijí se a zkontrolují až na závěr.
+                    Měděné plochy se rozlijí a zkontrolují na závěr.
+                  </p>
+                </div>
+                <div className="border-t border-[#343C4A] pt-3 flex flex-wrap items-center gap-3">
+                  {!hasRoutes && supportsRecovery && (
+                    <button
+                      type="button"
+                      disabled={isRunning}
+                      title="Top svisle, Bottom vodorovně, mřížka 10 mil, cena prokovu 120. Zachová šířky a odstupy."
+                      onClick={() => onChangeRouteConfig({
+                        topDirection: '|', bottomDirection: '-', routingGridMm: 0.254, viaCost: 120,
+                        optimizeTraces: true, skipPolygonNets: false, viaShape: 'round', traceStyle: 'standard',
+                      })}
+                      className="px-3 py-2 rounded text-xs border border-[#34535B] text-sky-300 disabled:opacity-40"
+                    >
+                      Předvolba pro sběrnice
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={isRunning || !supportsRecovery || !currentAirwiresCount}
+                    aria-describedby="recovery-description"
+                    onClick={() => void handleStartRouting({
+                      wholeBoardRecovery: true, effort: 'low', ripupExisting: false, respectBoardOutline: true,
+                    })}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded text-xs font-semibold bg-[#203C39] text-emerald-200 hover:bg-[#28504A] disabled:opacity-40 disabled:cursor-not-allowed"
+                  >
+                    <Play className="w-3.5 h-3.5" />
+                    {hasRoutes ? 'Jemné doroutování' : 'Jemné trasování'}
+                  </button>
+                  <p id="recovery-description" className="flex-1 min-w-52 text-[11px] text-[#B5BECA]">
+                    {!supportsRecovery ? 'Zapni pouze vrstvy Top a Bottom.' :
+                      !currentAirwiresCount ? 'Deska už nemá otevřené spoje.' :
+                      hasRoutes ? 'Zachová trasy i při zapnutém Ripup. Pro posledních 12 spojů může prohledat celý obrys v kroku 0,05 mm.' :
+                      'Na obdélníkové dvouvrstvé desce vyhradí místo pro vývody SMD a přeloží překážející trasy. Jedna varianta, výpočet může trvat několik minut.'}
                   </p>
                 </div>
               </div>
@@ -1456,6 +1559,8 @@ export const AutorouterModal: React.FC<AutorouterModalProps> = ({
                         project={selectedVariant.project}
                         libraries={libraries}
                         variantLabel={selectedVariant.label}
+                        live={selectedVariant.status !== 'done'}
+                        report={selectedVariant.report}
                         variantStrategy={
                           selectedVariant.status === 'running' && selectedVariant.phaseLabel
                             ? `${selectedVariant.phaseLabel} · ${selectedVariant.strategy}`
