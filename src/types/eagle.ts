@@ -488,6 +488,7 @@ export interface AutorouterDiagnosticReport {
   routingGrid?: { requestedMm: number; actualMm: number; cellsPerLayer: number; layers: number };
   preFlightConflicts: RuleViolation[];
   postRouteCopperViolations: RuleViolation[];
+  remainingAirwires?: EagleAirwire[];
   drcSanitizedCount: number;
   drcNeckdownCount: number;
   unroutedDiagnostics: AutorouterUnroutedDiagnostic[];

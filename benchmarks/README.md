@@ -69,6 +69,33 @@ Upravena je pouze záměrně změněná geometrie `wires`, `vias`, `totalLengthM
 
 ## BigBoard (#23): měření realistické dvouvrstvé desky
 
+### Automatické trasování od nuly
+
+V editoru otevřete BigBoard v11-2-2 bez spojů a prokovů. V dialogu `AUTO` v části 5 zvolte **Předvolba pro sběrnice** a **Jemné trasování**. Po dokončení zkontrolujte výsledek a zvolte **Použít variantu (End Job)**. Předvolba nastaví Top svisle, Bottom vodorovně, krok 10 mil, cenu prokovu 120, kruhové prokovy a optimalizaci. Zachová šířky a odstupy projektu. Na rozpracované desce se nabízí **Jemné doroutování**, které chrání stávající měď i při zaškrtnutém Ripup.
+
+Příkaz pro regresní test načte referenci z repozitáře, odstraní všechny signálové vodiče a prokovy a předá jednu prázdnou desku autorouteru. Nepřijímá předchozí výsledek. Zkontroluje spojení bez započtení polygonů, znovu načte XML a ověří i rozlité polygony. Selže při neúplném propojení, nových nálezech DRC nebo podlimitních šířkách či vrtání. Výstupní cesta je volitelná.
+
+```sh
+npm run bench:bigboard -- --test /tmp/bigboard-auto.brd
+npm run bench:bigboard -- --verify /tmp/bigboard-auto.brd
+PCBC_USE_BIGBOARD=1 npm run test:e2e -- --grep BigBoard
+```
+
+| BigBoard v11-2-2 | Výsledek |
+| --- | ---: |
+| Spoje bez polygonů před trasováním a po uložení | 587 → 0 otevřených |
+| Spoje po rozlití obou polygonů před trasováním a po uložení | 513 → 0 otevřených |
+| Nové nálezy DRC po načtení exportu | 0 |
+| Prokovy | 692 |
+| Délka vodičů | 21 572,33 mm |
+| Požadovaný a skutečný krok | 10 mil → 6 mil |
+
+Měřeno v Chromiu 158.0.8127.0 a Node 24.24.0. Na této desce je minimální šířka i mezera 0,1524 mm. Jemný režim rozdělí jejich součet na dva kroky a použije nejvýše požadovaný krok. Na každé vrstvě pracuje s 1 120 164 buňkami. Nejprve řeší krátké spoje SMD a širší vodiče. Při kolizi zkusí přeložit překážející větve a po propojení optimalizuje celé sítě. Trasy z referenční desky se používají jen ke srovnání. Reference má 282 prokovů a 17 910,16 mm vodičů. Původní nález `DRC-DIMENSION` u JP1 zůstává k mechanické kontrole.
+
+Jemná mřížka pro první průchod je dostupná pro prázdné obdélníkové desky se dvěma aktivními vrstvami, běžnými pravidly a nejvýše třemi miliony buněk na vrstvu. Při složitých omezeních, jiném obrysu nebo chráněné mědi se použije dosavadní algoritmus. Výpočet ve webovém editoru běží v jednom samostatném vlákně a může trvat několik minut.
+
+### Dřívější postupné měření
+
 ```sh
 npm run bench:bigboard -- low 0 0.254 70 /tmp/bigboard-pass1.brd trace-only
 npm run bench:bigboard -- medium 3 0.254 14 /tmp/bigboard-pass2.brd trace-only /tmp/bigboard-pass1.brd

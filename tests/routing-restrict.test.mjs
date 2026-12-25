@@ -501,3 +501,33 @@ test('opt-in whole-board recovery reaches a narrow passage beyond both local win
   assert.ok(result.project.board.signals[0].wires.some(w => w.y2 > 51));
   assert.deepEqual(project, before);
 });
+
+test('fine routing from an empty two-layer board connects crossing nets and reports the grid actually used', () => {
+  const { project, library } = polygonRoutingFixture();
+  const b = project.board;
+  const corners = [[0,0],[40,0],[40,30],[0,30]];
+  b.plainWires = corners.map(([x1,y1], i) => {
+    const [x2,y2] = corners[(i+1)%4];
+    return { id: 'edge'+i, layer: 20, x1,y1,x2,y2,width:0 };
+  });
+  b.signals[0].polygons = [];
+  b.elements.push(...[4,26].map((y,i) => ({ ...b.elements[0], id:'v'+i, name:'V'+i, x:20, y })));
+  b.signals.push({ name:'VERTICAL', wires:[], vias:[], polygons:[],
+    contactrefs:[{ element:'V0', pad:'1' }, { element:'V1', pad:'1' }] });
+  const before = structuredClone(project);
+  const config = {
+    effort:'low', routingGridMm:0.5, traceWidthMm:0.254, clearanceMm:0.2,
+    topDirection:'|', bottomDirection:'-', activeCopperLayers:[1,16],
+    viaShape:'round', viaCost:14, viaDrillMm:0.35, viaDiameterMm:0.7,
+    optimizeTraces:true, wholeBoardRecovery:true, ripupExisting:false, respectBoardOutline:true,
+  };
+  const result = solveSingleVariant(project, [library], config, buildAutorouterVariants(config)[0]);
+  assert.equal(result.totalAirwires, 2);
+  assert.equal(result.unroutedCount, 0);
+  assert.equal(result.drcCopperViolations, 0);
+  assert.equal(result.report.routingGrid.requestedMm, 0.5);
+  assert.ok(result.report.routingGrid.actualMm < 0.5);
+  assert.equal(computeAirwires(result.project.board, [library]).length, 0);
+  assert.ok(result.project.board.signals.every(s => s.wires.length > 0));
+  assert.deepEqual(project, before);
+});

@@ -1,3 +1,4 @@
+import { channelGrid, octagonRoutingMargin, routeChannels } from './channelRouting';
 import type {
   AutorouterDiagnosticReport,
   AutorouterEffort,
@@ -750,6 +751,7 @@ export function solveSingleVariant(
         generatedAt: new Date().toISOString(),
         preFlightConflicts: emptyPreFlight,
         postRouteCopperViolations: emptyPreFlight,
+        remainingAirwires: analysis.airwires,
         drcSanitizedCount: 0,
         drcNeckdownCount: 0,
         unroutedDiagnostics: [],
@@ -1758,6 +1760,34 @@ export function solveSingleVariant(
     };
   });
 
+  // The shared fine raster requires an empty rectangular board and ordinary
+  // two-layer routing. Protected copper and specialised rules stay on the
+  // existing general path, including the final checked recovery steps.
+  const prepareChannels = () => {
+    if (!cfg.wholeBoardRecovery || !mainOutline || topIdx !== 0 || botIdx !== 1 || numLayers !== 2 ||
+        preExistingWireIds.size || preExistingViaIds.size || topDir === 'off' || botDir === 'off' ||
+        routingRegions.length || cfg.viaShape !== 'round' || (cfg.traceStyle && cfg.traceStyle !== 'standard') ||
+        restrictZones.some(z => z.kind !== 'polygon' && z.kind !== 'wire') ||
+        !tasks.length || tasks.some(({ bothInsideBoard, rules: r }) =>
+          !bothInsideBoard || r.diffPair || r.highSpeed || r.viaFenceEnabled || r.guardTraceEnabled ||
+          r.allowedLayers !== 'both' || r.routingLayers?.length || r.starGround || r.noRightAngles ||
+          r.maxVias !== undefined || r.lengthGroup || r.targetLengthMm !== undefined ||
+          r.targetImpedanceOhm !== undefined || (r.classType !== 'standard' && r.classType !== 'power'))) return;
+    let gap = Math.max(clearance, ...Object.values(drcClr));
+    const profiles = workingSignals.map((signal, i) => {
+      const rule = rulesBySigId.get(i + 1)!;
+      gap = Math.max(gap, rule.effectiveClearanceMm, getMaxClassClearanceForClass(baseProject, rule.netClassId));
+      return {
+        width: getDesiredTraceWidth(signal.name, isPowerSignalName(signal.name)),
+        diameter: rule.viaDiameterMm,
+        drill: rule.viaDrillMm,
+      };
+    });
+    const grid = channelGrid(mainOutline, Math.min(...profiles.map(r => r.width)) + gap, userGridMm);
+    if (grid) return { grid, gap, profiles };
+  };
+  const fine = prepareChannels();
+
   // Sort tasks: RF (CPWG/Microstrip) FIRST, then Differential Pairs (P->N), then Sensitive Analog,
   // then High-Speed & Layer-Locked / Star-Ground nets, then variant ordering strategy.
   const getClassRoutePriority = (r: ResolvedSignalRules): number => {
@@ -1771,7 +1801,7 @@ export function solveSingleVariant(
     return 0;
   };
 
-  const orderedTasks = [...tasks].sort((a, b) => {
+  const orderedTasks = (fine ? [] : [...tasks]).sort((a, b) => {
     const pA = getClassRoutePriority(a.rules);
     const pB = getClassRoutePriority(b.rules);
     if (pA !== pB) return pB - pA;
@@ -2718,7 +2748,7 @@ export function solveSingleVariant(
   let ripupIterations = 0;
 
   const emitLiveProgress = (phaseLabel: string, force = false) => {
-    if (!onProgress) return;
+    if (!onProgress || fine) return;
     const now = performance.now();
     if (!force && now - lastProgressEmitMs < 70) return;
     lastProgressEmitMs = now;
@@ -3206,6 +3236,7 @@ export function solveSingleVariant(
   }
 
   // Exact geometric clearance check for a single segment on any copper layer 1..16 (Spatial-Hash accelerated)
+  const octagonAllowance = (p: PadObstacle) => fine ? octagonRoutingMargin(p) : 0;
   const isSegmentClean = (
     x1: number,
     y1: number,
@@ -3311,7 +3342,7 @@ export function solveSingleVariant(
                 ? getClassPairClearanceMm(baseProject, rulesA.netClassId, rulesP.netClassId, basePadClr)
                 : basePadClr;
             const reqPadClr = isGuardMode ? 0.008 : Math.max(0.12, Math.max(minWireDist, classPadClr)) + 0.006;
-            const d = obstacleSegmentDistance(p, x1, y1, x2, y2);
+            const d = obstacleSegmentDistance(p, x1, y1, x2, y2) - octagonAllowance(p);
             if (d < r + reqPadClr) return false;
           }
         }
@@ -3789,7 +3820,7 @@ export function solveSingleVariant(
 
   // Post-commit recovery pass: if any airwires remain (e.g. a Steiner branch shifted or a track was rejected by geometric guard),
   // attempt strict conflict-free routing (including DRC-legal neckdown) directly against the committed board!
-  const midAirwires = computeAirwires(workingBoard, libraries, [], baseProject).filter(
+  const midAirwires = fine ? [] : computeAirwires(workingBoard, libraries, [], baseProject).filter(
     (aw) => !skippedPolygonSignals.has(aw.signal)
   );
   if (midAirwires.length > 0) {
@@ -5479,6 +5510,31 @@ export function solveSingleVariant(
     }
   }
 
+  // The channel strategy produces rule-sized, straight grid segments.
+  // Feed them into the same island recovery, optimisation and final DRC.
+  if (fine) {
+    const { grid, profiles, gap } = fine;
+    const routed = routeChannels(grid, tasks, workingSignals, padObstacles, profiles, restrictZones,
+      gap, edgeClearance, [topDir, botDir], cfg.viaCost * 0.9, cfg.viaShape, runStamp,
+      cfg.optimizeTraces !== false, (label, done, round, preview) => {
+        const now = performance.now();
+        if (!onProgress || (done < totalAirwires && now - lastProgressEmitMs < 1500)) return;
+        lastProgressEmitMs = now;
+        const signals = preview();
+        onProgress({
+          phaseLabel: `${label} · ${grid.step} mm (${done}/${tasks.length})`,
+          routedCount: done, unroutedCount: totalAirwires - done, totalAirwires, ripupIterations: round,
+          elapsedMs: Math.round(now - variantStartMs),
+          viaCount: signals.reduce((n, signal) => n + signal.vias.length, 0),
+          totalLengthMm: signals.reduce((n, signal) => n + computeSignalCopperLengthMm(signal), 0),
+          project: { ...finalProject, board: { ...finalProject.board, signals } },
+        });
+      });
+    routedCount = routed.routed;
+    ripupIterations = routed.iterations;
+    finalProject = { ...finalProject, board: { ...finalProject.board, signals: routed.signals } };
+  }
+
   // 6G. Local High-Resolution Sub-Grid Corridor Patch Router (0.09–0.18 mm):
   // Routes the final stubborn airwires (fine-pitch 0.5mm USB-C/SOIC pads like J4/U$1, tight DIP pin gaps,
   // or branches stripped in 6E) on a dedicated local fine grid aligned directly to the pad center,
@@ -5518,7 +5574,7 @@ export function solveSingleVariant(
               const baseClr =
                 p.kind === 'hole' ? drcClr.drillClearanceMm : p.kind === 'smd' ? drcClr.smdViaMm : drcClr.padViaMm;
               const req = p.kind === 'hole' ? baseClr : getPairReqMm(baseClr, sigName, pName);
-              const d = obstaclePointDistance(p, vx, vy);
+              const d = obstaclePointDistance(p, vx, vy) - octagonAllowance(p);
               if (d - vr < req + 0.004) return false;
             }
           }
@@ -5587,6 +5643,9 @@ export function solveSingleVariant(
       for (let pRound = 0; pRound < (extended ? 3 : 2) && patchAirwires.length > 0; pRound++) {
         const wholeBoard = pRound === 2;
         if (wholeBoard && patchAirwires.length > 12) break;
+        let pending = wholeBoard && onProgress && skippedPolygonSignals.size
+          ? computeAirwires(finalProject.board, libraries, [], finalProject).length
+          : patchAirwires.length;
         // Reserve scarce cross-board corridors for the longest gaps first.
         const order = wholeBoard ? -1 : 1;
         patchAirwires.sort(
@@ -5672,6 +5731,19 @@ export function solveSingleVariant(
           const lToWx = (gx: number) => bMinX + gx * locStep;
           const lToWy = (gy: number) => bMinY + gy * locStep;
 
+          if (wholeBoard && onProgress) {
+            const signals = finalProject.board.signals;
+            onProgress({
+              phaseLabel: `Jemné doroutování · ${aw.signal} (${ai + 1}/${patchAirwires.length}) · ${locStep} mm`,
+              project: finalProject, totalAirwires, ripupIterations,
+              elapsedMs: Math.max(1, Math.round(performance.now() - variantStartMs)),
+              routedCount: Math.max(0, totalAirwires - pending), unroutedCount: pending,
+              viaCount: signals.reduce((n, s) => n + s.vias.length, 0),
+              totalLengthMm: signals.reduce((n, s) => n + s.wires.reduce(
+                (length, w) => length + Math.hypot(w.x2 - w.x1, w.y2 - w.y1), 0), 0),
+            });
+          }
+
           // Collect local obstacles once from spatial hashes
           const qPadMargin = Math.max(desiredW / 2, vr) + Math.max(drcClr.wireWireMm, drcClr.padViaMm, drcClr.wirePadMm, 0.5) + 0.8;
           const sBx0 = Math.floor((bMinX - qPadMargin) / SH_CELL);
@@ -5748,11 +5820,12 @@ export function solveSingleVariant(
                   const rowOff = gy * locCols;
                   for (let gx = 0; gx < locCols; gx++) {
                     const wx = lToWx(gx);
-                    if (!pointInPolygon(wx, wy, mainOutline)) {
+                    if (!fine && !pointInPolygon(wx, wy, mainOutline)) {
                       locViaBlk[rowOff + gx] = 1;
                       for (let lIdx = 0; lIdx < numLayers; lIdx++) locObs[lIdx * locLayerSize + rowOff + gx] = 1;
                     } else {
-                      const distance = distToPolygonEdges(wx, wy, mainOutline);
+                      const distance = fine ? Math.min(wx - bounds.minX, bounds.maxX - wx, wy - bounds.minY, bounds.maxY - wy) :
+                        distToPolygonEdges(wx, wy, mainOutline);
                       if (distance < edgeClearance + vr) locViaBlk[rowOff + gx] = 1;
                       if (distance < edgeClearance + hw) {
                         for (let lIdx = 0; lIdx < numLayers; lIdx++) locObs[lIdx * locLayerSize + rowOff + gx] = 1;
@@ -5767,8 +5840,8 @@ export function solveSingleVariant(
             for (const p of localPads) {
               if (p.sigId === sigId) {
                 // A wire can tap its own pad, but don't drill through it.
-                if (wholeBoard) {
-                  const gap = vr + 0.05;
+                if (extended) {
+                  const gap = vr + 0.05 + octagonAllowance(p);
                   const gx1 = lToGx(p.x + p.rx + gap), gy1 = lToGy(p.y + p.ry + gap);
                   for (let gy = lToGy(p.y - p.ry - gap); gy <= gy1; gy++) {
                     for (let gx = lToGx(p.x - p.rx - gap); gx <= gx1; gx++) {
@@ -5781,7 +5854,7 @@ export function solveSingleVariant(
               const pName = p.sigId > 0 ? workingSignals[p.sigId - 1]?.name || '' : '';
               const baseClr =
                 p.kind === 'hole' ? drcClr.drillClearanceMm : p.kind === 'smd' ? drcClr.smdWireMm : drcClr.wirePadMm;
-              const reqWClr = (p.kind === 'hole' ? baseClr : getPairReqMm(baseClr, sig.name, pName)) + hw + 0.008;
+              const reqWClr = (p.kind === 'hole' ? baseClr : getPairReqMm(baseClr, sig.name, pName)) + hw + 0.008 + octagonAllowance(p);
               const gx0 = lToGx(p.x - p.rx - reqWClr);
               const gx1 = lToGx(p.x + p.rx + reqWClr);
               const gy0 = lToGy(p.y - p.ry - reqWClr);
@@ -5803,7 +5876,7 @@ export function solveSingleVariant(
               }
               const baseVClr =
                 p.kind === 'hole' ? drcClr.drillClearanceMm : p.kind === 'smd' ? drcClr.smdViaMm : drcClr.padViaMm;
-              const reqVClr = (p.kind === 'hole' ? baseVClr : getPairReqMm(baseVClr, sig.name, pName)) + vr + 0.01;
+              const reqVClr = (p.kind === 'hole' ? baseVClr : getPairReqMm(baseVClr, sig.name, pName)) + vr + 0.01 + octagonAllowance(p);
               const vgx0 = lToGx(p.x - p.rx - reqVClr);
               const vgx1 = lToGx(p.x + p.rx + reqVClr);
               const vgy0 = lToGy(p.y - p.ry - reqVClr);
@@ -5972,7 +6045,7 @@ export function solveSingleVariant(
             }
 
             // Clean pad-centerline escape carve-out for start/end own pads (enables 0.5mm USB-C & VBUS straight exit!)
-            for (const p of wholeBoard ? [] : ownEndPads) {
+            for (const p of extended ? [] : ownEndPads) {
               const gx0 = lToGx(p.x - p.rx * 0.5);
               const gx1 = lToGx(p.x + p.rx * 0.5);
               const gy0 = lToGy(p.y - p.ry * 0.5);
@@ -6053,7 +6126,7 @@ export function solveSingleVariant(
               for (let lIdx = 0; lIdx < numLayers; lIdx++) {
                 if (!(ea.mask & (1 << lIdx))) continue;
                 const idx = lIdx * locLayerSize + egy * locCols + egx;
-                if (wholeBoard && (locObs[idx] || !(allowedMask & (1 << lIdx)))) continue;
+                if (extended && (locObs[idx] || !(allowedMask & (1 << lIdx)))) continue;
                 locObs[idx] = 0;
                 locGoal[idx] = 1;
                 endAnchorByCell.set(idx, ea);
@@ -6081,7 +6154,7 @@ export function solveSingleVariant(
               for (let lIdx = 0; lIdx < numLayers; lIdx++) {
                 if (!(sa.mask & (1 << lIdx))) continue;
                 const idx = lIdx * locLayerSize + sgy * locCols + sgx;
-                if (wholeBoard && (locObs[idx] || !(allowedMask & (1 << lIdx)))) continue;
+                if (extended && (locObs[idx] || !(allowedMask & (1 << lIdx)))) continue;
                 locObs[idx] = 0;
                 startAnchorByCell.set(idx, sa);
                 if (locG[idx] > 0) {
@@ -6307,6 +6380,7 @@ export function solveSingleVariant(
               continue;
             }
             patchDrc = nextDrc;
+            pending--;
             for (const w of newWires) {
               insertWireHash({ sigId, w });
             }
@@ -6361,7 +6435,7 @@ export function solveSingleVariant(
   // Optimize only ordinary two-layer routes after all recovery passes.
   // The spatial index is a cheap conservative prefilter; final DRC sees
   // the actual candidate board, including routes accepted by this pass.
-  if (numLayers === 2 && topDir !== 'off' && botDir !== 'off' &&
+  if (!fine && numLayers === 2 && topDir !== 'off' && botDir !== 'off' &&
       activeLayers.includes(1) && activeLayers.includes(16)) {
     let indexedProject: EagleProject | undefined;
     finalProject = optimizeFinalViaTransitions(finalProject, libraries, cfg, preExistingWireIds, preExistingViaIds,
@@ -6395,6 +6469,9 @@ export function solveSingleVariant(
     }
   }
 
+  if (onProgress && cfg.wholeBoardRecovery) {
+    routedCount = Math.max(0, totalAirwires - computeAirwires(finalProject.board, libraries, [], finalProject).length);
+  }
   onProgress?.({
     phaseLabel: 'Rozlití mědi a závěrečná DRC',
     routedCount,
@@ -6688,14 +6765,16 @@ export function solveSingleVariant(
 
   const report: AutorouterDiagnosticReport = {
     generatedAt: new Date().toISOString(),
-    routingGrid: { requestedMm: userGridMm, actualMm: step, cellsPerLayer: layerSize, layers: numLayers },
+    routingGrid: { requestedMm: userGridMm, actualMm: fine?.grid.step ?? step,
+      cellsPerLayer: fine ? fine.grid.cols * fine.grid.rows : layerSize, layers: numLayers },
     preFlightConflicts: baselineConflicts,
     postRouteCopperViolations,
+    remainingAirwires,
     drcSanitizedCount,
     drcNeckdownCount,
     unroutedDiagnostics,
     recommendations,
-    summaryText: `Naroutováno ${routedCount}/${totalAirwires} spojů. Zbývá ${remainingAirwires.length} airwires; nových DRC nálezů: ${newConflictCount}. Mřížka: ${step.toFixed(4)} mm (požadováno ${userGridMm} mm). Výsledek se vyhodnocoval proti dostupným pravidlům EAGLE.`,
+    summaryText: `Naroutováno ${routedCount}/${totalAirwires} spojů. Zbývá ${remainingAirwires.length} airwires; nových DRC nálezů: ${newConflictCount}. Mřížka: ${(fine?.grid.step ?? step).toFixed(4)} mm (požadováno ${userGridMm} mm). Výsledek se vyhodnocoval proti dostupným pravidlům EAGLE.`,
   };
 
   return {
@@ -6727,8 +6806,16 @@ export async function runSmartAutorouterAsync(
   config: EagleRouteConfig,
   callbacks?: SmartAutorouterCallbacks
 ): Promise<AutorouterVariantResult[]> {
-  if (config.respectBoardOutline !== false) routingOutline(project.board, libraries);
-  const specs = buildAutorouterVariants(config);
+  if (config.respectBoardOutline !== false) {
+    const outline = routingOutline(project.board, libraries);
+    if (config.wholeBoardRecovery && !outline) {
+      throw new Error('Jemné doroutování vyžaduje uzavřený obrys desky na vrstvě Dimension.');
+    }
+  }
+  // A full-board pass can allocate hundreds of MiB. Run only the chosen
+  // layer directions, never the entire pool of competing variants.
+  const variants = buildAutorouterVariants(config);
+  const specs = config.wholeBoardRecovery ? variants.slice(0, 1) : variants;
   const initialResults: AutorouterVariantResult[] = specs.map((s) => ({
     id: s.id,
     label: s.label,
@@ -6994,6 +7081,10 @@ export async function runSmartAutorouterAsync(
     } catch (error) {
       console.warn('Autorouter worker setup failed, falling back to the main thread:', error);
     }
+  }
+
+  if (config.wholeBoardRecovery && typeof window !== 'undefined') {
+    throw new Error('Jemné doroutování vyžaduje funkční Web Worker. Stávající trasy zůstaly beze změny.');
   }
 
   // Fallback: single-threaded async yielding execution if Web Workers are unavailable

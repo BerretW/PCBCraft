@@ -41,7 +41,7 @@ async function save(page: Page) {
   const detail = await page.request.get(response.url());
   expect(detail.ok()).toBe(true);
   const { schematicXml, boardXml } = await detail.json();
-  return { sch: xmlText(schematicXml), brd: xmlText(boardXml) };
+  return { sch: schematicXml == null ? '' : xmlText(schematicXml), brd: xmlText(boardXml) };
 }
 
 async function inspect(page: Page, xml: string) {
@@ -206,3 +206,76 @@ test('import an existing schematic and board, then sign out', async ({ page }) =
     await expect(page.getByRole('dialog', { name: 'Přihlášení' })).toBeVisible();
   });
 });
+
+test('whole-board recovery previews one variant, keeps existing copper and survives save and reopen', async ({ page }) => {
+  const brd = `<?xml version="1.0" encoding="utf-8"?>
+    <eagle version="9.6.2"><drawing><board>
+    <plain>
+      <wire x1="0" y1="0" x2="40" y2="0" layer="20" width="0"/>
+      <wire x1="40" y1="0" x2="40" y2="60" layer="20" width="0"/>
+      <wire x1="40" y1="60" x2="0" y2="60" layer="20" width="0"/>
+      <wire x1="0" y1="60" x2="0" y2="0" layer="20" width="0"/>
+      ${[41,42].map(layer => `<rectangle x1="17" y1="-1" x2="23" y2="51.04" layer="${layer}"/>
+        <rectangle x1="17" y1="51.46" x2="23" y2="61" layer="${layer}"/>`).join('')}
+    </plain>
+    <libraries><library name="Test"><packages><package name="SMD">
+      <smd name="1" x="0" y="0" dx="1" dy="1" layer="1"/>
+    </package></packages></library></libraries>
+    <classes><class number="0" name="default" width="0.254" drill="0.35"/></classes>
+    <elements><element name="U1" library="Test" package="SMD" x="8" y="15" value=""/>
+      <element name="U2" library="Test" package="SMD" x="32" y="15" value=""/></elements>
+    <signals><signal name="GAP"><contactref element="U1" pad="1"/><contactref element="U2" pad="1"/>
+      <wire x1="8" y1="15" x2="11" y2="15" layer="1" width="0.254"/>
+    </signal></signals></board></drawing></eagle>`;
+  await page.locator('input[accept=".sch,.brd,.epf,.dru,.xml"]').setInputFiles({
+    name: 'GapRecovery.brd', mimeType: 'text/xml', buffer: Buffer.from(brd),
+  });
+  await expect(activeFolder(page)).toContainText('GapRecovery.brd');
+  const before = (await save(page)).brd;
+  await command(page, 'AUTO');
+  const run = button(page, 'Jemné doroutování');
+  await expect(run).toBeEnabled({ timeout: 5000 });
+  await run.click();
+  const apply = button(page, 'Použít variantu (End Job)');
+  await expect(apply).toBeEnabled({ timeout: 30000 });
+  await expect(page.getByText(/Varianta 2:/)).toHaveCount(0);
+  await apply.click();
+  const routed = (await save(page)).brd;
+  expect(routed).not.toEqual(before);
+  const fixed = /<wire x1="8" y1="15" x2="11" y2="15" width="0.254" layer="1"/;
+  expect(routed).toMatch(fixed);
+  expect(routed).toMatch(/<wire [^>]*y[12]="51\.2\d*"/);
+  await page.reload();
+  await button(page, 'GapRecovery').dblclick();
+  await expect(activeFolder(page)).toContainText('GapRecovery.brd');
+  expect((await save(page)).brd).toBe(routed);
+});
+
+// Opt in with PCBC_USE_BIGBOARD=1. The full pour and DRC take several minutes.
+if (process.env.PCBC_USE_BIGBOARD === '1') {
+  test('BigBoard routes from zero copper in the editor with the bus preset', async ({ page }, testInfo) => {
+    test.setTimeout(900_000);
+    const xml = await readFile('example data/SBC_65C02_IRQ_BigBoard_v11-2-2.brd', 'utf8');
+    const empty = await page.evaluate(source => {
+      const doc = new DOMParser().parseFromString(source, 'application/xml');
+      if (doc.querySelectorAll('signals > signal > contactref').length !== 738) throw Error('Wrong BigBoard input');
+      doc.querySelectorAll('signals > signal > wire, signals > signal > via').forEach(node => node.remove());
+      return new XMLSerializer().serializeToString(doc);
+    }, xml);
+    await page.locator('input[accept=".sch,.brd,.epf,.dru,.xml"]').setInputFiles({
+      name: 'BigBoard-empty.brd', mimeType: 'text/xml', buffer: Buffer.from(empty),
+    });
+    await expect(activeFolder(page)).toContainText('BigBoard-empty.brd', { timeout: 120_000 });
+    await command(page, 'AUTO');
+    await button(page, 'Předvolba pro sběrnice').click({ timeout: 180_000 });
+    await button(page, 'Jemné trasování').click();
+    const apply = button(page, 'Použít variantu (End Job)');
+    await expect(apply).toBeEnabled({ timeout: 600_000 });
+    await expect(page.getByText(/^Dokončeno!/)).toContainText('100% (587 spojů');
+    await apply.click();
+    const { brd } = await save(page);
+    await testInfo.attach('BigBoard-auto.brd', { body: Buffer.from(brd), contentType: 'application/xml' });
+    expect(brd).toContain('<via ');
+    expect(brd.match(/<contactref /g)).toHaveLength(738);
+  });
+}
