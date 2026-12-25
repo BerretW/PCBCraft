@@ -279,3 +279,74 @@ if (process.env.PCBC_USE_BIGBOARD === '1') {
     expect(brd.match(/<contactref /g)).toHaveLength(738);
   });
 }
+
+test('AUTO manages DRU, cancels cleanly, discards stale results and preserves a shifted outline', async ({ page }) => {
+  const brd = `<?xml version="1.0" encoding="utf-8"?>
+    <eagle version="9.6.2"><drawing><board>
+    <plain>
+      <wire x1="-5" y1="-2" x2="35" y2="-2" layer="20" width="0"/>
+      <wire x1="35" y1="-2" x2="35" y2="18" layer="20" width="0"/>
+      <wire x1="35" y1="18" x2="-5" y2="18" layer="20" width="0"/>
+      <wire x1="-5" y1="18" x2="-5" y2="-2" layer="20" width="0"/>
+    </plain>
+    <libraries><library name="Test"><packages><package name="SMD">
+      <smd name="1" x="0" y="0" dx="1" dy="1" layer="1"/>
+    </package></packages></library></libraries>
+    <elements><element name="U1" library="Test" package="SMD" x="2" y="10" value=""/>
+      <element name="U2" library="Test" package="SMD" x="29" y="10" value=""/></elements>
+    <signals><signal name="DATA"><contactref element="U1" pad="1"/><contactref element="U2" pad="1"/>
+      <wire x1="2" y1="10" x2="5" y2="10" layer="1" width="0.35"/>
+    </signal></signals></board></drawing></eagle>`;
+  await page.locator('input[accept=".sch,.brd,.epf,.dru,.xml"]').setInputFiles({
+    name: 'Rules.brd', mimeType: 'text/xml', buffer: Buffer.from(brd),
+  });
+  await expect(activeFolder(page)).toContainText('Rules.brd');
+  const before = (await save(page)).brd;
+  await command(page, 'AUTO');
+  const openRules = button(page, 'Správa DRU');
+  const summary = page.getByRole('region', { name: 'Pravidla desky' });
+  const initial = await summary.innerText();
+  await openRules.click();
+  const dialog = page.getByRole('dialog', { name: 'Správa DRU' });
+  await expect(dialog.getByText('Obrys desky', { exact: false })).toHaveCount(0);
+  await dialog.getByRole('button', { name: /JLCPCB 2-Layer Standard/ }).click();
+  await button(page, 'Zrušit').click();
+  await expect(summary).toHaveText(initial, { useInnerText: true });
+  await button(page, 'Jemné doroutování').click();
+  await expect(button(page, 'Použít variantu (End Job)')).toBeEnabled({ timeout: 30000 });
+  await page.getByRole('button', { name: /Nastavení \(AutoRouter Setup\)/ }).click();
+  await openRules.click();
+  const input = dialog.locator('input[type=file]');
+  await input.setInputFiles({ name:'broken.dru', mimeType:'text/plain', buffer:Buffer.from('msWidth = bad') });
+  await expect(dialog.getByRole('alert')).toContainText('neobsahuje platná pravidla');
+  await input.setInputFiles('example data/jlcpcb-4layers.dru');
+  await expect(dialog.getByText(/Načten soubor jlcpcb-4layers/)).toBeVisible();
+  await dialog.getByLabel('Minimální šířka spoje v mm').fill('0.22');
+  await dialog.getByLabel('Minimální mezikruží v mm').fill('0.18');
+  const [file] = await Promise.all([page.waitForEvent('download'), button(page, 'Export .dru').click()]);
+  const exported = await readFile(await file.path(), 'utf8');
+  expect(exported).toContain('msWidth = 0.22mm');
+  expect(exported).toContain('mdWirePad = 0.2mm');
+  expect(exported).toContain('rlMinViaOuter = 0.18mm');
+  await button(page, 'Použít pravidla v AUTO').click();
+  await expect(summary).toContainText('jlcpcb-4layers');
+  await expect(summary).toContainText('0.22 mm');
+  await expect(page.getByRole('button', { name: /Varianty routování \(0\/0\)/ })).toBeVisible();
+  await expect(page.getByText('4L', { exact:true }).first()).toBeVisible();
+  await expect(button(page, 'Jemné doroutování')).toBeDisabled();
+  await page.getByText('Zavřít', { exact:true }).click();
+  const saved = (await save(page)).brd;
+  for (const tag of ['plain', 'signals']) {
+    const section = (xml: string) => xml.split('<' + tag + '>')[1].split('</' + tag + '>')[0];
+    expect(section(saved)).toBe(section(before));
+  }
+  expect(saved).toContain('<param name="msWidth" value="0.22mm"');
+  expect(saved).toContain('<param name="rlMinViaOuter" value="0.18mm"');
+  await page.reload();
+  await button(page, 'Rules').dblclick();
+  await command(page, 'AUTO');
+  await expect(summary).toContainText('jlcpcb-4layers');
+  await expect(summary).toContainText('0.22 mm');
+  await expect(page.getByText('4L', { exact:true }).first()).toBeVisible();
+  await expect(button(page, 'Jemné doroutování')).toBeDisabled();
+});

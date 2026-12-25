@@ -6,3 +6,14 @@
 4. Na desce ověřte Ratsnest, ERC/DRC, obrys a výsledek přelití mědi. Hlášení nástroje nejsou certifikací vyrobitelnosti.
 5. Po změně vyčkejte na dokončení synchronizace. Při chybě nepřepisujte jinou kopii a nezavírejte jedinou otevřenou verzi; exportujte lokální soubory. Před předáním projektu jej znovu otevřete a porovnejte s originálem podle [pravidel kompatibility](DATA_COMPATIBILITY.md).
 6. Odkaz ke **čtení** umožňuje veřejný náhled, odkaz k **editaci** po přihlášení uděluje oprávnění ke konkrétnímu projektu. Neposílejte odkazy do veřejných hlášení. Více v [provozní příručce](../DEPLOYMENT.md).
+
+## Pravidla desky a autorouter
+
+V editoru desky spusťte `AUTO`. V horní části nastavení se zobrazí aktuální profil, skladba vrstev a minimální rozměry z pravidel desky.
+
+1. Klikněte na **Správa DRU**. Načtěte soubor EAGLE `.dru` nebo vyberte profil výrobce. Zkontrolujte minimální šířku, vrtání, mezikruží, odstup od hrany a skladbu vrstev. Na kartě **Rozestupy** lze zvlášť upravit mezery mezi vodiči, ploškami a prokovy.
+2. **Export .dru** stáhne i dosud nepotvrzené úpravy. **Zrušit** ponechá dosavadní pravidla i vypočtené varianty.
+3. **Použít pravidla v AUTO** uloží pravidla do desky a vrátí vás do nastavení. Při zapnutém převzetí parametrů se upraví také výchozí hodnoty autorouteru. Při vypnutém převzetí stále platí minima desky a omezení jednotlivých tříd.
+4. Zkontrolujte novou předběžnou kontrolu DRC. Dříve vypočtené varianty se po uložení pravidel zruší. Stávající měď, poloha součástek i obrys desky zůstanou beze změny.
+
+Pro prázdnou dvouvrstvou desku se sběrnicemi vyzkoušejte v části 5 **Předvolba pro sběrnice** a **Jemné trasování**. Na rozpracované desce použijte **Jemné doroutování**. Výsledek se přenese na desku až po potvrzení **Použít variantu (End Job)**. [Opakovatelný test na BigBoard](../benchmarks/README.md#automatické-trasování-od-nuly) uvádí nastavení, výsledky a omezení.

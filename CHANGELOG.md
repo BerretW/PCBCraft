@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- V dialogu AUTO je dostupná správa DRU včetně profilů, importu, exportu a matice rozestupů. Změna pravidel zruší vypočtené varianty a spustí novou kontrolu. Uložení pravidel bez změny rozměrů zachová původní obrys desky.
+
 - Autorouter (#23) má v dialogu AUTO předvolbu pro sběrnice a volitelné jemné trasování dvouvrstvých desek. BigBoard v11-2-2 zvládne z prázdného vstupu všech 587 spojů, 692 prokovů a žádné nové nálezy DRC po načtení exportu s polygony. Původní nález JP1 zůstává. Postup a regresní test popisuje [benchmark](benchmarks/README.md#automatické-trasování-od-nuly).
 
 - Autorouter (#23) má v benchmarku BigBoard volitelné doroutování přes celý obrys. Když po místních pokusech zbývá nejvýše 12 spojů na dvou vrstvách, může hledat průchod i mimo dosavadní okna na mřížce 0,05 mm. Výchozí režim zůstává stejný. Ověření a obnovení desky teď kontroluje také přiřazení tříd sítí včetně napájení.

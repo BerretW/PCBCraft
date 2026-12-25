@@ -43,7 +43,7 @@ import {
   serializeSchematicToXml,
 } from './engine/eagleXml';
 import { resolveSignalRules } from './engine/netRules';
-import { parseEagleDruFile } from './engine/eagleDru';
+import { parseEagleDruFile, parseLayerSetupLayers } from './engine/eagleDru';
 import {
   deleteCloudLibrary,
   deleteProjectFromCloud,
@@ -3164,7 +3164,8 @@ export default function App({ initialUser }: { initialUser: AuthUser }) {
   const handleSaveDrcAndBoardSize = (nextDrc: EagleDrcSettings, nextW: number, nextH: number) => {
     let updatedRef: EagleProject | null = null;
     mutateProject((prev) => {
-      const resized = resizeBoardOutline(prev, nextW, nextH);
+      const resized = prev.board.widthMm === nextW && prev.board.heightMm === nextH
+        ? prev : resizeBoardOutline(prev, nextW, nextH);
       updatedRef = {
         ...resized,
         board: {
@@ -3633,6 +3634,7 @@ export default function App({ initialUser }: { initialUser: AuthUser }) {
             ? Math.max(brdDrc.minClearanceMm ?? 0.2, defCls.clearanceMm)
             : brdDrc.minClearanceMm ?? defCls?.clearanceMm ?? 0.2;
         handleUpdateRouteConfig({
+          activeCopperLayers: parseLayerSetupLayers(brdDrc?.layerSetup),
           clearanceMm: syncedClr,
           traceWidthMm: Math.max(defCls?.widthMm ?? 0, brdDrc.minTraceWidthMm ?? 0.254),
           viaDrillMm: Math.max(defCls?.viaDrillMm ?? 0, brdDrc.minDrillMm ?? 0.4),
@@ -4011,6 +4013,7 @@ export default function App({ initialUser }: { initialUser: AuthUser }) {
         const defCls = importedClasses?.find((c) => c.id === 0);
         const brdDrc = parsedBrd.board.drc;
         handleUpdateRouteConfig({
+          activeCopperLayers: parseLayerSetupLayers(brdDrc?.layerSetup),
           clearanceMm: Math.max(brdDrc?.minClearanceMm ?? 0.2, defCls?.clearanceMm ?? 0),
           traceWidthMm: Math.max(defCls?.widthMm ?? 0, brdDrc?.minTraceWidthMm ?? 0.254),
           viaDrillMm: Math.max(defCls?.viaDrillMm ?? 0, brdDrc?.minDrillMm ?? 0.4),
@@ -4114,6 +4117,7 @@ export default function App({ initialUser }: { initialUser: AuthUser }) {
         const defCls = importedClasses?.find((c) => c.id === 0);
         const brdDrc = parsedBrd.board.drc;
         handleUpdateRouteConfig({
+          activeCopperLayers: parseLayerSetupLayers(brdDrc?.layerSetup),
           clearanceMm: Math.max(brdDrc?.minClearanceMm ?? 0.2, defCls?.clearanceMm ?? 0),
           traceWidthMm: Math.max(defCls?.widthMm ?? 0, brdDrc?.minTraceWidthMm ?? 0.254),
           viaDrillMm: Math.max(defCls?.viaDrillMm ?? 0, brdDrc?.minDrillMm ?? 0.4),
@@ -5293,6 +5297,12 @@ export default function App({ initialUser }: { initialUser: AuthUser }) {
         routeConfig={routeConfig}
         onChangeRouteConfig={handleUpdateRouteConfig}
         onUpdateNetRuleOverride={(sig, patch) => handleUpdateNetRuleOverride(sig, patch)}
+        onSaveDru={drc => {
+          // AUTO already runs preflight against the new project. Changing
+          // rules must never regenerate Dimension or alter routed copper.
+          mutateProject(prev => ({ ...prev, board: { ...prev.board, drc } }));
+          showToast('Pravidla desky byla uložena. Autorouter znovu prověří desku.');
+        }}
         onApplyRoutedProject={(routedProj, summary) => {
           mutateProject(() => routedProj);
           setMode('board');

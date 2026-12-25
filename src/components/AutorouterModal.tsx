@@ -26,6 +26,7 @@ import {
   type AutorouterRecommendation,
   type AutorouterTraceStyle,
   type AutorouterVariantResult,
+  type EagleDrcSettings,
   type EagleLibrary,
   type EagleNetRuleOverride,
   type EagleProject,
@@ -40,6 +41,7 @@ import {
 import { analyzeDrc } from '../engine/eagleCadOps';
 import { getProjectDiffPairs, getProjectNetClasses } from '../engine/netRules';
 import { getDetectedCpuCores, isAutorouterVariantApplicable, runSmartAutorouterAsync } from '../engine/smartAutorouter';
+import { DrcDialog } from './DrcDialog';
 import { EmptyVariantPreview, VariantBoardPreview } from './VariantBoardPreview';
 
 interface AutorouterModalProps {
@@ -49,6 +51,7 @@ interface AutorouterModalProps {
   routeConfig: EagleRouteConfig;
   onChangeRouteConfig: (updates: Partial<EagleRouteConfig>) => void;
   onUpdateNetRuleOverride?: (signalName: string, patch: Partial<EagleNetRuleOverride>) => void;
+  onSaveDru: (rules: EagleDrcSettings) => void;
   onApplyRoutedProject: (routedProject: EagleProject, summary: string) => void;
   onOpenNetClasses?: () => void;
   onClose: () => void;
@@ -66,10 +69,12 @@ export const AutorouterModal: React.FC<AutorouterModalProps> = ({
   onChangeRouteConfig,
   onUpdateNetRuleOverride,
   onApplyRoutedProject,
+  onSaveDru,
   onOpenNetClasses,
   onClose,
 }) => {
   const [tab, setTab] = useState<'setup' | 'variants' | 'report'>('setup');
+  const [editingDru, setEditingDru] = useState(false);
   const [isRunning, setIsRunning] = useState(false);
   const [statusText, setStatusText] = useState('');
   const [activeThreads, setActiveThreads] = useState(0);
@@ -127,8 +132,8 @@ export const AutorouterModal: React.FC<AutorouterModalProps> = ({
   );
   const fmtMmMil = (mm: number) =>
     displayUnit === 'mil'
-      ? `${Number((mm / 0.0254).toFixed(1))} mil (${Number(mm.toFixed(3))} mm)`
-      : `${Number(mm.toFixed(3))} mm (${Number((mm / 0.0254).toFixed(1))} mil)`;
+      ? `${Number((mm / 0.0254).toFixed(1))} mil (${Number(mm.toFixed(4))} mm)`
+      : `${Number(mm.toFixed(4))} mm (${Number((mm / 0.0254).toFixed(1))} mil)`;
 
   const activeCopperLayers = useMemo(() => {
     const raw = routeConfig.activeCopperLayers;
@@ -153,10 +158,21 @@ export const AutorouterModal: React.FC<AutorouterModalProps> = ({
   useEffect(() => {
     if (!open) {
       abortRef.current?.abort();
+      setEditingDru(false);
       setIsRunning(false);
       setActiveThreads(0);
     }
   }, [open]);
+
+  // A variant contains a whole board snapshot. Applying it under different
+  // rules would put back the old DRU and bypass the new preflight.
+  useEffect(() => {
+    setVariants([]);
+    setSelectedVariantId(null);
+    setStatusText('');
+    setShowPreFlightDetails(false);
+    setTab('setup');
+  }, [project.id, project.board.drc]);
 
   // ArrowUp / ArrowDown keyboard navigation to quickly flip between finished routing variants
   useEffect(() => {
@@ -178,6 +194,22 @@ export const AutorouterModal: React.FC<AutorouterModalProps> = ({
   }, [open, tab, variants, selectedVariantId]);
 
   if (!open) return null;
+  const rules = project.board.drc;
+  if (editingDru) {
+    return (
+      <DrcDialog
+        open
+        rulesOnly
+        drc={rules}
+        boardWidthMm={project.board.widthMm}
+        boardHeightMm={project.board.heightMm}
+        routeConfig={routeConfig}
+        onChangeRouteConfig={onChangeRouteConfig}
+        onClose={() => setEditingDru(false)}
+        onSaveAndCheck={onSaveDru}
+      />
+    );
+  }
 
   const effort: AutorouterEffort = routeConfig.effort || 'medium';
   const traceStyle: AutorouterTraceStyle = routeConfig.traceStyle || 'standard';
@@ -514,6 +546,31 @@ export const AutorouterModal: React.FC<AutorouterModalProps> = ({
         <div className="p-5 overflow-y-auto space-y-4 text-xs">
           {tab === 'setup' && (
             <>
+              <section aria-label="Pravidla desky" className="flex flex-wrap items-center justify-between gap-3 rounded border border-[#344255] bg-[#141B25] px-3.5 py-3">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2 font-semibold text-sky-200">
+                    <FileText className="h-4 w-4 shrink-0" />
+                    <span className="truncate">{rules.druName || 'Pravidla desky'}</span>
+                    <code className="text-[11px] text-slate-400">{rules.layerSetup || '(1*16)'}</code>
+                  </div>
+                  <div className="mt-1 flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-slate-300">
+                    <span>Min. šířka {fmtMmMil(rules.minTraceWidthMm)}</span>
+                    <span>Min. mezera {fmtMmMil(rules.minClearanceMm)}</span>
+                    <span>Min. vrtání {fmtMmMil(rules.minDrillMm)}</span>
+                  </div>
+                  {variants.length > 0 && (
+                    <p className="mt-1 text-[11px] text-amber-300">Uložením pravidel se zruší vypočtené varianty.</p>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  disabled={isRunning}
+                  onClick={() => setEditingDru(true)}
+                  className="rounded border border-sky-500/40 bg-sky-500/10 px-3 py-2 font-semibold text-sky-200 hover:bg-sky-500/20 disabled:opacity-40"
+                >
+                  Správa DRU
+                </button>
+              </section>
               {/* Pre-Flight Board DRC Check Banner (before running AutoRouter) */}
               {preFlightViolations.length === 0 ? (
                 <div className="bg-emerald-950/35 border border-emerald-600/40 rounded px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">

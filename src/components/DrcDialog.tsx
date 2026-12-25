@@ -13,7 +13,9 @@ import {
 import type { EagleClearanceMatrix, EagleDrcSettings, EagleRouteConfig } from '../types/eagle';
 import {
   EAGLE_DRU_PRESETS,
+  parseDruLengthToMm,
   parseEagleDruFile,
+  parseLayerSetupLayers,
   serializeEagleDruFile,
   type EagleDruPreset,
 } from '../engine/eagleDru';
@@ -21,6 +23,7 @@ import { resolveDrcClearanceMatrix } from '../engine/netRules';
 
 interface DrcDialogProps {
   open: boolean;
+  rulesOnly?: boolean;
   drc: EagleDrcSettings;
   boardWidthMm: number;
   boardHeightMm: number;
@@ -91,6 +94,7 @@ function computeMatrixMin(m: EagleClearanceMatrix): number {
 
 export const DrcDialog: React.FC<DrcDialogProps> = ({
   open,
+  rulesOnly = false,
   drc,
   boardWidthMm,
   boardHeightMm,
@@ -109,6 +113,9 @@ export const DrcDialog: React.FC<DrcDialogProps> = ({
   const [syncAutorouter, setSyncAutorouter] = useState(true);
   const [pendingRouteUpdates, setPendingRouteUpdates] = useState<Partial<EagleRouteConfig> | null>(null);
   const [loadedSummary, setLoadedSummary] = useState<string | null>(null);
+  const [importError, setImportError] = useState('');
+  const [reading, setReading] = useState(false);
+  const importId = useRef(0);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
@@ -121,7 +128,11 @@ export const DrcDialog: React.FC<DrcDialogProps> = ({
       setHMm(boardHeightMm);
       setPendingRouteUpdates(null);
       setLoadedSummary(null);
+      setImportError('');
+      setReading(false);
+      setActiveTab('general');
     }
+    return () => { importId.current++; };
   }, [open, drc, boardWidthMm, boardHeightMm]);
 
   if (!open) return null;
@@ -163,36 +174,61 @@ export const DrcDialog: React.FC<DrcDialogProps> = ({
 
   const handleLoadDruFile = async (file: File | undefined) => {
     if (!file) return;
-    const text = await file.text();
-    const parsed = parseEagleDruFile(text, file.name);
-    const resolved = resolveDrcClearanceMatrix(parsed.drc);
-    setDraft({ ...parsed.drc, clearanceMatrix: resolved });
-    setMatrix(resolved);
-    setUniformClearanceMm(parsed.drc.minClearanceMm);
-    setPendingRouteUpdates(parsed.suggestedRouteConfig);
-    setLoadedSummary(
-      `Načten soubor ${file.name} (${Object.keys(parsed.rawParams).length} parametrů EAGLE DRU · vrstvy ${parsed.layerSetup} · Wire-Wire ${resolved.wireWireMm} mm, Wire-Pad ${resolved.wirePadMm} mm, Wire-Via ${resolved.wireViaMm} mm)`
-    );
+    const request = ++importId.current;
+    setReading(true);
+    setImportError('');
+    try {
+      const parsed = parseEagleDruFile(await file.text(), file.name);
+      if (request !== importId.current) return;
+      const keys = ['msWidth', 'msDrill', 'mdWireWire', 'mdWirePad', 'mdWireVia', 'mdCopperDimension',
+        'mdViaVia', 'mdPadPad', 'mdPadVia', 'mdSmdPad', 'mdSmdVia', 'mdSmdSmd', 'mdDrill', 'rlMinViaOuter',
+        'mdViaViaSameLayer', 'rlMinPadTop'];
+      const present = keys.filter(key => key in parsed.rawParams);
+      if (!present.length || present.some(key => !Number.isFinite(parseDruLengthToMm(parsed.rawParams[key], NaN)))) {
+        setImportError('Soubor neobsahuje platná pravidla EAGLE DRU. Dosavadní nastavení zůstalo zachováno.');
+        return;
+      }
+      const resolved = resolveDrcClearanceMatrix(parsed.drc);
+      setDraft({ ...parsed.drc, clearanceMatrix: resolved });
+      setMatrix(resolved);
+      setUniformClearanceMm(parsed.drc.minClearanceMm);
+      setPendingRouteUpdates(parsed.suggestedRouteConfig);
+      setLoadedSummary(
+        `Načten soubor ${file.name} (${Object.keys(parsed.rawParams).length} parametrů EAGLE DRU · vrstvy ${parsed.layerSetup} · Wire-Wire ${resolved.wireWireMm} mm, Wire-Pad ${resolved.wirePadMm} mm, Wire-Via ${resolved.wireViaMm} mm)`
+      );
+    } catch {
+      if (request === importId.current) setImportError('Soubor DRU se nepodařilo načíst.');
+    } finally {
+      if (request === importId.current) setReading(false);
+    }
   };
 
   const handleSelectPreset = (preset: EagleDruPreset) => {
+    importId.current++;
+    setReading(false);
+    setImportError('');
     const resolved = resolveDrcClearanceMatrix(preset.drc);
     setDraft({ ...preset.drc, clearanceMatrix: resolved });
     setMatrix(resolved);
     setUniformClearanceMm(preset.drc.minClearanceMm);
     setPendingRouteUpdates(preset.suggestedRouteConfig);
-    setLoadedSummary(`Aplikován profil: ${preset.name}`);
+    setLoadedSummary(`Vybrán profil ${preset.name}`);
   };
 
   const buildFinalDraft = (): EagleDrcSettings => ({
     ...draft,
+    // Preserve unedited EAGLE tokens, including their original units. The
+    // geometry engine uses the explicit outer ring before its fallback.
+    ...(draft.eagleParams && draft.annularRingMm !== undefined &&
+      parseDruLengthToMm(draft.eagleParams.rlMinViaOuter, NaN) !== draft.annularRingMm
+      ? { eagleParams: { ...draft.eagleParams, rlMinViaOuter: draft.annularRingMm + 'mm' } } : {}),
     minClearanceMm: computeMatrixMin(matrix),
     clearanceMatrix: matrix,
   });
 
   const handleExportDruFile = () => {
     const finalDraft = buildFinalDraft();
-    const content = serializeEagleDruFile(finalDraft, routeConfig, finalDraft.druName || 'eagle-cloud-eda');
+    const content = serializeEagleDruFile(finalDraft, { ...routeConfig, ...pendingRouteUpdates }, finalDraft.druName || 'eagle-cloud-eda');
     const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -209,18 +245,27 @@ export const DrcDialog: React.FC<DrcDialogProps> = ({
     const finalDraft = buildFinalDraft();
     if (syncAutorouter && onChangeRouteConfig) {
       const ring = finalDraft.annularRingMm ?? 0.15;
-      const viaDia = Number(Math.max(finalDraft.minDrillMm + 2 * ring, finalDraft.minDrillMm + 0.25).toFixed(3));
+      const keepVia = !pendingRouteUpdates && finalDraft.minDrillMm === drc.minDrillMm &&
+        finalDraft.annularRingMm === drc.annularRingMm;
+      const viaDrillMm = keepVia ? Math.max(routeConfig?.viaDrillMm ?? 0, finalDraft.minDrillMm) : finalDraft.minDrillMm;
+      const viaDia = Number(Math.max(viaDrillMm + 2 * ring, viaDrillMm + 0.25).toFixed(4));
+      const traceWidthMm = pendingRouteUpdates || finalDraft.minTraceWidthMm !== drc.minTraceWidthMm
+        ? finalDraft.minTraceWidthMm : Math.max(finalDraft.minTraceWidthMm, routeConfig?.traceWidthMm ?? 0);
       onChangeRouteConfig({
-        ...(pendingRouteUpdates || {}),
-        clearanceMm: Math.max(matrix.wireWireMm, 0.1),
-        traceWidthMm: Math.max(finalDraft.minTraceWidthMm, routeConfig?.traceWidthMm || 0.2),
-        viaDrillMm: finalDraft.minDrillMm,
-        viaDiameterMm: viaDia,
+        ...pendingRouteUpdates,
+        activeCopperLayers: parseLayerSetupLayers(finalDraft.layerSetup),
+        clearanceMm: matrix.wireWireMm,
+        traceWidthMm,
+        powerTraceWidthMm: Math.max(traceWidthMm, pendingRouteUpdates?.powerTraceWidthMm ?? routeConfig?.powerTraceWidthMm ?? 0),
+        viaDrillMm,
+        viaDiameterMm: Math.max(viaDia, (keepVia ? routeConfig : pendingRouteUpdates)?.viaDiameterMm ?? 0),
       });
     }
     onSaveAndCheck(finalDraft, wMm, hMm);
   };
 
+  const invalidDimensions = !(draft.minTraceWidthMm > 0 && draft.minDrillMm > 0 &&
+    (draft.boardEdgeClearanceMm ?? 0) >= 0 && (draft.annularRingMm ?? 0.15) >= 0);
   const hasMixedMatrix =
     new Set([
       matrix.wireWireMm,
@@ -236,7 +281,7 @@ export const DrcDialog: React.FC<DrcDialogProps> = ({
     ]).size > 1;
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex items-center justify-center p-4">
+    <div role="dialog" aria-modal="true" aria-label={rulesOnly ? 'Správa DRU' : 'Pravidla DRC'} className="fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex items-center justify-center p-4">
       <div className="w-full max-w-3xl bg-[#1A1E25] border border-[#343B47] rounded-xl shadow-2xl overflow-hidden text-xs flex flex-col max-h-[92vh]">
         {/* Header */}
         <div className="px-5 py-3.5 bg-[#13161C] border-b border-[#2A303C] flex items-center justify-between">
@@ -244,14 +289,14 @@ export const DrcDialog: React.FC<DrcDialogProps> = ({
             <ShieldCheck className="w-4 h-4 text-amber-400" />
             <div>
               <h2 className="font-display text-sm font-semibold text-white">
-                DRC — Autodesk EAGLE Design Rules (.dru) &amp; Matice rozestupů
+                {rulesOnly ? 'Správa DRU · Autorouter' : 'DRC — Autodesk EAGLE Design Rules (.dru) & Matice rozestupů'}
               </h2>
               <p className="text-[11px] text-[#8B95A5]">
-                Nastavení rozestupů Wire / Pad / Via / SMD, import <code>.dru</code> a rozměry desky
+                {rulesOnly ? 'Pravidla platí pro celou desku. Po uložení se vrátíte do AUTO.' : 'Nastavení rozestupů Wire / Pad / Via / SMD, import .dru a rozměry desky'}
               </p>
             </div>
           </div>
-          <button onClick={onClose} className="text-[#8B95A5] hover:text-white p-1 rounded hover:bg-[#232A35]">
+          <button aria-label="Zavřít bez uložení" onClick={onClose} className="text-[#8B95A5] hover:text-white p-1 rounded hover:bg-[#232A35]">
             <X className="w-4 h-4" />
           </button>
         </div>
@@ -292,6 +337,7 @@ export const DrcDialog: React.FC<DrcDialogProps> = ({
           {onOpenClassMatrix && (
             <button
               type="button"
+              disabled={reading || invalidDimensions}
               onClick={() => {
                 commitSave();
                 onClose();
@@ -352,6 +398,7 @@ export const DrcDialog: React.FC<DrcDialogProps> = ({
                     </button>
                     <button
                       type="button"
+                      disabled={reading || invalidDimensions}
                       onClick={handleExportDruFile}
                       className="px-3 py-1.5 bg-[#232A36] hover:bg-[#2E3746] border border-[#364052] text-[#D5DCE6] rounded-lg flex items-center gap-1.5 transition-colors"
                       title="Uložit aktuální pravidla včetně matice rozestupů jako soubor .dru pro Autodesk EAGLE"
@@ -362,6 +409,7 @@ export const DrcDialog: React.FC<DrcDialogProps> = ({
                   </div>
                 </div>
 
+                {importError && <p role="alert" className="text-rose-300">{importError}</p>}
                 {loadedSummary && (
                   <div className="px-2.5 py-1.5 rounded bg-emerald-950/60 border border-emerald-500/40 text-emerald-200 text-[11px] font-mono-cad">
                     {loadedSummary}
@@ -389,7 +437,7 @@ export const DrcDialog: React.FC<DrcDialogProps> = ({
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                   {EAGLE_DRU_PRESETS.map((preset) => {
                     const isActive =
-                      draft.druName === preset.drc.druName ||
+                      draft.druName === preset.drc.druName &&
                       (Math.abs(draft.minClearanceMm - preset.drc.minClearanceMm) < 0.002 &&
                         Math.abs(draft.minTraceWidthMm - preset.drc.minTraceWidthMm) < 0.002 &&
                         Math.abs(draft.minDrillMm - preset.drc.minDrillMm) < 0.002);
@@ -455,6 +503,7 @@ export const DrcDialog: React.FC<DrcDialogProps> = ({
                     type="number"
                     step="0.01"
                     min="0.05"
+                    aria-label="Minimální šířka spoje v mm"
                     value={draft.minTraceWidthMm}
                     onChange={(e) => setDraft({ ...draft, minTraceWidthMm: parseFloat(e.target.value) || 0.15 })}
                     className="w-full bg-[#13161B] border border-[#343B47] rounded px-2.5 py-1.5 text-white font-mono-cad"
@@ -493,6 +542,7 @@ export const DrcDialog: React.FC<DrcDialogProps> = ({
                     type="number"
                     step="0.025"
                     min="0.05"
+                    aria-label="Minimální mezikruží v mm"
                     value={draft.annularRingMm ?? 0.15}
                     onChange={(e) => setDraft({ ...draft, annularRingMm: parseFloat(e.target.value) || 0.15 })}
                     className="w-full bg-[#13161B] border border-[#343B47] rounded px-2.5 py-1.5 text-white font-mono-cad"
@@ -502,6 +552,7 @@ export const DrcDialog: React.FC<DrcDialogProps> = ({
                   <label className="block text-[#8B95A5] mb-1">EAGLE layerSetup</label>
                   <input
                     type="text"
+                    aria-label="EAGLE layerSetup"
                     value={draft.layerSetup || '(1*16)'}
                     onChange={(e) => setDraft({ ...draft, layerSetup: e.target.value })}
                     className="w-full bg-[#13161B] border border-[#343B47] rounded px-2.5 py-1.5 text-sky-300 font-mono-cad"
@@ -524,34 +575,35 @@ export const DrcDialog: React.FC<DrcDialogProps> = ({
                 </label>
               )}
 
-              {/* Board Outline Dimensions */}
-              <div className="pt-3 border-t border-[#2E3440] space-y-2">
-                <div className="font-semibold text-[#E6E9EF]">Obrys desky (Layer 20 Dimension)</div>
-                <div className="grid grid-cols-2 gap-3">
-                  <div>
-                    <label className="block text-[#8B95A5] mb-1">Šířka desky X (mm)</label>
-                    <input
-                      type="number"
-                      min="10"
-                      max="500"
-                      value={wMm}
-                      onChange={(e) => setWMm(parseFloat(e.target.value) || 56)}
-                      className="w-full bg-[#13161B] border border-[#343B47] rounded px-2.5 py-1.5 text-white font-mono-cad"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-[#8B95A5] mb-1">Výška desky Y (mm)</label>
-                    <input
-                      type="number"
-                      min="10"
-                      max="500"
-                      value={hMm}
-                      onChange={(e) => setHMm(parseFloat(e.target.value) || 36)}
-                      className="w-full bg-[#13161B] border border-[#343B47] rounded px-2.5 py-1.5 text-white font-mono-cad"
-                    />
+              {!rulesOnly && (
+                <div className="pt-3 border-t border-[#2E3440] space-y-2">
+                  <div className="font-semibold text-[#E6E9EF]">Obrys desky (Layer 20 Dimension)</div>
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-[#8B95A5] mb-1">Šířka desky X (mm)</label>
+                      <input
+                        type="number"
+                        min="10"
+                        max="500"
+                        value={wMm}
+                        onChange={(e) => setWMm(parseFloat(e.target.value) || 56)}
+                        className="w-full bg-[#13161B] border border-[#343B47] rounded px-2.5 py-1.5 text-white font-mono-cad"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[#8B95A5] mb-1">Výška desky Y (mm)</label>
+                      <input
+                        type="number"
+                        min="10"
+                        max="500"
+                        value={hMm}
+                        onChange={(e) => setHMm(parseFloat(e.target.value) || 36)}
+                        className="w-full bg-[#13161B] border border-[#343B47] rounded px-2.5 py-1.5 text-white font-mono-cad"
+                      />
+                    </div>
                   </div>
                 </div>
-              </div>
+              )}
             </>
           ) : (
             /* TAB 2: Autodesk EAGLE Clearance Matrix (Wire / Pad / Via / SMD) */
@@ -730,6 +782,7 @@ export const DrcDialog: React.FC<DrcDialogProps> = ({
                   </div>
                   <button
                     type="button"
+                    disabled={reading || invalidDimensions}
                     onClick={() => {
                       commitSave();
                       onClose();
@@ -751,14 +804,16 @@ export const DrcDialog: React.FC<DrcDialogProps> = ({
           <button onClick={onClose} className="px-3.5 py-1.5 bg-[#262C36] hover:bg-[#323A47] text-[#C5CCD6] rounded-lg">
             Zrušit
           </button>
+          {invalidDimensions && <span role="alert" className="mr-auto text-rose-300 self-center">Zkontrolujte rozměry spojů, vrtání a odstup od hrany.</span>}
           <button
+            disabled={reading || invalidDimensions}
             onClick={() => {
               commitSave();
               onClose();
             }}
             className="px-4 py-1.5 bg-[#2E7DDF] hover:bg-[#3A8BEE] text-white font-medium rounded-lg"
           >
-            Uložit pravidla &amp; Spustit DRC
+            {rulesOnly ? 'Použít pravidla v AUTO' : 'Uložit pravidla & Spustit DRC'}
           </button>
         </div>
       </div>
