@@ -19,6 +19,7 @@ import type {
 import { getProjectNetClasses } from './netRules';
 import { parseDruLengthToMm, parseLayerSetupLayers, serializeEagleDruFile } from './eagleDru';
 import { getDeviceVariants } from './deviceVariants';
+import { parsePadTransition, PAD_TRANSITION_COMMENT } from './padTransitionRules';
 import { parseRoutingRegionRules, ROUTING_RULES_COMMENT } from './routingRegions';
 
 function esc(str: string): string {
@@ -726,6 +727,7 @@ ${sheetNetsXml}
         clrLines.push(`          <clearance class="${other.id}" value="${fmt(val)}"/>`);
       }
     }
+    if (c.padTransition) clrLines.push(`          <!--${PAD_TRANSITION_COMMENT}${JSON.stringify(parsePadTransition(c.padTransition))}-->`);
     return `        <class number="${c.id}" name="${esc(c.name)}" width="${fmt(c.widthMm)}" drill="${fmt(c.viaDrillMm)}">\n${clrLines.join('\n')}\n        </class>`;
   };
   const classesXml = projectClasses.map(serializeClassTag).join('\n');
@@ -886,6 +888,7 @@ export function serializeBoardToXml(project: EagleProject, libraries: EagleLibra
           clrLines.push(`          <clearance class="${other.id}" value="${fmt(val)}"/>`);
         }
       }
+      if (c.padTransition) clrLines.push(`          <!--${PAD_TRANSITION_COMMENT}${JSON.stringify(parsePadTransition(c.padTransition))}-->`);
       return `        <class number="${c.id}" name="${esc(c.name)}" width="${fmt(c.widthMm)}" drill="${fmt(c.viaDrillMm)}">\n${clrLines.join('\n')}\n        </class>`;
     })
     .join('\n');
@@ -1101,9 +1104,12 @@ function parseEagleClasses(
       restring?.rlMinViaOuterMm ?? 0.2032,
       restring?.rlMaxViaOuterMm ?? 0.508
     ) : 0;
+    const transitionComment = Array.from(cEl.childNodes).find(node => node.nodeType === 8 && node.textContent?.startsWith(PAD_TRANSITION_COMMENT));
+    const padTransition = transitionComment ? parsePadTransition(JSON.parse(transitionComment.textContent!.slice(PAD_TRANSITION_COMMENT.length))) : undefined;
     out.push({
       id,
       name,
+      ...(padTransition ? { padTransition } : {}),
       widthMm,
       clearanceMm,
       viaDrillMm,

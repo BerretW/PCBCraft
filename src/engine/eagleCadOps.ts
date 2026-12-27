@@ -567,6 +567,9 @@ export function analyzeDrc(project: EagleProject, libraries: EagleLibrary[]): { 
   for (const [index, message] of [...copper.errors, ...copper.warnings].entries()) {
     violations.push({ id: `drc_pour_${index}`, code: 'DRC-POUR', severity: index < copper.errors.length ? 'error' : 'warning', message });
   }
+  for (const [index, message] of (copper.transitionWarnings ?? []).entries()) {
+    violations.push({ id: `drc_pad_transition_${index}`, code: 'DRC-PAD-TRANSITION', severity: 'warning', message });
+  }
   for (const signal of board.signals) {
     for (const via of signal.vias) {
       const region = findViaRoutingRegion(board, via);
@@ -2349,6 +2352,7 @@ export function generateGerberLayer(project: EagleProject, libraries: EagleLibra
     if (result.errors.length) throw new Error(result.errors.join(' '));
     const paths = [
       ...result.pours.filter(pour => pour.layer === layerNum).flatMap(pour => pour.islands.flat()),
+      ...(result.transitions ?? []).filter(transition => transition.layer === layerNum).flatMap(transition => transition.paths),
       ...collectCopperContacts(board, libraries).filter(contact => contact.layers.includes(layerNum) && (contact.padKey || contact.signal)).flatMap(contact => contact.paths),
     ];
     selectAperture(getCircleAperture(0.05));

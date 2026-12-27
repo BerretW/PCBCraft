@@ -39,3 +39,8 @@ for (const count of [2, 4]) {
     }
   });
 }
+
+test('Pad transition rule survives native SCH and BRD save/reopen', async () => {
+  const rule = { style: 'teardrop', lengthMm: 0.59 };
+  assert.deepEqual(await harness.page.evaluate(pair => cad.padTransitionRoundtrip(pair), await readPair(fixtureNames[0])), [rule, rule]);
+});

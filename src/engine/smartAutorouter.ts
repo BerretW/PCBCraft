@@ -108,7 +108,8 @@ export function newRoutingViolations(before: readonly RuleViolation[], after: re
     counts.set(k, (counts.get(k) ?? 0) + 1);
   }
   return after.filter(v => {
-    if (v.code === 'DRC-AIRWIRE') return false;
+    // A skipped optional transition adds no unsafe copper and must not reject an otherwise legal route.
+    if (v.code === 'DRC-AIRWIRE' || (v.code === 'DRC-PAD-TRANSITION' && v.severity === 'warning')) return false;
     const k = key(v);
     const count = counts.get(k) ?? 0;
     if (!count) return true;

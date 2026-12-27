@@ -1,8 +1,8 @@
 import ClipperLib from 'clipper-lib';
-import type { EagleBoard, EagleCircle, EagleLibrary, EagleProject, EagleRect, EagleVia, EagleWire } from '../types/eagle';
+import type { EagleBoard, EaglePadTransition, EagleCircle, EagleLibrary, EagleProject, EagleRect, EagleVia, EagleWire } from '../types/eagle';
 import { collectBoardRestrictZones, computeEagleArcPoints, findPackage, transformPoint } from './eagleCadOps';
 import { resolvePadGeometry } from './routingGeometry';
-import { getClassPairClearanceMm, resolveDrcClearanceMatrix, resolveSignalRules } from './netRules';
+import { getClassPairClearanceMm, getProjectNetClasses, resolveDrcClearanceMatrix, resolveSignalRules } from './netRules';
 
 export type CopperPaths = ClipperLib.Paths;
 export const COPPER_SCALE = 100000;
@@ -243,6 +243,135 @@ export function boardOutline(board: EagleBoard, libraries: EagleLibrary[], fallb
   return Clipper.SimplifyPolygons(loops, PolyFillType.pftEvenOdd);
 }
 
+export interface PadTransitionCopper {
+  signal: string;
+  wireId: string;
+  layer: number;
+  paths: CopperPaths;
+}
+
+/** Find the contact boundary along a ray using the same actual copper outline as CAM. */
+function contactRadius(contact: CopperContact, ux: number, uy: number): number {
+  let nearest = Infinity;
+  for (const ring of contact.paths) for (let i = 0; i < ring.length; i++) {
+    const a = ring[i], b = ring[(i + 1) % ring.length];
+    const ax = a.X / COPPER_SCALE - contact.x, ay = a.Y / COPPER_SCALE - contact.y;
+    const dx = (b.X - a.X) / COPPER_SCALE, dy = (b.Y - a.Y) / COPPER_SCALE;
+    const det = ux * dy - uy * dx;
+    if (Math.abs(det) < 1e-10) continue;
+    const t = (ax * dy - ay * dx) / det, u = (ax * uy - ay * ux) / det;
+    if (t > 0 && u >= -1e-8 && u <= 1 + 1e-8) nearest = Math.min(nearest, t);
+  }
+  return nearest;
+}
+
+function transitionShape(contact: CopperContact, end: Point, wire: EagleWire, rule: EaglePadTransition): CopperPaths {
+  const distance = Math.hypot(end.x - contact.x, end.y - contact.y);
+  if (distance < 0.001 || wire.width <= 0 || !Number.isFinite(distance) || !Number.isFinite(wire.width)) return [];
+  const ux = (end.x - contact.x) / distance, uy = (end.y - contact.y) / distance;
+  const nx = -uy, ny = ux;
+  const radius = contactRadius(contact, ux, uy);
+  const half = Math.min(contactRadius(contact, nx, ny), contactRadius(contact, -nx, -ny));
+  const neck = wire.width / 2;
+  if (!Number.isFinite(radius) || !Number.isFinite(half) || half <= neck + 0.01 || radius >= distance) return [];
+  const extension = Math.min(rule.lengthMm, distance - radius);
+  if (extension <= 0.01) return [];
+  if (rule.style === 'rounded') {
+    const r = Math.min(half * 0.72, extension, radius);
+    if (r <= neck + 0.01) return [];
+    return circle(contact.x + ux * radius, contact.y + uy * radius, r);
+  }
+  const length = radius + extension;
+  const point = (t: number, side: number) => {
+    const width = neck + (half - neck) * Math.pow(1 - t, rule.style === 'teardrop' ? 2 : 1);
+    return { x: contact.x + ux * length * t + nx * width * side, y: contact.y + uy * length * t + ny * width * side };
+  };
+  const steps = rule.style === 'teardrop' ? 32 : 1;
+  return [copperPath([...Array.from({ length: steps + 1 }, (_, i) => point(i / steps, -1)),
+    ...Array.from({ length: steps + 1 }, (_, i) => point(1 - i / steps, 1))])];
+}
+
+/** Optional, derived copper. Never modify the routed centerlines or the imported pads.
+ * If a transition cannot safely fit, retain the original direct attachment and report it.
+ * Initial supported cases are straight wire endpoints at the center of a pad or via. */
+export function computePadTransitions(board: EagleBoard, libraries: EagleLibrary[], project?: EagleProject, baseContacts?: CopperContact[]): { transitions: PadTransitionCopper[]; warnings: string[] } {
+  const transitions: PadTransitionCopper[] = [], warnings: string[] = [];
+  if (!project?.netClasses?.some(cls => cls.padTransition && cls.padTransition.style !== 'direct')) return { transitions, warnings };
+  const context = { ...project, board };
+  const classes = getProjectNetClasses(context);
+  const rules = new Map(board.signals.map(signal => [signal.name, resolveSignalRules(context, signal.name)] as const));
+  const contacts = baseContacts ?? collectCopperContacts(board, libraries);
+  const matrix = resolveDrcClearanceMatrix(board.drc);
+  const outline = offsetCopper(boardOutline(board, libraries), -Math.max(0, board.drc.boardEdgeClearanceMm));
+  const restrict = collectBoardRestrictZones(board, libraries).map(zone => {
+    let paths: CopperPaths = [];
+    if (zone.kind === 'polygon') paths = [copperPath(zone.vertices!)];
+    if (zone.kind === 'rect') paths = rectangle((zone.minX! + zone.maxX!) / 2, (zone.minY! + zone.maxY!) / 2, (zone.maxX! - zone.minX!) / 2, (zone.maxY! - zone.minY!) / 2);
+    if (zone.kind === 'circle') paths = circle(zone.cx!, zone.cy!, zone.radius!);
+    if (zone.kind === 'wire') paths = wireCopper({ id: '', layer: zone.layer, x1: zone.x1!, y1: zone.y1!, x2: zone.x2!, y2: zone.y2!, width: zone.width || 0.001 });
+    return { zone, paths };
+  });
+  const obstacles = contacts.map(contact => ({ contact, bounds: ClipperLib.JS.BoundsOfPaths(contact.paths) }));
+  const canFit = (signal: string, layer: number, paths: CopperPaths) => {
+    if (!outline.length || subtractCopper(paths, outline).length) return false;
+    const own = rules.get(signal)!;
+    const expanded = new Map<number, CopperPaths>();
+    const gapPaths = (gap: number) => {
+      let value = expanded.get(gap);
+      if (!value) { value = offsetCopper(paths, gap + 0.003); expanded.set(gap, value); }
+      return value;
+    };
+    const bounds = ClipperLib.JS.BoundsOfPaths(paths);
+    const collides = (other: CopperPaths, otherBounds: ClipperLib.IntRect, gap: number) => {
+      const margin = (gap + 0.003) * COPPER_SCALE;
+      if (bounds.left - margin > otherBounds.right || bounds.right + margin < otherBounds.left || bounds.top - margin > otherBounds.bottom || bounds.bottom + margin < otherBounds.top) return false;
+      return copperHasAreaOverlap(gapPaths(gap), other);
+    };
+    for (const { contact, bounds: otherBounds } of obstacles) {
+      if (contact.signal === signal || !contact.layers.includes(layer)) continue;
+      const other = rules.get(contact.signal);
+      const minimum = contact.clearanceKind === 'smd' ? matrix.smdWireMm : contact.clearanceKind === 'pad' ? matrix.wirePadMm : contact.clearanceKind === 'via' ? matrix.wireViaMm : contact.drill ? matrix.drillClearanceMm : matrix.wireWireMm;
+      const gap = Math.max(minimum, own.effectiveClearanceMm, other?.effectiveClearanceMm ?? 0,
+        other ? getClassPairClearanceMm(context, own.netClassId, other.netClassId, minimum) : 0);
+      if (collides(contact.paths, otherBounds, gap)) return false;
+      if (contact.drill && collides(circle(contact.x, contact.y, contact.drill / 2), otherBounds, matrix.drillClearanceMm)) return false;
+    }
+    for (const hole of board.holes) if (copperHasAreaOverlap(gapPaths(matrix.drillClearanceMm), circle(hole.x, hole.y, hole.drill / 2))) return false;
+    for (const { zone, paths: zonePaths } of restrict) {
+      if (zone.layer !== 46 && !(layer === 1 && zone.blocksTop) && !(layer === 16 && zone.blocksBottom)) continue;
+      if (copperHasAreaOverlap(gapPaths(0), zonePaths)) return false;
+    }
+    for (const other of transitions) {
+      if (other.signal === signal || other.layer !== layer) continue;
+      const otherRule = rules.get(other.signal)!;
+      const gap = Math.max(matrix.wireWireMm, own.effectiveClearanceMm, otherRule.effectiveClearanceMm,
+        getClassPairClearanceMm(context, own.netClassId, otherRule.netClassId, matrix.wireWireMm));
+      if (collides(other.paths, ClipperLib.JS.BoundsOfPaths(other.paths), gap)) return false;
+    }
+    return true;
+  };
+  for (const signal of board.signals) {
+    const rule = classes.find(cls => cls.id === rules.get(signal.name)?.netClassId)?.padTransition;
+    if (!rule || rule.style === 'direct' || !Number.isFinite(rule.lengthMm) || rule.lengthMm < 0.05 || rule.lengthMm > 5) continue;
+    const pads = contacts.filter(contact => contact.signal === signal.name && (contact.padKey || contact.clearanceKind === 'via'));
+    for (const wire of signal.wires) {
+      if (wire.layer < 1 || wire.layer > 16 || Math.abs(wire.curve || 0) > 0.05) continue;
+      const ends = [{ x: wire.x1, y: wire.y1 }, { x: wire.x2, y: wire.y2 }];
+      for (let i = 0; i < 2; i++) {
+        const contact = pads.find(pad => pad.layers.includes(wire.layer) && Math.hypot(pad.x - ends[i].x, pad.y - ends[i].y) <= 0.001);
+        if (!contact) continue;
+        const paths = transitionShape(contact, ends[1 - i], wire, rule);
+        if (!paths.length) continue;
+        const added = subtractCopper(paths, clipCopper([...contact.paths, ...wireCopper(wire)]));
+        if (!added.length) continue;
+        if (canFit(signal.name, wire.layer, added)) transitions.push({ signal: signal.name, wireId: wire.id, layer: wire.layer, paths: added });
+        else warnings.push(`${signal.name}: přechod na ${contact.padKey || 'via'} na vrstvě ${wire.layer} se nevejde do DRC; zachováno přímé napojení.`);
+      }
+    }
+  }
+  return { transitions, warnings };
+}
+
 export interface CopperPour {
   signal: string;
   polygonId: string;
@@ -267,14 +396,17 @@ export function copperIslands(paths: CopperPaths): CopperPaths[] {
   return islands;
 }
 
-export function computeCopperPours(board: EagleBoard, libraries: EagleLibrary[], project?: EagleProject): { pours: CopperPour[]; errors: string[]; warnings: string[] } {
+export function computeCopperPours(board: EagleBoard, libraries: EagleLibrary[], project?: EagleProject): { pours: CopperPour[]; errors: string[]; warnings: string[]; transitions?: PadTransitionCopper[]; transitionWarnings?: string[] } {
+  const transitionResult = computePadTransitions(board, libraries, project);
+  const transitionFields = transitionResult.transitions.length || transitionResult.warnings.length ? { transitions: transitionResult.transitions, transitionWarnings: transitionResult.warnings } : {};
   const polygons = board.signals.flatMap(signal => signal.polygons.map(polygon => ({ signal: signal.name, polygon })));
-  if (!polygons.length) return { pours: [], errors: [], warnings: [] };
+  if (!polygons.length) return { pours: [], errors: [], warnings: [], ...transitionFields };
   const errors: string[] = [];
   const warnings: string[] = [];
   const outline = offsetCopper(boardOutline(board, libraries), -Math.max(0, board.drc.boardEdgeClearanceMm));
-  if (!outline.length) return { pours: [], warnings: [], errors: ['Měď nelze rozlít: obrys Dimension není uzavřený nebo je menší než odstup od hrany.'] };
+  if (!outline.length) return { pours: [], warnings: [], ...transitionFields, errors: ['Měď nelze rozlít: obrys Dimension není uzavřený nebo je menší než odstup od hrany.'] };
   const contacts = collectCopperContacts(board, libraries);
+  for (const transition of transitionResult.transitions) contacts.push({ signal: transition.signal, sourceId: transition.wireId, layers: [transition.layer], paths: transition.paths, x: transition.paths[0][0].X / COPPER_SCALE, y: transition.paths[0][0].Y / COPPER_SCALE });
   const matrix = resolveDrcClearanceMatrix(board.drc);
   const context = project ? { ...project, board } : undefined;
   const signalRules = new Map(context ? board.signals.map(signal => [signal.name, resolveSignalRules(context, signal.name)] as const) : []);
@@ -379,7 +511,7 @@ export function computeCopperPours(board: EagleBoard, libraries: EagleLibrary[],
     }
     if (!pour.islands.length) warnings.push(`${pour.signal}: polygon na vrstvě ${pour.layer} nemá připojenou měď. Zkontrolujte signál, izolaci, vrstvu nebo volbu Ponechat ostrůvky.`);
   }
-  return { pours, errors, warnings };
+  return { pours, errors, warnings, ...transitionFields };
 }
 
 export function validateVia(via: EagleVia, board: EagleBoard): string | null {

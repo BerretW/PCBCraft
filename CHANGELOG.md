@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Net Classes: volitelné přímé, kapkové, zaoblené a lineární napojení vodiče na pad nebo via; odvozená měď v plátně, Gerberu a polygonových izolacích. Nedostatek prostoru oznámí DRC a zachová přímý spoj. Nastavení se ukládá v XML komentáři PCBCraft.
+
 - V dialogu AUTO je dostupná správa DRU včetně profilů, importu, exportu a matice rozestupů. Změna pravidel zruší vypočtené varianty a spustí novou kontrolu. Uložení pravidel bez změny rozměrů zachová původní obrys desky.
 
 - Autorouter (#23) má v dialogu AUTO předvolbu pro sběrnice a volitelné jemné trasování dvouvrstvých desek. BigBoard v11-2-2 zvládne z prázdného vstupu všech 587 spojů, 692 prokovů a žádné nové nálezy DRC po načtení exportu s polygony. Původní nález JP1 zůstává. Postup a regresní test popisuje [benchmark](benchmarks/README.md#automatické-trasování-od-nuly).

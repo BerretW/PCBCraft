@@ -591,9 +591,17 @@ export type NetClassType =
   | 'analog-sensitive'
   | 'analog-power';
 
+export type PadTransitionStyle = 'direct' | 'teardrop' | 'rounded' | 'taper';
+
+export interface EaglePadTransition {
+  style: PadTransitionStyle;
+  lengthMm: number; // Maximum extension beyond the contact edge
+}
+
 export interface EagleNetClass {
   id: number; // 0 = default, 1 = power, 2 = highspeed, etc. (matches EAGLE <class number="...">)
   name: string;
+  padTransition?: EaglePadTransition; // Optional copper reinforcement at trace ends
   classType?: NetClassType; // Semantic class specialization (RF Microstrip, CPWG, Analog Low-Noise, etc.)
   widthMm: number; // Trace width in mm (e.g. 0.50 mm for VBUS_5V / Power, 0.36 mm for 50Ω RF)
   clearanceMm: number; // Copper clearance in mm
