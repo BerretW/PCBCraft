@@ -31,3 +31,5 @@ Každou z 37 knihoven vložených ve schématech testujeme také samostatně exp
 - Nespouštíme Autodesk EAGLE, validátor DTD ani externí DRC/CAM. Ke každé závažné chybě importu/exportu přidejte regresi s nezávislým očekáváním elektrického propojení nebo rozměrů. Neaktualizujte pouze počty ve fixture.
 
 [Výkonnostní měření](../benchmarks/README.md) nenahrazuje kontrolu interoperability.
+
+- Nastavení přechodů tras na pady/via se zachovává v komentáři `PCBCraft-pad-transition` u třídy sítě, nikoli ve standardním atributu EAGLE. CAM Gerber z PCBCraft zahrnuje odvozenou měď. Přepočet CAM v externím EAGLE tento rozšířený tvar nezahrne.

@@ -85,7 +85,7 @@ import {
 } from '../engine/boardLayerOps';
 import { estimateRichTextHitBoxMm, renderRichTextCanvas } from '../engine/richTextRender';
 import { CanvasHoverCard, type HoverCardInfo, type HoverCardTag } from './CanvasHoverCard';
-import { boardOutline, COPPER_SCALE } from '../engine/copperPour';
+import { boardOutline, computePadTransitions, COPPER_SCALE } from '../engine/copperPour';
 import type { BoardAnalysisResult } from '../engine/boardAnalysis';
 import { boardRectangleVertices, hitBoardPrimitive, type BoardPrimitiveHit, type BoardPrimitiveRef } from '../engine/boardInteraction';
 
@@ -681,6 +681,8 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
     }
     return [pour, path] as const;
   })), [copperResult]);
+
+  const padTransitions = useMemo(() => computePadTransitions(liveBoard, libraries, project).transitions, [liveBoard, libraries, project]);
 
   const padSignals = useMemo(() => {
     const padToSig = new Map<string, string>();
@@ -1314,6 +1316,19 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
         ctx.globalAlpha = isIsolating ? (isoColor ? 1 : 0.08) : baseLayerAlpha;
         ctx.lineCap = 'round';
         ctx.lineJoin = 'round';
+        ctx.fillStyle = isoColor || (isSigHi ? '#FACC15' : baseColor);
+        for (const transition of padTransitions) {
+          if (transition.signal !== sig.name || transition.layer !== targetLayer) continue;
+          ctx.beginPath();
+          for (const ring of transition.paths) {
+            ring.forEach((point, index) => {
+              const screen = worldToScreen(point.X / COPPER_SCALE, point.Y / COPPER_SCALE);
+              if (index === 0) ctx.moveTo(screen.sx, screen.sy); else ctx.lineTo(screen.sx, screen.sy);
+            });
+            ctx.closePath();
+          }
+          ctx.fill('evenodd');
+        }
         for (const tw of sig.wires) {
           if (tw.layer !== targetLayer || tw.layer === 19) continue;
           const isSingleSelected = selectedTrace?.signal === sig.name && selectedTrace?.wireId === tw.id;
@@ -2792,6 +2807,7 @@ export const BoardCanvas: React.FC<BoardCanvasProps> = ({
     traceWidthMm,
     drcViolations,
     realisticPreview,
+    padTransitions,
     dimInactiveLayers,
     soloLayerNum,
     baseGrid,

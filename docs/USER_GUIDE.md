@@ -17,3 +17,9 @@ V editoru desky spusťte `AUTO`. V horní části nastavení se zobrazí aktuál
 4. Zkontrolujte novou předběžnou kontrolu DRC. Dříve vypočtené varianty se po uložení pravidel zruší. Stávající měď, poloha součástek i obrys desky zůstanou beze změny.
 
 Pro prázdnou dvouvrstvou desku se sběrnicemi vyzkoušejte v části 5 **Předvolba pro sběrnice** a **Jemné trasování**. Na rozpracované desce použijte **Jemné doroutování**. Výsledek se přenese na desku až po potvrzení **Použít variantu (End Job)**. [Opakovatelný test na BigBoard](../benchmarks/README.md#automatické-trasování-od-nuly) uvádí nastavení, výsledky a omezení.
+
+## Přechody vodičů na pady a prokovy
+
+V dialogu Net Classes, na kartě tříd, zvolte pro každou třídu sítě Přímý (výchozí), Kapkový (teardrop), Zaoblený nebo Lineární přechod. Délka 0,05–5 mm určuje největší prodloužení za okraj kontaktu (výchozí 0,6 mm). Změna se projeví na stávajících i nově trasovaných spojích, bez změny původní šířky trasy. Přechody se odvozují pouze na koncích přímých tras v centru padu/prokovu na odpovídající vrstvě. Nekolidující přechody jsou skutečná měď na plátně, při rozlití polygonů i v Gerberu. Když není dost místa, zůstane přímý spoj a DRC oznámí přeskočený přechod. Autorouter zatím nehledá náhradní cestu kvůli přeskočenému přechodu.
+
+Pravidla tříd jsou uložena v XML komentáři PCBCraft (SCH i BRD), obnoví se po otevření v PCBCraft. Externí EAGLE/Fusion přechody nevygeneruje; pro výrobu použijte Gerber přímo z PCBCraftu. Přechody nemění vrtání ani masku. Přechody na obloucích, mimo střed kontaktu, mezi trasami různé šířky a detailní předvolby podle druhu kontaktu zatím nejsou podporovány.

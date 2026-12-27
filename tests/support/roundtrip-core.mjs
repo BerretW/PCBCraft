@@ -177,3 +177,11 @@ export function standaloneLibraries(sch) {
   }
   return { libraries: nodes.length, devices };
 }
+
+export function padTransitionRoundtrip(pair) {
+  const { project, libraries } = importPair(pair);
+  project.netClasses[0].padTransition = { style: 'teardrop', lengthMm: 0.59 };
+  const board = xml.parseBoardXml(xml.serializeBoardToXml(project, libraries));
+  const schematic = xml.parseSchematicXml(xml.serializeSchematicToXml(project, libraries));
+  return [board.netClasses[0].padTransition, schematic.netClasses[0].padTransition];
+}

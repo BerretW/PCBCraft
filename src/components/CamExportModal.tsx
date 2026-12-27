@@ -424,7 +424,7 @@ export const CamExportModal: React.FC<CamExportModalProps> = ({
           <div className="space-y-2">
             <div className="flex items-center gap-2 font-semibold text-white">
               <FileCode2 className="w-4 h-4 text-[#58A6FF]" />
-              <span>Nativní projekt Autodesk EAGLE 9.6.2 (1:1 kompatibilní s desktop EAGLE / Fusion)</span>
+              <span>Projekt EAGLE 9.6.2 XML</span>
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
               <button
@@ -462,7 +462,7 @@ export const CamExportModal: React.FC<CamExportModalProps> = ({
               >
                 <div>
                   <div className="font-mono-cad text-white font-medium">{slug}.brd</div>
-                  <div className="text-[11px] text-[#8B95A5]">Deska DPS XML</div>
+                  <div className="text-[11px] text-[#8B95A5]">Deska DPS XML{project.netClasses?.some(cls => cls.padTransition && cls.padTransition.style !== 'direct') ? ' · Přechody pouze pro PCBCraft; pro výrobu použijte Gerber.' : ''}</div>
                 </div>
                 <Download className="w-4 h-4 text-[#58A6FF]" />
               </button>

@@ -1,3 +1,4 @@
+import { DEFAULT_PAD_TRANSITION } from '../engine/padTransitionRules';
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   Activity,
@@ -356,6 +357,7 @@ export const NetClassesModal: React.FC<NetClassesModalProps> = ({
             viaDiameterMm: src.viaDiameterMm,
             maxVias: src.maxVias,
             widthMm: src.widthMm,
+            padTransition: src.padTransition ? { ...src.padTransition } : undefined,
             clearanceMm: src.clearanceMm,
             allowedLayers: src.allowedLayers,
             routingLayers: src.routingLayers ? [...src.routingLayers] : undefined,
@@ -565,6 +567,7 @@ export const NetClassesModal: React.FC<NetClassesModalProps> = ({
                 </div>
               </div>
 
+              <p className="text-[11px] text-[#9AA5B4]">Přechody rozšiřují měď na koncích přímých tras u padů a prokovů. Při kolizi zůstane přímé napojení (DRC upozornění). Výrobní geometrii exportujte jako Gerber; externí EAGLE vlastní přechody nevykreslí.</p>
               <div className="border border-[#2E3542] rounded overflow-x-auto bg-[#14171D]">
                 <table className="w-full text-left border-collapse text-[11px]">
                   <thead>
@@ -846,6 +849,7 @@ export const NetClassesModal: React.FC<NetClassesModalProps> = ({
                       <th className="px-2 py-2">Název třídy</th>
                       <th className="px-2 py-2">Typ (Profil)</th>
                       <th className="px-2 py-2">Width (mm)</th>
+                      <th className="px-2 py-2">Přechod na pad/via</th>
                       <th className="px-2 py-2">Clearance</th>
                       <th className="px-2 py-2">Vrstva</th>
                       <th className="px-2 py-2 text-center">Bez 90°</th>
@@ -905,6 +909,30 @@ export const NetClassesModal: React.FC<NetClassesModalProps> = ({
                               }
                               className="w-16 bg-[#181D26] border border-[#343C4A] rounded px-1.5 py-1 text-white font-mono-cad"
                             />
+                          </td>
+                          <td className="px-2 py-2">
+                            <div className="flex flex-col gap-1 min-w-32" onClick={e => e.stopPropagation()}>
+                              <select aria-label={`Přechod na pad/via – ${cls.name}`}
+                                value={cls.padTransition?.style ?? 'direct'}
+                                onChange={e => {
+                                  const style = e.target.value;
+                                  if (style === 'direct' || style === 'teardrop' || style === 'rounded' || style === 'taper')
+                                    updateClass(cls.id, { padTransition: { ...(cls.padTransition ?? DEFAULT_PAD_TRANSITION), style } });
+                                }}
+                                className="bg-[#181D26] border border-[#343C4A] rounded px-1.5 py-1 text-white text-[11px]">
+                                <option value="direct">Přímý</option>
+                                <option value="teardrop">Kapkový (teardrop)</option>
+                                <option value="rounded">Zaoblený</option>
+                                <option value="taper">Lineární</option>
+                              </select>
+                              {cls.padTransition && cls.padTransition.style !== 'direct' && <label className="flex items-center gap-1 text-[#9AA5B4]">
+                                Délka (mm)
+                                <input aria-label={`Délka přechodu – ${cls.name}`} type="number" min="0.05" max="5" step="0.05"
+                                  value={cls.padTransition.lengthMm}
+                                  onChange={e => { const lengthMm = Number(e.target.value); if (lengthMm >= 0.05 && lengthMm <= 5 && cls.padTransition) updateClass(cls.id, { padTransition: { ...cls.padTransition, lengthMm } }); }}
+                                  className="w-16 bg-[#181D26] border border-[#343C4A] rounded px-1 py-1 text-white" />
+                              </label>}
+                            </div>
                           </td>
                           <td className="px-2 py-2">
                             <input
